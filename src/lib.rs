@@ -342,6 +342,7 @@ pub mod keys;
 
 mod adapt;
 mod generation;
+mod pacing;
 mod path;
 pub mod reassembly;
 pub mod session;

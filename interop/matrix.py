@@ -30,8 +30,8 @@ def stop(proc):
         proc.wait()
 
 
-def run(client, server, defaults=False):
-    print(f"{client} -> {server} defaults={defaults}", flush=True)
+def run(client, server, defaults=False, cc=False):
+    print(f"{client} -> {server} defaults={defaults} cc={cc}", flush=True)
     env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
     with ExitStack() as stack:
         app, echo, front, back = [stack.enter_context(udp()) for _ in range(4)]
@@ -45,6 +45,8 @@ def run(client, server, defaults=False):
             cmd = [root + "tsubasa-" + role, "-listen", address(sock), *args]
             if lang == "Go":
                 cmd.extend(flags)
+            if cc:
+                cmd.append("-cc")
             sock.close()
             proc = subprocess.Popen(cmd, env=env)
             stack.callback(stop, proc)
@@ -96,7 +98,7 @@ def run(client, server, defaults=False):
 if __name__ == "__main__":
     failures = []
     for pair in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust"),
-                 ("Go", "Go", True), ("Go", "Rust", True)]:
+                 ("Go", "Go", True), ("Go", "Rust", True), ("Rust","Go",False,True), ("Go","Rust",False,True)]:
         try:
             run(*pair)
         except (OSError, RuntimeError, ValueError) as exc:

@@ -147,3 +147,14 @@ sample subtracts the receiver hold time once. The smoothed RTT and
 variation follow upstream's 1/8 and 1/4 filters. HARQ retries wait at least
 60 ms and otherwise use smoothed RTT plus four variations. Data requests
 a report at most every 50 ms. Short reports are not negotiated.
+
+## Optional congestion control
+
+Append `-cc` for per-session pacing. The relay estimates delivery rate from
+reported byte deltas and the longer of the send and receive intervals.
+It uses a ten-sample maximum, a 2.885 startup gain, a 1.2% margin and a
+four-packet floor. The queue allows 2 ms burst credit and sheds application
+datagrams above 50 ms of wait or 256 queued entries. This is a subset of
+upstream's controller. It lacks full probe cycles, loss compensation and
+application-limited sample filtering. The matrix checks delivery with
+`-cc` enabled on both peers, not bandwidth fairness.

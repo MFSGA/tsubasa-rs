@@ -22,10 +22,15 @@ pub fn run(role: &str) -> R<()> {
     if !listen.ip().is_loopback() || !dest.ip().is_loopback() || dest.port() == 0 {
         return Err("loopback addresses required".into());
     }
+    let mut cc = false;
     let mut fec = false;
     let mut interval = Duration::from_secs(if client { 15 } else { 120 });
     let mut options = args[4..].iter();
     while let Some(flag) = options.next() {
+        if flag == "-cc" {
+            cc = true;
+            continue;
+        }
         if flag == "-fec" {
             fec = true;
             continue;
@@ -51,7 +56,7 @@ pub fn run(role: &str) -> R<()> {
         if interval.is_zero() {
             interval = Duration::from_secs(120);
         }
-        return serve(local, dest, &psk, interval, fec);
+        return serve(local, dest, &psk, interval, fec, cc);
     }
     local.set_nonblocking(true)?;
     let mut connected = false;
@@ -59,6 +64,9 @@ pub fn run(role: &str) -> R<()> {
         let wire = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         wire.connect(dest)?;
         if let Ok(mut session) = dial(&wire, &psk) {
+            if cc {
+                session.enable_cc()
+            }
             if fec {
                 session.enable_fec()
             }
@@ -157,6 +165,7 @@ fn serve(
     psk: &[u8; 32],
     timeout: Duration,
     fec: bool,
+    cc: bool,
 ) -> R<()> {
     use std::{collections::HashMap, net::SocketAddr, time::Instant};
     let mut peers = HashMap::<(SocketAddr, u32), Peer>::new();
@@ -190,6 +199,9 @@ fn serve(
                     if let Ok((reply, mut session)) = respond(packet, psk) {
                         if peers.contains_key(&(addr, session.id())) {
                             continue;
+                        }
+                        if cc {
+                            session.enable_cc()
                         }
                         if fec {
                             session.enable_fec()

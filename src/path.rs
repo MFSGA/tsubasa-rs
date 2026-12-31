@@ -10,6 +10,7 @@ pub(crate) struct Path {
     asked: Option<Instant>,
     pub srtt: Duration,
     pub variance: Duration,
+    pub pacer: Option<crate::pacing::Pacer>,
     pub minimum: Duration,
 }
 impl Path {
@@ -46,6 +47,13 @@ impl Path {
             return;
         };
         let (_, at) = self.sent.remove(index).unwrap();
+        if let Some(pacer) = &mut self.pacer {
+            pacer.report(
+                u64::from_be_bytes(v[17..25].try_into().unwrap()),
+                u64::from_be_bytes(v[25..33].try_into().unwrap()),
+                at,
+            );
+        }
         let sample = now
             .duration_since(at)
             .saturating_sub(Duration::from_micros(hold.into()))

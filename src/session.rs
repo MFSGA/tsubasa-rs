@@ -282,10 +282,21 @@ impl Session {
         self.path.record(&wire);
         Ok(())
     }
+    pub fn enable_cc(&mut self) {
+        self.path.pacer.get_or_insert_with(Default::default);
+    }
     pub fn enable_fec(&mut self) {
         self.fec.get_or_insert_with(Default::default);
     }
     pub fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
+        while let Some((seq, data)) = self
+            .path
+            .pacer
+            .as_mut()
+            .and_then(|p| p.ready(std::time::Instant::now()))
+        {
+            self.emit(sock, peer, seq, &data)?;
+        }
         if let Some(codec) = &mut self.fec {
             for frame in codec.due()? {
                 self.transmit(sock, peer, frame)?;
@@ -330,6 +341,13 @@ impl Session {
         self.send_to(sock, sock.peer_addr()?, seq, data)
     }
     pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
+        if let Some(pacer) = &mut self.path.pacer {
+            pacer.enqueue(seq, data, self.path.srtt, std::time::Instant::now());
+            return self.flush(sock, peer);
+        }
+        self.emit(sock, peer, seq, data)
+    }
+    fn emit(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
         const CHUNK: usize = 1200;
         let total = u16::try_from(data.len())?;
         for offset in (0..data.len().max(1)).step_by(CHUNK) {
