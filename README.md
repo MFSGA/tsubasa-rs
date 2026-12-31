@@ -1,5 +1,7 @@
 # tsubasa-rs
 
+English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
+
 An independent Rust implementation of [Tsubasa](https://github.com/AFK-in-RL/tsubasa)
 Wire v2 for noncommercial use. Two command-line programs relay UDP.
 The library also multiplexes reliable byte streams and best-effort UDP
@@ -11,9 +13,10 @@ routing and dialing.
 | `tsubasa-client` and `tsubasa-server` | Forward datagrams to a fixed UDP endpoint |
 | [Tokio adapter](docs/tokio.md) | Open `AsyncRead` / `AsyncWrite` streams and UDP flows, or accept them with a user identity |
 | [Configuration profiles](docs/profiles.md) | Validate Mihomo-compatible proxy and listener objects with JSON Schema |
+| [Chimera integration](docs/chimera.md) | Build Chimera Client and Server with the optional `tsubasa` feature for TCP and UDP Streams |
 | `session::StreamPeer` | Manage a peer, stream token, path changes and session replacement |
 | `streams::Connection` | Drive a socket loop with explicit queue, pacing and flow control |
-| [Interoperability suite](interop/README.md) | Compare both Rust endpoints against a pinned Go build |
+| [Interoperability suite](interop/README.md) | Compare Go, Rust, Mihomo and Chimera clients and servers |
 
 The implementation supports hybrid handshakes, short headers and reports,
 adaptive FEC, link sizing and multipath scheduling. The reference is
@@ -23,11 +26,22 @@ before using it. TUN is outside the project's scope.
 
 ## Download the UDP relay
 
-Find the latest preview on [GitHub Releases](https://github.com/MFSGA/tsubasa-rs/releases).
+Download [v0.1.0-alpha.1](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.1.0-alpha.1)
+for [Linux x86_64][linux-x64], [Linux ARM64][linux-arm],
+[Windows x86_64][windows] or [Apple Silicon][macos].
 Each archive includes both commands, [setup instructions](docs/QUICKSTART.md),
-the source revision and license notices. Verify it against `SHA256SUMS`
-on the release page. The standalone commands forward UDP to one fixed
-destination. Use the library for multiplexed TCP and UDP Streams.
+the source revision and license notices. Verify it against [SHA256SUMS][hashes].
+The Linux binaries are static. Windows executables lack Authenticode
+signatures and macOS binaries have not been notarized.
+The commands forward UDP to one fixed destination. For multiplexed TCP
+and UDP Streams, use the library or build the [Chimera adapters](docs/chimera.md)
+from source.
+
+[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-x86_64.tar.gz
+[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-arm64.tar.gz
+[windows]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-windows-x86_64.zip
+[macos]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-macos-arm64.tar.gz
+[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/SHA256SUMS
 
 The [manual build workflow](.github/workflows/binaries.yml) runs a
 seven-size UDP exchange on each target before uploading the archive.
@@ -65,7 +79,9 @@ policy before opening a destination.
 The [current report](interop/results/main/README.md) includes raw results
 for Go → Go, Rust → Go, Go → Rust and Rust → Rust. It measures payload
 throughput, RTT percentiles, loss recovery and active transfers across
-session changes. These are local tests with controlled impairments.
+session changes. The [Streams report](interop/results/main/chimera/README.md)
+also covers all 16 client and server pairings with Mihomo and Chimera.
+The tests use loopback, with controlled impairments in selected workloads.
 Real networks can have different bottlenecks, loss patterns and latency.
 
 ```sh

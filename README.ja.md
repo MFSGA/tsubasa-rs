@@ -1,0 +1,132 @@
+# tsubasa-rs
+
+[English](README.md) · [简体中文](README.zh-CN.md) · 日本語
+
+[Tsubasa](https://github.com/AFK-in-RL/tsubasa) Wire v2 を Rust で独自に実装した、
+非商用向けのプロジェクトです。2 つのコマンドラインツールで UDP を中継できます。
+ライブラリを使うと、信頼性のあるバイトストリームとベストエフォートの UDP フローを
+同じ認証済みセッション上で多重化できます。宛先へのアクセス許可、経路の選択、
+接続の確立は組み込み先のアプリケーションが担当します。
+
+| インターフェース | 用途 |
+|---|---|
+| `tsubasa-client` と `tsubasa-server` | 固定の UDP 宛先にデータグラムを転送する |
+| [Tokio アダプター](docs/tokio.md) | `AsyncRead` / `AsyncWrite` 対応のストリームや UDP フローを開く、またはユーザーの識別情報とともに受け付ける |
+| [設定プロファイル](docs/profiles.md) | Mihomo 互換のプロキシとリスナーの設定を JSON Schema で検証する |
+| [Chimera との連携](docs/chimera.md) | オプションの `tsubasa` 機能を有効にして Chimera Client と Server をビルドし、Streams で TCP と UDP を扱う |
+| `session::StreamPeer` | ピア、ストリームトークン、経路の変更、セッションの切り替えを管理する |
+| `streams::Connection` | ソケットのイベントループでキュー、送信ペース、フロー制御を管理する |
+| [相互運用テスト](interop/README.md) | Go、Rust、Mihomo、Chimera のクライアントとサーバーを比較する |
+
+ハイブリッドハンドシェイク、短縮ヘッダーと短縮レポート、適応型 FEC、
+経路に応じたパケットサイズの調整、マルチパス送信のスケジューリングに対応しています。
+比較対象は [Go 版 main の e06cc89](https://github.com/AFK-in-RL/tsubasa/commit/e06cc89237427763668f77b8517386c28983a465) です。
+本プロジェクトは実験段階です。使用前に[検証範囲と制限](PRODUCTION-READINESS.md)を
+確認してください。TUN モードは対象外です。
+
+## UDP 中継ツールのダウンロード
+
+[プレビュー版 v0.1.0-alpha.1](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.1.0-alpha.1)
+は [Linux x86_64][linux-x64]、[Linux ARM64][linux-arm]、
+[Windows x86_64][windows]、[Apple Silicon][macos] に対応しています。
+各アーカイブには両方のコマンド、[セットアップ手順](docs/QUICKSTART.md)、
+ソースのリビジョン、ライセンス表記が含まれます。[SHA256SUMS][hashes] で
+ダウンロードしたファイルを検証してください。Linux 版は静的リンクです。
+Windows 版には Authenticode 署名がなく、macOS 版は未公証です。
+コマンドラインツールは固定の宛先に UDP を転送します。TCP と UDP を Streams で
+多重化する場合は、ライブラリを利用するか、[Chimera アダプター](docs/chimera.md)を
+ソースからビルドしてください。
+
+[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-x86_64.tar.gz
+[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-arm64.tar.gz
+[windows]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-windows-x86_64.zip
+[macos]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-macos-arm64.tar.gz
+[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/SHA256SUMS
+
+[手動ビルドのワークフロー](.github/workflows/binaries.yml)は、各環境で 7 種類の
+サイズの UDP データグラムを送受信してからアーカイブをアップロードします。
+ワークフローが持つリポジトリへの権限は読み取りのみです。リリースの公開は別途行います。
+
+## UDP 中継を試す
+
+ソースからビルドするには `cargo build --release --locked` を実行します。
+両方の端末で環境変数 `TSUBASA_PASSWORD` に同じ空でない秘密の値を設定してください。
+`127.0.0.1:9000` で UDP サービスを立ち上げ、先にサーバーを起動します。
+
+```sh
+target/release/tsubasa-server -listen 127.0.0.1:15300 -upstream 127.0.0.1:9000 -hybrid -cc -fec
+```
+
+もう一方の端末でクライアントを起動します。アプリケーション側では 1 つの
+UDP ソケットから `127.0.0.1:15301` にデータグラムを送信します。
+
+```sh
+target/release/tsubasa-client -listen 127.0.0.1:15301 -server 127.0.0.1:15300 -hybrid -cc -fec
+```
+
+## アプリケーションへの組み込み
+
+Cargo のパッケージ名は `tsubasa-wire-research` です。
+[Tokio](docs/tokio.md) を使うには、オプションの `transport` 機能を有効にします。
+[トランスポートガイド](docs/transport.md)と、[Streams](examples/streams.rs)、
+[セッション移行](examples/migrate.rs)、[パケットサイズの制限](examples/limits.rs)の
+サンプルを参照してください。サンプルはループバック上で固定のテスト鍵を使用します。
+実際に組み込む際はサービスごとに認証情報を用意し、宛先に接続する前に
+アクセス権限を確認してください。
+
+## 相互運用性の検証
+
+[現在のレポート](interop/results/main/README.md)には Go → Go、Rust → Go、
+Go → Rust、Rust → Rust の実測データがあります。ペイロードのスループット、
+往復時間のパーセンタイル値、パケット損失からの復旧、通信中のセッション移行を測定します。
+[Streams のレポート](interop/results/main/chimera/README.md)では Mihomo と
+Chimera を含む全 16 通りの組み合わせを検証しています。テストはループバックで実施し、
+一部の条件では意図的に回線障害を加えています。実際のネットワークではボトルネック、
+損失パターン、遅延が異なる場合があります。
+
+```sh
+git clone --no-checkout https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+git -C ../tsubasa switch --detach "$(cat interop/upstream.rev)"
+nix develop .#interop -c ./interop/batch.sh first-run core
+```
+
+CI はプロトコルの変更時、プルリクエスト時、手動実行時に、
+[固定したリビジョン](interop/upstream.rev)と上流ブランチを比較します。
+新しいリビジョンを採用する際は、変更内容を確認し、固定するリビジョンを更新して
+[比較テスト](interop/README.md)を実行してください。比較処理はブランチを変更しません。
+
+## NixOS での開発
+
+Nix flakes を有効にした x86_64-linux または aarch64-linux で、
+リポジトリのルートから次のコマンドを実行します。
+
+```sh
+nix develop
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+開発シェルには Rust 1.101.0、Cargo、rustfmt、Clippy、C リンカーと標準ライブラリの
+ソースが含まれ、`RUST_SRC_PATH` が設定されます。初回の実行時に Nix パッケージと
+Cargo の依存関係がダウンロードされる場合があります。単一のコマンドを実行するには
+`nix develop -c cargo test --locked` を使います。direnv と nix-direnv を導入済みなら、
+`.envrc` を確認してから一度 `direnv allow` を実行すると、以後は自動で読み込まれます。
+
+任意の Go ループバックテストは既定でスキップされます。
+[相互運用テストの手順](interop/README.md)に従い、Go 1.27.5 の参照実装を
+別途ビルドしてください。`nix develop .#interop` では同じ Rust ツールチェーンに
+Go 1.27.5 が加わります。Nix を使わない環境では、rustup が `rust-toolchain.toml`
+を読み、同じバージョンを選択します。Rust の更新時は `nix flake update rust-overlay`
+を実行し、同ファイルの `channel` を `nix develop -c rustc -V` が示すバージョンに合わせてください。
+
+## 謝辞とライセンス
+
+[プロトコル仕様](https://github.com/AFK-in-RL/tsubasa/blob/e06cc89237427763668f77b8517386c28983a465/PROTOCOL.md)
+と Go の参照実装を公開した [AFK-in-RL と Tsubasa のコントリビューター](https://github.com/AFK-in-RL/tsubasa)
+に感謝します。本プロジェクトは独立して保守されています。
+
+ライセンスは上流と同じ [PolyForm Noncommercial License 1.0.0](LICENSE) です。
+条項を確認し、再配布時には[必須の表記](NOTICE)を残してください。
+
+Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
