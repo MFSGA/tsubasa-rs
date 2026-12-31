@@ -62,3 +62,26 @@ has no external network deployment or production configuration.
 Current verification: 31 normal Rust tests and one separately executed local
 Go-core loopback test pass, along with formatting and Clippy. See
 PRODUCTION-READINESS.md for the remaining limits.
+
+## NixOS development
+
+With Nix flakes enabled on x86_64-linux or aarch64-linux, run from the
+repository root:
+
+```sh
+nix develop
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+The shell provides Rust 1.101.0, Cargo, rustfmt, Clippy, a C linker and
+standard library sources via `RUST_SRC_PATH`. The first run may download
+Nix packages and Cargo dependencies. For a single command, use
+`nix develop -c cargo test --locked`. With direnv and nix-direnv installed,
+review `.envrc` and run `direnv allow` once for automatic shell loading.
+
+The optional Go loopback test stays ignored by default. It requires a
+separately built Go 1.27.5 reference executable as described in
+[interop/README.md](interop/README.md). Run `nix develop .#interop` for the same Rust toolchain plus Go 1.27.5.
+Update Rust independently with `nix flake update rust-overlay`.
