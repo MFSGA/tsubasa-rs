@@ -324,8 +324,9 @@ impl Connection {
             let next = self.pending.get_mut(&id)?.front_mut()?;
             let old = next.len();
             let consumed = match next {
+                Pending::Datagram(..) => break,
                 Pending::Frame(f) => {
-                    if f[0] == 10 || f.len() > available {
+                    if f.len() > available {
                         break;
                     }
                     packet.extend_from_slice(f);
@@ -375,28 +376,68 @@ impl Connection {
         }
         (packet.len() > begin).then_some(last)
     }
-    pub(super) fn take_datagram(&mut self, packet: &mut Vec<u8>) -> bool {
-        while let Some(index) = self.choose() {
-            let id = self.scheduled[index];
-            let Pending::Frame(f) = &self.pending[&id][0] else {
-                break;
-            };
-            if f[0] != 10 {
-                break;
-            }
-            let n = f.len();
-            let fits = packet.len() + n <= self.mtu;
-            if fits {
-                packet.extend(f);
-            } else {
-                self.encoder.stats.oversized_datagrams += 1;
-            }
-            self.debit(id, index, n, true);
-            if fits {
-                return true;
-            }
+    // Keep the age limit across streams, even behind a pending OPEN.
+    pub(super) fn drop_oldest(&mut self) {
+        let id = self.datagram_order.pop_front().unwrap();
+        let q = self.pending.get_mut(&id).unwrap();
+        let at = q
+            .iter()
+            .position(|f| matches!(f, Pending::Datagram(..)))
+            .unwrap();
+        let n = q.remove(at).unwrap().len();
+        self.frames -= 1;
+        self.queued -= n;
+        if let Some(s) = self.streams.get_mut(&id) {
+            s.waiting_bytes -= n;
         }
-        false
+        if q.is_empty() {
+            self.pending.remove(&id);
+            self.scheduled.retain(|&i| i != id);
+        }
+        self.encoder.stats.dropped_datagrams += 1;
+    }
+    pub(super) fn take_datagram(&mut self, packet: &mut Vec<u8>, now: Instant) -> bool {
+        let start = packet.len();
+        let limit = self.mtu
+            - if self.encoder.policy.compact && self.clock.budget.is_some() {
+                6
+            } else {
+                0
+            };
+        while let Some(&first) = self.datagram_order.front() {
+            let Some(best) = self.choose() else { break };
+            if self.priority(self.scheduled[best]).0 != 1 {
+                break;
+            }
+            let index = if self.priority(first).0 == 1 {
+                self.scheduled.iter().position(|&id| id == first).unwrap()
+            } else {
+                best
+            };
+            let id = self.scheduled[index];
+            let Pending::Datagram(f, at) = &self.pending[&id][0] else {
+                unreachable!()
+            };
+            let n = f.len();
+            let age = now.saturating_duration_since(*at);
+            if age > Duration::from_millis(50) {
+                self.encoder.crowded(now);
+                self.encoder.stats.dropped_datagrams += 1;
+            } else if start + n > limit {
+                self.encoder.stats.oversized_datagrams += 1;
+            } else if packet.len() + n > limit {
+                break;
+            } else {
+                if age > stripe::brief::SPAN {
+                    self.encoder.crowded(now);
+                }
+                packet.extend_from_slice(f);
+            }
+            self.datagram_order
+                .remove(self.datagram_order.iter().position(|&i| i == id).unwrap());
+            self.debit(id, index, n, true);
+        }
+        packet.len() > start
     }
 }
 
@@ -571,6 +612,104 @@ mod tests {
             panic!()
         };
         assert_eq!(data[0], sent);
+    }
+
+    #[test]
+    fn bounded_datagram_queue_respects_global_age_and_credit() {
+        let mut c = Connection::new(11, true);
+        let now = Instant::now();
+        let ids = [c.open_udp("a").unwrap(), c.open_udp("b").unwrap()];
+        for i in 0..66 {
+            c.send_datagram_at(ids[i % 2], &[i as u8], now).unwrap();
+        }
+        assert_eq!(c.datagram_order.len(), 64);
+        assert_eq!(c.coding_stats().dropped_datagrams, 2);
+        let later = now + Duration::from_millis(51);
+        while let Some(p) = c.poll_transmit(later) {
+            assert!(
+                wire::parse(&p)
+                    .unwrap()
+                    .items
+                    .iter()
+                    .all(|f| matches!(f, Item::Open(..)))
+            );
+        }
+        assert_eq!(c.coding_stats().dropped_datagrams, 66);
+        assert_eq!((c.frames, c.queued, c.datagram_order.len()), (0, 0, 0));
+        assert!(c.streams.values().all(|s| s.waiting_bytes == 0));
+        for i in 0..4 {
+            c.send_datagram_at(ids[i % 2], &[i as u8], later).unwrap();
+        }
+        let packet = c.poll_transmit(later).unwrap();
+        let events = wire::parse(&packet).unwrap().items;
+        assert_eq!(events.len(), 4);
+        for (i, event) in events.iter().enumerate() {
+            assert!(matches!(event,Item::Datagram(id,data) if *id==ids[i%2] && *data==[i as u8]));
+        }
+    }
+
+    #[test]
+    fn brief_repairs_without_replaying_datagrams_or_extending_lifetime() {
+        for size in [400, 1000] {
+            let mut c = Connection::new(5, true);
+            let mut peer = Connection::new(5, false);
+            let t = Instant::now();
+            c.set_send_budget(SendBudget {
+                window: 50000,
+                ..example()
+            })
+            .unwrap();
+            c.encoder.policy.compact = true;
+            let id = c.open_udp("echo").unwrap();
+            peer.receive_at(&c.poll_transmit(t).unwrap(), t).unwrap();
+            c.receive_at(&peer.poll_transmit(t).unwrap(), t).unwrap();
+            assert!(matches!(peer.poll_event(), Some(Event::Opened { .. })));
+            c.set_initial_path(20000, 1200, 0.05).unwrap();
+            let bytes = vec![42; size];
+            c.send_datagram_at(id, &bytes, t).unwrap();
+            let original = c.poll_transmit(t).unwrap();
+            let pn = wire::parse(&original).unwrap().pn;
+            assert_eq!(wire::parse(&original).unwrap().member, Some((pn, 0)));
+            for ms in 0..12 {
+                let at = t + Duration::from_millis(ms);
+                while let Some(repair) = c.poll_transmit(at) {
+                    assert!(
+                        !wire::parse(&repair)
+                            .unwrap()
+                            .items
+                            .iter()
+                            .any(|f| matches!(f, Item::Datagram(..)))
+                    );
+                    peer.receive_at(&repair, at).unwrap();
+                }
+            }
+            assert_eq!(peer.rebuilt_packets(), 1);
+            peer.receive_at(&original, t + Duration::from_millis(15))
+                .unwrap();
+            assert!(
+                matches!(peer.poll_event(),Some(Event::Datagram{id:i,bytes:b}) if i==id && b==bytes)
+            );
+            assert!(peer.poll_event().is_none());
+            assert!(c.coding_stats().datagram_repairs > 0);
+            let sent = c.coding_stats().datagram_repairs;
+            for ms in [35, 80, 180, 600] {
+                let at = t + Duration::from_millis(ms);
+                while let Some(p) = c.poll_transmit(at) {
+                    assert!(
+                        wire::parse(&p)
+                            .unwrap()
+                            .items
+                            .iter()
+                            .all(|f| matches!(f, Item::Repair(_)))
+                    );
+                }
+            }
+            assert!(c.coding_stats().datagram_repairs > sent);
+            let at = t + Duration::from_millis(1100);
+            assert!(c.poll_transmit(at).is_none());
+            assert_eq!(c.coding_stats().abandoned_datagrams, 1);
+            assert!(c.encoder.earliest().is_none());
+        }
     }
 
     #[test]

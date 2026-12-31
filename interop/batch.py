@@ -52,6 +52,32 @@ def summarize(root):
                 group = [r for r in data if [r["client"], r["server"]] == row[:2] and r[axis] == mode]
                 check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
                 row.append(median(float(r["echo_mbps"]) for r in group))
+    if (root / "brief.csv").exists():
+        with (root / "brief.csv").open() as f:
+            data = list(csv.DictReader(f))
+        check(len(data) == 12, "partial inline loss trial set")
+        for row in rows:
+            group = [r for r in data if [r["client"], r["server"]] == row[:2]]
+            check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
+            for r in group:
+                count = int(r["echoes"])
+                check(0 < count <= 64 and int(r["echoed_bytes"]) == count * 512
+                      and r["up_drops"] == r["down_drops"] == "2" and r["sent_bytes"] == "32768"
+                      and r["mode"] == "brief" and r["streams"] == "4", r)
+                if r["client"] == "Rust":
+                    check(int(r["rust_sources"]) > 0 and int(r["rust_groups"]) > 0, r)
+            row.append(sum(int(r["echoes"]) for r in group))
+        with (root / "serial.csv").open() as f:
+            data = list(csv.DictReader(f))
+        check(len(data) == 12, "partial serial inline loss trial set")
+        for row in rows:
+            group = [r for r in data if [r["client"], r["server"]] == row[:2]]
+            check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
+            for r in group:
+                check(r["sent_bytes"] == r["echoed_bytes"] == "32768"
+                      and r["up_drops"] == r["down_drops"] == "2"
+                      and r["mode"] == "serial" and r["streams"] == "4", r)
+            row.append(median(float(r["echo_mbps"]) for r in group))
     if (root / "migration.csv").exists():
         with (root / "migration.csv").open() as f:
             migrations = list(csv.DictReader(f))
@@ -157,6 +183,8 @@ def summarize(root):
     with (root / "summary.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
         columns = "client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
+        if (root / "brief.csv").exists():
+            columns += " brief_echoes_of_192 serial_mbps"
         if (root / "migration.csv").exists():
             columns += " migration_mbps migration_loss_mbps"
         if (root / "pressure.csv").exists():

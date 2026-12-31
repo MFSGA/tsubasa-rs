@@ -28,8 +28,21 @@ pub(crate) struct Rates {
     last: Option<Instant>,
     all: Count,
     own: Count,
+    spells: Count,
+    previous: Option<Instant>,
 }
 impl Rates {
+    pub fn spells(self) -> f64 {
+        self.spells.loss().min(0.8)
+    }
+    pub(super) fn spell(&mut self, now: Instant, sent: u64, lost: u64) {
+        if sent > 0 {
+            let weight = self.previous.replace(now).map_or(1., |t| {
+                (-now.saturating_duration_since(t).as_secs_f64() / 10.).exp()
+            });
+            self.spells.add(weight, sent as f64, (sent - lost) as f64);
+        }
+    }
     pub fn loss(self) -> f64 {
         self.all.loss()
     }

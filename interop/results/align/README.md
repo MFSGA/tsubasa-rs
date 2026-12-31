@@ -223,6 +223,18 @@ finding stalls and regressions. They do not characterize a physical link.
   In [40 more skewed transfers](copies/skew-repeat.csv) the faster path
   carried 87.7%, 77.1%, 77.2% and 91.2% of large uploads, and 83.6%,
   78.6%, 87.4% and 75.1% of large downloads.
+- [Short-lived datagram stripes](brief/summary.csv) matched 256 close
+  deadlines, 240 conditional repair budgets and the lifetime of three
+  packets sent by the Go engine. A [forward-only experiment](brief/forward-only-incomplete.csv)
+  stopped on the second Rust → Rust serial run after 15 seconds.
+  The Go send path marks even pure datagram members for repair for
+  up to one second. With that correction, all four pairs returned
+  192/192 burst echoes and 192/192 serial echoes in the regular batch.
+  [Ten more bursts](brief/brief-repeat.csv) and [ten serial runs](brief/serial-repeat.csv)
+  per pair returned 5,120/5,120 datagrams, with 320 packets deliberately
+  dropped across the two tests. Rust → Go and Rust → Rust sent 320
+  source packets each for the extra bursts and 79 and 90 repairs.
+  Their clients rebuilt 19 and 20 incoming packets respectively.
 
 ## Migration fixture
 
@@ -282,6 +294,21 @@ uses two paths in one session and 16 requests of 1 KiB. It drops the
 4th, 7th and 13th packets of at least 800 bytes per direction in the
 loss case. The four path counters count large packets before loss.
 `rust_copies` comes from the Rust client and is empty for Go clients.
+
+## Inline datagrams
+
+From the brief batch, `python3 interop/streams.py out.csv brief` sends four
+flows of 16 distinct 512-byte datagrams in a single burst. In each direction
+the relay drops the fifth and thirteenth nonzero-session packets of at
+least 500 bytes. Each client reads for 1.1 seconds, verifies each inverted
+payload and its flow and rejects duplicates. The per-run CSV reports the
+last reply in microseconds and the actual number of replies out of 64.
+The summary adds the counts from three runs per pairing. Client-side
+Rust counters count packets, including repair packets and recovered
+sources. A lost packet can contain several datagrams. A separate
+`serial` run uses identical drops with one outstanding request per flow.
+Each of 64 replies must arrive before the application deadline. Neither
+fixture retries application messages.
 
 ## Repair computation
 

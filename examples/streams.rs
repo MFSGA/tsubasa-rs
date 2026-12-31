@@ -45,6 +45,9 @@ fn main() -> R<()> {
     }
     let sock = UdpSocket::bind(if client { "127.0.0.1:0".parse()? } else { addr })?;
     tune_buffers(&sock);
+    let brief = args.get(3).is_some_and(|s| s == "brief");
+    let mut seen = 0u64;
+    let mut last = 0;
     let mode = args.get(3).map(|mode| mode == "packet");
     let mut session = if client {
         sock.connect(addr)?;
@@ -78,7 +81,9 @@ fn main() -> R<()> {
             if mode.is_some() {
                 let id = c.open_udp("echo.test:7")?;
                 requests.insert(id, (16 * j) as u8);
-                outgoing.push((id, vec![(16 * j) as u8; 512]));
+                for i in 0..if brief { 16 } else { 1 } {
+                    outgoing.push((id, vec![(16 * j + i) as u8; 512]));
+                }
                 continue;
             }
             let id = c.open("echo.test:7")?;
@@ -98,6 +103,15 @@ fn main() -> R<()> {
                         bytes.iter_mut().for_each(|b| *b ^= 255);
                         if client {
                             let index = requests.get_mut(&id).ok_or("unknown UDP flow")?;
+                            if brief {
+                                let n = bytes[0];
+                                assert_eq!(n / 16, *index / 16);
+                                assert_eq!(bytes, vec![n; 512]);
+                                assert_eq!(seen & (1 << n), 0);
+                                seen |= 1 << n;
+                                last = start.elapsed().as_micros();
+                                continue;
+                            }
                             assert_eq!(bytes, vec![*index; 512]);
                             *index += 1;
                             if *index % 16 == 0 {
@@ -159,6 +173,20 @@ fn main() -> R<()> {
             for (id, payload) in outgoing.drain(..) {
                 session.send_stream_datagram(&sock, peer, seq, c.token(), id, &payload)?;
                 seq += 1;
+            }
+            if client && brief && start.elapsed() >= Duration::from_millis(1100) {
+                let a = c.coding_stats();
+                println!(
+                    "verified 4 {} {last} {} {} {} {} {} {}",
+                    seen.count_ones() * 512,
+                    a.datagram_sources,
+                    a.datagram_groups,
+                    a.datagram_repairs,
+                    a.dropped_datagrams,
+                    a.abandoned_datagrams,
+                    c.rebuilt_packets()
+                );
+                return Ok(());
             }
             if client && done == 4 && mode.is_some() {
                 println!("verified 4 32768 {}", start.elapsed().as_micros());

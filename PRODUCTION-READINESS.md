@@ -41,7 +41,9 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   stripe repairs, gap feedback and retry timers. UDP flows support in-band
   and separate packets. The Rust sender uses groups of 64 to 256
   packets and shorter tails. With delivery estimates it applies byte-window
-  pacing and feedback timers. [Same-peer session replacement](interop/results/align/README.md#migration-fixture)
+  pacing and feedback timers. Clocked inline datagrams can be protected
+  for one second using [brief stripes](interop/results/align/README.md#inline-datagrams).
+  Delivery is best effort. [Same-peer session replacement](interop/results/align/README.md#migration-fixture)
   preserves stream state under load with a two-second receive grace period
   for up to eight previous sessions. A smaller replacement can carry
   queued data and half-size repairs. It still needs room for a repair of

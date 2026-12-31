@@ -106,12 +106,20 @@ pub struct CodingStats {
     pub oversized_datagrams: u64,
     /// Additional transmissions of a numbered packet on a second path.
     pub copies: u64,
+    /// Inline datagrams use an independent stripe and a bounded recovery time.
+    pub datagram_sources: u64,
+    pub datagram_groups: u64,
+    pub datagram_repairs: u64,
+    pub dropped_datagrams: u64,
+    /// Already sent packets still unconfirmed when their stripe expired.
+    pub abandoned_datagrams: u64,
 }
 
 /// Defer byte framing until the path and packet header are known. A stream
 /// queue can also contain OPEN, control traffic and inline datagrams.
 enum Pending {
     Frame(Vec<u8>),
+    Datagram(Vec<u8>, Instant),
     Bytes {
         offset: u64,
         data: VecDeque<u8>,
@@ -122,12 +130,13 @@ impl Pending {
     fn tag(&self) -> u8 {
         match self {
             Self::Frame(f) => f[0],
+            Self::Datagram(..) => 10,
             Self::Bytes { .. } => 1,
         }
     }
     fn len(&self) -> usize {
         match self {
-            Self::Frame(f) => f.len(),
+            Self::Frame(f) | Self::Datagram(f, _) => f.len(),
             Self::Bytes { data, fin, .. } => data.len() + usize::from(*fin),
         }
     }
@@ -152,6 +161,7 @@ pub struct Connection {
     initial: u64,
     pending: BTreeMap<u64, VecDeque<Pending>>,
     scheduled: VecDeque<u64>,
+    datagram_order: VecDeque<u64>,
     frames: usize,
     queued: usize,
     sent: BTreeMap<u64, Sent>,
@@ -194,6 +204,7 @@ impl Connection {
             initial: WINDOW,
             pending: BTreeMap::new(),
             scheduled: VecDeque::new(),
+            datagram_order: VecDeque::new(),
             frames: 0,
             queued: 0,
             sent: BTreeMap::new(),
@@ -408,13 +419,18 @@ impl Connection {
         }
         self.open(&format!("udp:{target}"))
     }
-    /// Legacy in-band DATAGRAM. Never retransmit application datagrams.
+    /// Best-effort in-band datagram. With Cap312, parity can fill gaps
+    /// temporarily. The application datagram is never sent as a retry.
     pub fn send_datagram(&mut self, id: u64, data: &[u8]) -> R<()> {
+        self.send_datagram_at(id, data, Instant::now())
+    }
+    /// Queue an in-band datagram using the same clock as poll_transmit.
+    pub fn send_datagram_at(&mut self, id: u64, data: &[u8], now: Instant) -> R<()> {
         let s = self.streams.get(&id).ok_or("unknown stream")?;
         if self.closed
             || !s.opened
             || s.finished
-            || data.len() + 32 > self.mtu
+            || data.len() + 64 > self.mtu
             || self.frames >= MAX_PACKETS
         {
             return Err("datagram unavailable".into());
@@ -422,7 +438,11 @@ impl Connection {
         let mut f = vec![10];
         numbers(&mut f, &[id, data.len() as u64]);
         f.extend(data);
-        self.enqueue(id, f);
+        if self.datagram_order.len() >= 64 {
+            self.drop_oldest();
+        }
+        self.datagram_order.push_back(id);
+        self.queue(id, Pending::Datagram(f, now));
         Ok(())
     }
     fn datagram(&mut self, id: u64, data: &[u8]) -> R<()> {
@@ -914,10 +934,13 @@ impl Connection {
         data
     }
     fn needs_probe(&self) -> bool {
-        !self.sent.is_empty() || self.clock.in_flight() && !self.pending.is_empty()
+        !self.sent.is_empty()
+            || self.encoder.has_brief()
+            || self.clock.in_flight() && !self.pending.is_empty()
     }
     fn poll_numbered(&mut self, now: Instant, reserve: usize) -> Option<Vec<u8>> {
         self.encoder.burst_repair = false;
+        self.encoder.expire(self.pn + 1, now, self.mtu);
         if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
             let first = self.encoder.earliest().unwrap_or(self.pn);
@@ -963,7 +986,6 @@ impl Connection {
                 }
             }
         }
-        self.encoder.expire(self.pn + 1, now, self.mtu);
         // Limit new source data separately from the wire's far larger
         // retention span. Repairs must still be able to close the gap.
         if !self.encoder.owed()
@@ -1007,7 +1029,11 @@ impl Connection {
         if self.clock.budget.is_none() && self.sent.len() >= 32 {
             return None;
         }
-        if self.take_datagram(&mut p) {
+        if self.take_datagram(&mut p, now) {
+            if self.encoder.policy.compact && self.clock.budget.is_some() {
+                self.encoder
+                    .datagram(pn, &mut p, now, self.mtu, self.trip());
+            }
             self.pn = pn;
             return Some(p);
         }
@@ -1062,6 +1088,7 @@ impl Connection {
         self.sent.clear();
         self.pending.clear();
         self.scheduled.clear();
+        self.datagram_order.clear();
         self.stripes.clear();
         self.streams.clear();
         self.events.clear();

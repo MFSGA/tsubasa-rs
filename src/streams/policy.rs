@@ -93,6 +93,7 @@ impl Loss {
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Policy {
     pub loss: Loss,
+    pub spell_loss: f64,
     pub bdp: usize,
     pub mss: usize,
     pub passed: usize,
@@ -114,9 +115,18 @@ impl Policy {
             && (self.drops == 0 || mtu < self.drops)
     }
     pub(super) fn budget(&self, job: &Demand) -> usize {
+        self.grant(job, None, false)
+    }
+    pub(super) fn brief_budget(&self, job: &Demand, again: f64) -> usize {
+        self.grant(job, Some(again), false)
+    }
+    pub(super) fn brief_retry(&self, job: &Demand, again: f64) -> usize {
+        self.grant(job, Some(again), true)
+    }
+    fn grant(&self, job: &Demand, again: Option<f64>, reactive: bool) -> usize {
         let conf = if job.critical {
             0.999
-        } else if self.limited || job.tail || job.need > 0 {
+        } else if (self.limited || job.need > 0) && again.is_none() || job.tail || reactive {
             0.97
         } else {
             0.5
@@ -128,6 +138,20 @@ impl Policy {
         if conf < 0.97 {
             p = p.min(self.background.unwrap_or(1.));
         }
+        if again.is_some() {
+            p = p.max(self.spell_loss);
+        }
+        // When the preceding packet was lost, use the reported conditional
+        // probability. Keep the long-run incidence of a run unchanged.
+        let q = again.unwrap_or_default().min(0.8).max(p);
+        let covered = |prob: f64| {
+            if job.need == 0 && q > 0. {
+                1. - p / q * (1. - prob) >= conf
+            } else {
+                prob >= conf
+            }
+        };
+        let p = q;
         let cap = 2 * job.cut * job.k + 8;
         if p == 0. {
             return job.need.min(cap);
@@ -138,7 +162,7 @@ impl Policy {
                 return false;
             }
             if job.cut == 1 || job.flying == 0 {
-                return at_least(count + job.flying, job.need + job.flying, 1. - p) >= conf;
+                return covered(at_least(count + job.flying, job.need + job.flying, 1. - p));
             }
             let mut received = binomial(count, 1. - p);
             for i in (0..count).rev() {
@@ -150,7 +174,7 @@ impl Policy {
                 .take_while(|(lost, _)| job.need + lost * job.cut <= count)
                 .map(|(lost, chance)| chance * received[job.need + lost * job.cut])
                 .sum::<f64>();
-            prob >= conf
+            covered(prob)
         };
         if enough(0) {
             return 0;

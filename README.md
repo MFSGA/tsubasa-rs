@@ -78,7 +78,19 @@ After `Connection::open_udp`, check `Session::separate_datagrams`.
   sequence number. Route received DATA by peer and `streams::datagram_token`
   to `Connection::receive_datagram_packet`.
 - Otherwise use `Connection::send_datagram` and drain `poll_transmit`
-  as for byte streams.
+  as for byte streams. `send_datagram_at` uses a host-supplied timestamp.
+  The queue keeps the most recent 64 datagrams across all flows and drops
+  entries older than 50 ms. A datagram needs 64 bytes of framing headroom.
+
+A clocked Streams connection that negotiates the short format protects
+in-band datagrams with separate FEC groups. Consecutive packets can
+share a group for up to 8 ms. Repairs account for consecutive losses
+reported by the receiver. The sender can issue fresh repair symbols for
+up to one second and never replays the raw datagram. Short-format support
+and a delivery budget come from `update_stream` or `flush_stream` with CC
+enabled. Check `coding_stats()` for source packets, groups, repairs, queue
+drops, size drops and packets unconfirmed at expiry. A packet can carry
+multiple datagrams.
 
 Both deliver `Event::Datagram`. The application should expect UDP loss
 and reordering. OPEN and FIN still use reliable delivery. Keep reading

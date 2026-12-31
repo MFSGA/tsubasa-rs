@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,8 +45,9 @@ func main() {
 		return
 	}
 	udp := len(os.Args) > 3
+	brief := udp && os.Args[3] == "brief"
 	if udp {
-		cfg.CC = os.Args[3] == "inline"
+		cfg.CC = os.Args[3] == "inline" || brief
 	}
 	if server {
 		ud, e := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -110,6 +112,8 @@ func main() {
 	}
 	t := time.Now()
 	var wg sync.WaitGroup
+	var counts [4]int
+	var last [4]int64
 	for j := 0; j < 4; j++ {
 		wg.Add(1)
 		go func() {
@@ -118,6 +122,27 @@ func main() {
 				st, e := c.OpenUDP("echo.test:7")
 				check(e)
 				defer st.Close()
+				if brief {
+					for i := 0; i < 16; i++ {
+						check(st.SendDatagram(bytes.Repeat([]byte{byte(16*j + i)}, 512)))
+					}
+					check(st.SetReadDeadline(t.Add(1100 * time.Millisecond)))
+					var seen [16]bool
+					for {
+						data, e := st.ReadDatagram()
+						if errors.Is(e, os.ErrDeadlineExceeded) {
+							return
+						}
+						check(e)
+						n := int(^data[0])
+						if n/16 != j || seen[n%16] || !bytes.Equal(data, bytes.Repeat([]byte{data[0]}, 512)) {
+							panic("invalid brief echo")
+						}
+						seen[n%16] = true
+						counts[j]++
+						last[j] = time.Since(t).Microseconds()
+					}
+				}
 				for i := 0; i < 16; i++ {
 					payload := bytes.Repeat([]byte{byte(16*j + i)}, 512)
 					check(st.SendDatagram(payload))
@@ -151,6 +176,10 @@ func main() {
 		}()
 	}
 	wg.Wait()
+	if brief {
+		fmt.Println("verified", 4, (counts[0]+counts[1]+counts[2]+counts[3])*512, max(last[0], last[1], last[2], last[3]))
+		return
+	}
 	if udp {
 		fmt.Println("verified", 4, 4*16*512, time.Since(t).Microseconds())
 		return

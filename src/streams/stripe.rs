@@ -1,5 +1,6 @@
 //! Go stripe members are coded as whole packets or two length-prefixed halves.
 //! Solve only for unknown symbols so long stripes with a few gaps are cheap.
+pub(super) mod brief;
 use super::*;
 use crate::fec::{add_scaled, mixed_seed, recover_stripe, symbol, unpack_symbol};
 
@@ -100,6 +101,7 @@ const QUIET: Duration = Duration::from_millis(2);
 
 #[derive(Default)]
 struct Block {
+    brief: Option<brief::Brief>,
     lane: usize,
     policy: Policy,
     members: Vec<(u64, Vec<u8>)>,
@@ -128,7 +130,7 @@ impl Block {
         head + header + self.longest
     }
     fn halve(&mut self) -> bool {
-        if self.cut != 1 {
+        if self.brief.is_some() || self.cut != 1 {
             return false;
         }
         self.cut = 2;
@@ -179,6 +181,7 @@ impl Block {
         let seed = crate::fec::seed(0, self.sent);
         let width = self.longest.div_ceil(self.cut) + 2;
         let mut f = wire::SymbolHeader {
+            brief: self.brief.is_some(),
             first,
             span: last - first,
             k,
@@ -207,6 +210,9 @@ impl Block {
 
 #[derive(Default)]
 pub(super) struct Encoder {
+    schedule: brief::Schedule,
+    briefs: usize,
+    again: f64,
     pub policy: Policy,
     blocks: BTreeMap<u64, Block>,
     pub lane: usize,
@@ -218,11 +224,14 @@ pub(super) struct Encoder {
 }
 impl Encoder {
     pub fn repairable(&self, mtu: usize) -> bool {
-        self.blocks
-            .values()
-            .all(|b| b.received == b.members.len() || b.longest.div_ceil(2) + REPAIR_ROOM <= mtu)
+        self.blocks.values().all(|b| {
+            b.brief.is_some()
+                || b.received == b.members.len()
+                || b.longest.div_ceil(2) + REPAIR_ROOM <= mtu
+        })
     }
     pub fn shrink(&mut self, mtu: usize) {
+        self.shrink_brief(mtu);
         for lane in 0..self.open.len() {
             self.close(lane, mtu, false, true);
         }
@@ -258,7 +267,12 @@ impl Encoder {
         self.blocks.keys().next().copied()
     }
     pub fn quiet(&self) -> Option<Instant> {
-        self.open.iter().flatten().map(|v| v.1).min()
+        self.open
+            .iter()
+            .flatten()
+            .map(|v| v.1)
+            .chain(self.brief_deadline())
+            .min()
     }
     fn close(&mut self, lane: usize, mtu: usize, tail: bool, ahead: bool) {
         if let Some((first, _)) = self.open[lane].take() {
@@ -278,6 +292,7 @@ impl Encoder {
         self.blocks.values().any(|b| b.due > 0)
     }
     pub fn probe(&mut self, mtu: usize) {
+        self.close_brief(mtu, false);
         for lane in 0..self.open.len() {
             self.close(lane, mtu, false, false);
         }
@@ -286,6 +301,7 @@ impl Encoder {
         }
     }
     pub fn expire(&mut self, pn: u64, now: Instant, mtu: usize) {
+        self.expire_brief(pn, now, mtu);
         for lane in 0..self.open.len() {
             if self.open[lane].is_some_and(|(first, at)| at <= now || pn - first >= 1024) {
                 self.close(lane, mtu, true, true);
@@ -294,7 +310,14 @@ impl Encoder {
     }
     pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize, head: usize) -> Option<Vec<u8>> {
         self.expire(pn, now, mtu);
-        let b = self.blocks.values_mut().find(|b| b.due > 0)?;
+        let b = if self.briefs > 0 {
+            self.blocks
+                .values_mut()
+                .filter(|b| b.due > 0)
+                .min_by_key(|b| b.brief.is_none())?
+        } else {
+            self.blocks.values_mut().find(|b| b.due > 0)?
+        };
         // The watermark can be in an older stripe than the one we
         // repair. Its larger varint also consumes packet space.
         let whole = b.whole_size(pn, self.policy.compact, head);
@@ -302,6 +325,7 @@ impl Encoder {
             self.stats.halved += 1;
         }
         self.stats.repairs += 1;
+        self.stats.datagram_repairs += u64::from(b.brief.is_some());
         if b.cut == 1 {
             self.stats.whole_repairs += 1;
         }
@@ -347,6 +371,9 @@ impl Encoder {
             return false;
         }
         self.far = (t.high, t.settled, t.next);
+        if let Some(n) = t.again {
+            self.again = n as f64 / 1000.;
+        }
         for (old, new) in self.ways.iter_mut().zip(t.ways) {
             *old = (*old).max(new);
         }
@@ -385,27 +412,45 @@ impl Encoder {
                 for (pn, _) in &b.members {
                     sent.remove(pn);
                 }
+                if b.cut != 0 && b.brief.is_some() {
+                    self.briefs -= 1;
+                }
                 // The next member may extend a fully received open stripe.
                 return b.cut == 0;
             }
-            if b.cut == 0 {
-                return true;
-            }
             let passed = b.members.partition_point(|(pn, _)| *pn < limit(b.lane));
             let missing = passed.saturating_sub(got);
+            if b.cut == 0 {
+                if b.brief.is_none() || missing == 0 {
+                    return true;
+                }
+                // The sender temporarily counts a datagram as required
+                // when it enters a brief stripe. End a group early when a
+                // gap is confirmed and protect it with split symbols.
+                self.schedule.open = None;
+                b.cut = 2;
+                self.stats.groups += 1;
+                self.stats.datagram_groups += 1;
+                self.stats.largest_group = self.stats.largest_group.max(k);
+            }
             b.repairs.retain(|&(pn, lane)| pn >= limit(lane));
             if missing != 0 && (missing != b.last_missing || b.repairs.is_empty() && b.due == 0) {
                 let need = (missing * b.cut).saturating_sub(reps);
                 let small = b.size <= 512;
-                let requested = b.policy.budget(&Demand {
+                let work = Demand {
                     k,
                     cut: b.cut,
                     flying: 0,
                     need,
                     tail: false,
                     small,
-                    critical: small,
-                });
+                    critical: b.brief.map_or(small, |d| !d.crowded),
+                };
+                let requested = if b.brief.is_some() {
+                    b.policy.brief_retry(&work, self.again)
+                } else {
+                    b.policy.budget(&work)
+                };
                 let extra = requested.saturating_sub(b.repairs.len());
                 if need > 0 {
                     b.due = extra;

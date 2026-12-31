@@ -125,6 +125,7 @@ impl Path {
         // not congestion or a need for extra repair packets.
         let counted = n - above.min(n.saturating_sub(got));
         let missing = counted.saturating_sub(got);
+        self.rates.spell(now, counted, missing);
         self.rates
             .update(now, counted, n.saturating_sub(above + pushed), received);
         self.measured_packets = self.measured_packets.saturating_add(counted);

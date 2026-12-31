@@ -99,6 +99,7 @@ pub(super) fn membership(out: &mut Vec<u8>, index: usize, back: u64, last: bool)
 }
 
 pub(super) struct SymbolHeader {
+    pub brief: bool,
     pub first: u64,
     pub span: u64,
     pub k: usize,
@@ -111,14 +112,32 @@ impl SymbolHeader {
         let mut out = Vec::with_capacity(width + 22);
         debug_assert!((1..=256).contains(&self.k) && self.span < 1024);
         if compact && back < 1 << 24 && self.index < 1 << 16 {
-            out.push(28 | u8::from(self.whole));
+            out.push(28 | u8::from(self.whole) | (u8::from(self.brief) << 1));
             out.extend(&back.to_be_bytes()[5..]);
             out.extend((self.span as u16).to_be_bytes());
             out.push((self.k - 1) as u8);
             out.extend((self.index as u16).to_be_bytes());
         } else {
-            out.push(if self.whole { 20 } else { 7 });
-            numbers(&mut out, &[self.first, self.span, self.k as u64]);
+            let k = self.k as u64;
+            out.push(if self.brief {
+                17
+            } else if self.whole {
+                20
+            } else {
+                7
+            });
+            numbers(
+                &mut out,
+                &[
+                    self.first,
+                    self.span,
+                    if self.brief {
+                        k * 2 + u64::from(self.whole)
+                    } else {
+                        k
+                    },
+                ],
+            );
             out.extend(crate::fec::seed(0, self.index).to_be_bytes());
             put(&mut out, width as u64);
         }
@@ -168,6 +187,7 @@ fn compact_trace() {
                         let first = 1 << 33;
                         let pn = first + back;
                         let mut out = SymbolHeader {
+                            brief: false,
                             first,
                             span: 1023,
                             k,
@@ -222,6 +242,7 @@ pub(super) struct Repair<'a> {
 #[derive(Default)]
 pub(super) struct Tally {
     pub high: u64,
+    pub again: Option<u64>,
     pub settled: u64,
     pub next: u64,
     pub more: bool,
@@ -302,6 +323,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                     }
                     ack = Some(Tally {
                         high: top - 1,
+                        again: None,
                         settled,
                         next,
                         stripes,
@@ -311,7 +333,10 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                 }
                 15 => gone = true,
                 18 => {
-                    a.number()?;
+                    let again = a.number()?;
+                    if let Some(t) = &mut ack {
+                        t.again = Some(again.min(1000));
+                    }
                 }
                 19 => {
                     let count = a.number()?;

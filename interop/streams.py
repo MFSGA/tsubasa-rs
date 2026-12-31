@@ -11,7 +11,9 @@ from measure import PAIRS
 
 
 def run(client, server, loss, mode=None):
-    args = [mode] if mode else []
+    brief = mode == "brief"
+    args = ["inline" if mode == "serial" else mode] if mode else []
+    drop_at = (5, 13) if mode in ("brief", "serial") else (5, 71)
     size = 32768 if mode else 262144
     exe = {"Go": "target/go-streams", "Rust": "target/release/examples/streams"}
     with ExitStack() as stack:
@@ -39,9 +41,10 @@ def run(client, server, loss, mode=None):
             if not rev:
                 peer = addr
             count[rev] += 1
-            if len(data) >= 800:
+            eligible = len(data) >= 500 and data[:4] != bytes(4) if mode in ("brief", "serial") else len(data) >= 800
+            if eligible:
                 large[rev] += 1
-                if loss and large[rev] in (5, 71):
+                if loss and large[rev] in drop_at:
                     dropped[rev] += 1
                     continue
             relay.sendto(data, peer if rev else wire)
@@ -51,24 +54,38 @@ def run(client, server, loss, mode=None):
         if s.poll() is not None:
             raise RuntimeError((server, "server exited", s.returncode))
         line = c.stdout.read().split()
-        assert line[:3] == ["verified", "4", str(size)], line
+        assert line[:2] == ["verified", "4"], line
+        received = int(line[2])
+        assert 0 < received <= size and (received % 512 == 0 if brief else received == size), line
         us = int(line[3])
-        record = [client, server, mode or loss, 4, size, size, *count, *dropped,
-                  us, round(8*size/us, 3)]
+        record = [client, server, mode or loss, 4, size, received, *count, *dropped,
+                  us, received//512 if brief else round(8*size/us, 3)]
+        if brief:
+            record.extend(line[4:] if client=="Rust" else [""]*6)
         print(*record, flush=True)
         return record
 
 
 if __name__ == "__main__":
-    test_udp = sys.argv[2:] == ["udp"]
+    mode = sys.argv[2] if len(sys.argv) > 2 else None
+    repeats = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+    cases = {
+        "udp": [(0, "inline"), (0, "packet")],
+        "brief": [(1, "brief")],
+        "serial": [(1, "serial")],
+        None: [(0, None), (1, None)],
+    }
     with open(sys.argv[1], "w") as out:
         w = csv.writer(out, lineterminator="\n")
-        axis = "mode" if test_udp else "loss"
-        w.writerow(f"run client server {axis} streams sent_bytes echoed_bytes up_packets "
-                   "down_packets up_drops down_drops elapsed_us echo_mbps".split())
-        for iteration in range(1, 4):
-            for case in (0, 1):
+        axis = "mode" if mode else "loss"
+        fields = (f"run client server {axis} streams sent_bytes echoed_bytes up_packets "
+                  "down_packets up_drops down_drops elapsed_us echo_mbps").split()
+        if mode == "brief":
+            fields[-2:] = ["last_echo_us", "echoes"]
+            fields.extend("rust_sources rust_groups rust_repairs rust_dropped rust_expired rust_rebuilt".split())
+        w.writerow(fields)
+        for iteration in range(1, repeats+1):
+            for args in cases[mode]:
                 for pair in PAIRS:
-                    args = (0, ("inline", "packet")[case]) if test_udp else (case,)
                     w.writerow([iteration, *run(*pair, *args)])
                     out.flush()
