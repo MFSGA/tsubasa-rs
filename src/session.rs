@@ -10,6 +10,7 @@ mod migration;
 mod stream;
 pub use migration::StreamPeer;
 pub use stream::StreamQueueStats;
+pub(crate) const STREAM_BURST: usize = 64;
 const LAST: u64 = 1 << 32;
 const STREAM: u64 = 1 << 3;
 const DATAGRAM: u64 = 1 << 4;
@@ -650,6 +651,8 @@ impl Session {
         self.receive_packet(wire, Some(addr))
     }
     fn receive_packet(&mut self, wire: &[u8], addr: Option<SocketAddr>) -> R<Vec<(u32, Vec<u8>)>> {
+        // Arrival timestamps exclude our own decoding and report processing.
+        let now = Instant::now();
         if wire.get(4).is_some_and(|v| v & 128 == 0)
             && let Some(keys) = &mut self.retry_keys
         {
@@ -680,7 +683,6 @@ impl Session {
             }
             self.refresh_mss();
         }
-        let now = Instant::now();
         for field in &packet.fields {
             self.link.field(field, &mut self.seen);
             if field.tag == 17 {
@@ -740,7 +742,7 @@ impl Session {
                 (s.came << delta) | 1
             };
             s.highest = ctr;
-            s.received = self.started.elapsed().as_micros() as u64;
+            s.received = now.saturating_duration_since(self.started).as_micros() as u64;
         } else if s.highest - ctr < 128 {
             s.came |= 1 << (s.highest - ctr);
         }

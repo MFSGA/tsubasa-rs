@@ -88,7 +88,7 @@ def endpoint(kind, role, root, port, target, app, password, options):
         cmd = [ROOT / "target/go-gateway", role, str(port), *args]
         env["TSUBASA_PASSWORD"] = password
     elif kind == "Rust":
-        cmd = [ROOT / "target/release/examples/gateway", role, path, *args]
+        cmd = [options.rust_gateway.resolve(), role, path, *args]
     elif kind == "Mihomo":
         cmd = [options.mihomo.resolve(), "-d", work, "-f", path]
         if client:
@@ -109,6 +109,9 @@ def endpoint(kind, role, root, port, target, app, password, options):
         settings = chimera_config(settings, target)
     else:
         raise ValueError(kind)
+    cpus = options.client_cpus if client else options.server_cpus
+    if cpus:
+        cmd = ["taskset", "-c", cpus, *cmd]
     path.write_text(json.dumps(settings))
     with running(kind, role, work, cmd, app if client else port, password, env) as process:
         yield process
@@ -208,8 +211,15 @@ def write(path, rows):
         output.writerows(rows)
 
 
+def gateway_options(parser):
+    parser.add_argument("--rust-gateway", type=Path, default=ROOT / "target/release/examples/gateway")
+    parser.add_argument("--client-cpus", help="optional taskset CPU list for the client")
+    parser.add_argument("--server-cpus", help="optional taskset CPU list for the server")
+
+
 def main():
     parser = argparse.ArgumentParser()
+    gateway_options(parser)
     parser.add_argument("out", type=Path)
     parser.add_argument("--clients", nargs="+", choices=NAMES, default=DEFAULT)
     parser.add_argument("--servers", nargs="+", choices=NAMES, default=DEFAULT)

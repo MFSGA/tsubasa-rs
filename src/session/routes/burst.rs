@@ -1,0 +1,145 @@
+//! A single Streams scheduling turn. Never wait for a batch to fill.
+//! The session still selects and authenticates each datagram separately.
+use super::*;
+
+pub(in crate::session) struct Burst<'a> {
+    pub(in crate::session) sock: &'a UdpSocket,
+    pub(in crate::session) peer: SocketAddr,
+    queue: Vec<Sealed>,
+}
+impl<'a> Burst<'a> {
+    pub(in crate::session) fn new(sock: &'a UdpSocket, peer: SocketAddr) -> Self {
+        Self {
+            sock,
+            peer,
+            queue: Vec::new(),
+        }
+    }
+
+    pub(in crate::session) fn write(
+        &mut self,
+        session: &mut Session,
+        id: usize,
+        frame: Vec<u8>,
+        carries: bool,
+    ) -> R<()> {
+        let pkt = session.seal_for_send(id, frame, carries)?;
+        // Alternate sockets and per-path copies must keep their exact route.
+        // A lone feedback packet can leave as soon as it is ready.
+        if cfg!(target_os = "linux")
+            && (carries || !self.queue.is_empty())
+            && session.routes.entries.len() == 1
+            && session.routes.entries[0].socket.is_none()
+        {
+            self.queue.push(pkt);
+            Ok(())
+        } else {
+            session.send_one(id, self.sock, self.peer, pkt)
+        }
+    }
+
+    pub(in crate::session) fn flush(&mut self, session: &mut Session) -> R<()> {
+        #[cfg(target_os = "linux")]
+        if self.queue.len() > 1 {
+            let addr = session.routes.entries[0].peer.unwrap_or(self.peer);
+            // Measure a common departure time, before the kernel handles
+            // the burst. Count only packets accepted by the socket.
+            let sent_at = Instant::now();
+            let done = send_many(self.sock, addr, &self.queue);
+            for pkt in self.queue.drain(..done) {
+                session.record_write(0, pkt, sent_at);
+            }
+        }
+        // A partial send consumes a prefix. Retry only the unsent suffix
+        // using the original per-datagram MTU and socket error handling.
+        for pkt in self.queue.drain(..) {
+            session.send_one(0, self.sock, self.peer, pkt)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_many(sock: &UdpSocket, peer: SocketAddr, packets: &[Sealed]) -> usize {
+    use rustix::net::{MMsgHdr, SendAncillaryBuffer, SendFlags, addr::SocketAddrArg, sendmmsg};
+    use std::io::IoSlice;
+    let addr = peer.as_any();
+    let iov: Vec<_> = packets.iter().map(|p| [IoSlice::new(&p.wire)]).collect();
+    let mut ancillary: [SendAncillaryBuffer; STREAM_BURST] =
+        std::array::from_fn(|_| SendAncillaryBuffer::default());
+    let mut headers: Vec<_> = iov
+        .iter()
+        .zip(&mut ancillary)
+        .map(|(buf, control)| MMsgHdr::new_with_addr(&addr, buf, control))
+        .collect();
+    // If batching is unavailable, the ordinary send path still works.
+    sendmmsg(sock, &mut headers, SendFlags::empty()).unwrap_or(0)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_batch_retries_only_the_suffix_and_counts_emitted_bytes() {
+        let (mut session, _) = migration::streams_pair();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let addr = rx.local_addr().unwrap();
+        session.routes.entries[0].peer = Some(addr);
+        let mut burst = Burst::new(&tx, tx.local_addr().unwrap());
+        for i in 1..=3 {
+            burst
+                .write(&mut session, 0, vec![15, 0, 1, 0, 0, 0, 1, i], true)
+                .unwrap();
+        }
+        assert_eq!(burst.queue.len(), 3);
+        let first = burst.queue[0].wire.clone();
+        let last = burst.queue[2].wire.clone();
+        // Force EMSGSIZE on the second packet. Linux accepts the first
+        // entry and returns a short count even though the third fits.
+        burst.queue[1].wire.resize(65535, 0);
+        let before = (session.outgoing.wire, session.routes.traffic);
+        burst.flush(&mut session).unwrap();
+        assert!(burst.queue.is_empty());
+        let emitted = (first.len() + last.len()) as u64;
+        assert_eq!(session.outgoing.wire - before.0, emitted);
+        assert_eq!(session.routes.traffic - before.1, emitted);
+        // Ordinary datagram accounting excludes Streams.
+        assert_eq!(session.datagram_stats().wire_bytes, 0);
+        let mut buf = [0; 2048];
+        for wire in [first, last] {
+            let n = rx.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], wire);
+        }
+        rx.set_nonblocking(true).unwrap();
+        assert_eq!(
+            rx.recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn connected_batch_preserves_packet_boundaries_and_order() {
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let addr = rx.local_addr().unwrap();
+        tx.connect(addr).unwrap();
+        let packets: Vec<_> = (0..STREAM_BURST)
+            .map(|i| Sealed {
+                wire: vec![i as u8; 32 + i],
+                ctr: i as u64,
+                frame: vec![15],
+                carries: true,
+            })
+            .collect();
+        assert_eq!(send_many(&tx, addr, &packets), packets.len());
+        let mut buf = [0; 128];
+        for packet in packets {
+            let n = rx.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], packet.wire);
+        }
+    }
+}

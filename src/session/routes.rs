@@ -1,5 +1,7 @@
 //! Per-path routing for a single authenticated session. Wire v2 §4.1 and §5.3.
 mod alarm;
+mod burst;
+pub(super) use burst::Burst;
 mod idle;
 mod keep;
 mod limits;
@@ -415,16 +417,11 @@ impl Session {
         frame: Vec<u8>,
     ) -> R<()> {
         let carries = matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 20..=24);
-        self.write_on(id, sock, peer, frame, carries)
+        let pkt = self.seal_for_send(id, frame, carries)?;
+        self.send_one(id, sock, peer, pkt)
     }
-    pub(super) fn write_on(
-        &mut self,
-        id: usize,
-        sock: &UdpSocket,
-        peer: SocketAddr,
-        mut frame: Vec<u8>,
-        carries: bool,
-    ) -> R<()> {
+
+    fn seal_for_send(&mut self, id: usize, mut frame: Vec<u8>, carries: bool) -> R<Sealed> {
         if self.chain.is_some() {
             return Err("upgrade pending".into());
         }
@@ -437,27 +434,50 @@ impl Session {
         if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 20..=24) {
             self.ride_reports(id, &mut frame);
         }
-        let single = self.routes.entries.len() == 1;
         let r = &mut self.routes.entries[id];
         if !self.reports.confirmed() || frame[0] & 0x40 != 0 {
             r.path.mark(&mut frame);
         }
         let (wire, ctr) = self.tx.seal_counted(id, &frame).map_err(|_| "seal")?;
-        let size = wire.len() as u16;
+        Ok(Sealed {
+            wire,
+            ctr,
+            frame,
+            carries,
+        })
+    }
+
+    fn send_one(&mut self, id: usize, sock: &UdpSocket, peer: SocketAddr, pkt: Sealed) -> R<()> {
+        let r = &mut self.routes.entries[id];
+        let sent_at = Instant::now();
         let send = if let Some(wire_path) = &r.socket {
-            wire_path.send(&wire)
+            wire_path.send(&pkt.wire)
         } else {
-            send_wire(sock, r.peer.unwrap_or(peer), &wire)
+            send_wire(sock, r.peer.unwrap_or(peer), &pkt.wire)
         };
         if let Err(e) = send {
             if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) {
-                if frame[0] & 63 != 5 {
-                    r.reach.too_big(size);
+                if pkt.frame[0] & 63 != 5 {
+                    r.reach.too_big(pkt.wire.len() as u16);
                 }
                 return Ok(());
             }
             return Err(e.into());
         }
+        self.record_write(id, pkt, sent_at);
+        Ok(())
+    }
+
+    fn record_write(&mut self, id: usize, pkt: Sealed, now: Instant) {
+        let single = self.routes.entries.len() == 1;
+        let r = &mut self.routes.entries[id];
+        let Sealed {
+            wire,
+            ctr,
+            frame,
+            carries,
+        } = pkt;
+        let size = wire.len() as u16;
         self.routes.traffic = self.routes.traffic.saturating_add(size as u64);
         self.outgoing.wire = self.outgoing.wire.saturating_add(size as u64);
         // Silence alone can start a size sweep only on the sole path.
@@ -465,7 +485,6 @@ impl Session {
         if self.caps & calibration::PROBED != 0 && (single || frame[0] & 63 == 5) {
             r.reach.note(ctr, size, &frame);
         }
-        let now = Instant::now();
         if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 15 | 19..=24) {
             r.watch.last_send = Some(now);
             r.alarm
@@ -478,15 +497,21 @@ impl Session {
         if let Some(p) = &mut r.path.pacer {
             p.start_at(self.routes.epoch);
         }
-        r.path.record(ctr, &wire, carries);
+        r.path.record_at(ctr, &wire, carries, now);
         if frame[0] & 0x40 != 0 {
             self.routes.asked(id, now);
         }
         if carries {
             self.routes.activity(now, true);
         }
-        Ok(())
     }
+}
+
+struct Sealed {
+    wire: Vec<u8>,
+    ctr: u64,
+    frame: Vec<u8>,
+    carries: bool,
 }
 
 #[cfg(test)]

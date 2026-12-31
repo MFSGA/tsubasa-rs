@@ -21,6 +21,49 @@ drop large packets 5 and 71 in both directions or every 512th large
 packet during migration. See [fixtures](../align/README.md) for details.
 Loopback scheduling, setup costs and brief bursts affect results.
 
+## Linux Streams batching
+
+We compared [the previous gateway](https://github.com/MFSGA/tsubasa-rs/tree/b2fba7090c1313d24c236da2e510c7886d5b01e6)
+with a single-path Linux sender that groups ready datagrams into one
+`sendmmsg` call. The new build also measures arrival before decoding,
+records departure before sending and matches the Go `reportsQueue`
+decision. The Go binary was unchanged. Each cell shows the median
+[before](linux-batch/before.csv) → [after](linux-batch/after.csv)
+over six rounds. The [full summary](linux-batch/summary.csv) includes
+first response, p50 and p99 RTT, CPU and memory.
+
+| Client → server | TCP Mbit/s | TCP p95 ms | UDP Mbit/s | UDP p95 ms |
+|---|---:|---:|---:|---:|
+| Go → Go | 848.6 → 858.7 | 0.1999 → 0.1858 | 570.1 → 556.2 | 0.1127 → 0.1147 |
+| Rust → Go | 548.4 → 782.8 | 0.1644 → 0.2130 | 493.1 → 509.7 | 0.1136 → 0.1192 |
+| Go → Rust | 545.9 → 639.0 | 0.1619 → 0.1590 | 534.4 → 538.0 | 0.0973 → 0.1108 |
+| Rust → Rust | 390.2 → 706.4 | 0.1363 → 0.1401 | 555.2 → 525.7 | 0.0997 → 0.0958 |
+
+The Rust pair used 160 ms of CPU per process after the initial exchange,
+down from 205 ms. Its TCP throughput rose 81.1% while UDP throughput
+fell 5.3%. The highest increase in TCP p95 was 0.0486 ms for Rust → Go.
+Even the control varied. These samples measure the combined change and
+include host scheduling effects.
+
+The [application workload](../../README.md#compare-two-rust-gateways)
+used four simultaneous 4 MiB streams and 1,152 UDP replies per round.
+All 48 rounds passed, totaling 768 MiB of TCP bulk responses and 55,296
+UDP replies. Processes ran on one Ryzen 7 5800 under NixOS with Rust
+1.101.0 and Go 1.27.5. The CPU numbers below describe that machine.
+Each client and server had two physical cores available. The test
+driver ran on the other four. This setup and the transfer size differ
+from the Chimera run.
+
+```sh
+taskset -c 0-3 python3 -B interop/compare_gateways.py target/compare-linux target/gateway-before \
+  --rounds 6 --kib 4096 --client-cpus 4,6 --server-cpus 5,7
+```
+
+Linux socket tests also checked a 64-message burst and a three-message
+burst whose second packet exceeded the local UDP limit. The first and
+third packets arrived once, in order. Only those two counted toward
+emitted wire bytes.
+
 ## Chimera integration
 
 The [full application matrix](chimera/README.md) covers both directions

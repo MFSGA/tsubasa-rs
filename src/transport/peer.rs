@@ -190,7 +190,7 @@ impl Driver {
         }
         let remote = state.remote;
         let count = state.link.flush(&self.socket, remote)?;
-        self.next = if count >= 64 {
+        self.next = if count >= crate::session::STREAM_BURST {
             Some(now)
         } else {
             state.link.next_send()

@@ -159,7 +159,7 @@ impl Session {
         let mut count = 0;
         if self.routes.entries[0].path.pacer.is_none() {
             self.update_stream(conn)?;
-            while count < 64 {
+            while count < STREAM_BURST {
                 let Some(data) = conn.poll_transmit(Instant::now()) else {
                     break;
                 };
@@ -195,20 +195,21 @@ impl Session {
                 conn.path_delivery(v, now);
             }
         }
-        while count < 64 {
+        let mut burst = routes::Burst::new(sock, peer);
+        while count < STREAM_BURST {
             let again = conn.repeat_report();
             let report = if again { Report::Again } else { Report::New };
             let Some(tx) = conn.poll_on(
                 &views,
                 Instant::now(),
-                64 - count,
+                STREAM_BURST - count,
                 self.feedback_room(again),
                 self.move_room(),
             )?
             else {
                 break;
             };
-            self.send_stream_on(tx.id, sock, peer, conn.token(), &tx.data, report)?;
+            self.send_stream_on(tx.id, &mut burst, conn.token(), &tx.data, report)?;
             if let Some(gap) = conn.take_pacing_gap(tx.id)
                 && let Some(p) = &mut self.routes.entries[tx.id].path.pacer
             {
@@ -216,10 +217,11 @@ impl Session {
             }
             count += 1;
             for (id, data) in tx.copies {
-                self.send_stream_on(id, sock, peer, conn.token(), &data, Report::Copy)?;
+                self.send_stream_on(id, &mut burst, conn.token(), &data, Report::Copy)?;
                 count += 1;
             }
         }
+        burst.flush(self)?;
         // The sender emptied its queue while the link still had room.
         // An idle helper can also be application-limited during a transfer.
         let empty = conn.backlog() == 0;
@@ -324,7 +326,9 @@ impl Session {
         data: &[u8],
     ) -> R<()> {
         let id = self.routes.steady();
-        self.send_stream_on(id, sock, peer, token, data, Report::New)
+        let mut burst = routes::Burst::new(sock, peer);
+        self.send_stream_on(id, &mut burst, token, data, Report::New)?;
+        burst.flush(self)
     }
     fn untold(&self, id: usize) -> bool {
         let r = &self.routes.entries[id].stats;
@@ -373,8 +377,7 @@ impl Session {
     fn send_stream_on(
         &mut self,
         id: usize,
-        sock: &UdpSocket,
-        peer: SocketAddr,
+        burst: &mut routes::Burst<'_>,
         token: u32,
         data: &[u8],
         report: Report,
@@ -445,12 +448,12 @@ impl Session {
             frame.extend((fields as u16).to_be_bytes());
         }
         if fallback {
-            self.answer(sock, peer)?;
+            burst.flush(self)?;
+            self.answer(burst.sock, burst.peer)?;
         }
-        self.write_on(
+        burst.write(
+            self,
             id,
-            sock,
-            peer,
             frame,
             report != Report::Copy && crate::streams::carries(data),
         )?;

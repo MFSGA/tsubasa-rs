@@ -401,6 +401,8 @@ times for each client/server pairing.
 Run `./interop/compare-lanes.sh` to compare the scheduler and feedback
 calculations on fixed input clocks. The script builds a temporary test
 in the pinned Go tree and checks its output byte for byte.
+The 192 report scheduling cases include signed clock offsets and
+measurements one nanosecond below, at and above the queue threshold.
 
 Use `python3 -B interop/lanes.py target/stress.csv 30 cut` for thirty
 interruption trials per pair. To exercise all three scenarios, omit
@@ -529,6 +531,24 @@ The regular core suite runs one round of each Go and Rust combination.
   includes startup. Summary columns are medians across rounds. The
   Python driver, local TCP forwarding, runtime thread counts and SOCKS
   overhead affect these measurements. These are loopback results.
+
+### Compare two Rust gateways
+
+Build the Go fixture and the release gateway as above. Save the old
+Rust executable before rebuilding. Use an empty output path. This
+[comparison](compare_gateways.py) alternates the order of the two
+executables every round and repeats the Go → Go control with both.
+The CSV files use the same columns as the application matrix.
+
+```sh
+python3 -B interop/compare_gateways.py target/comparison target/gateway-before \
+  --rust-gateway target/release/examples/gateway --rounds 6 --kib 4096
+```
+
+On Linux, optional `--client-cpus` and `--server-cpus` lists run each
+endpoint through `taskset`. Select CPUs available to the current user.
+The driver keeps its own affinity. See the
+[recorded comparison](results/main/README.md#linux-streams-batching).
 
 ## Chimera endpoints
 

@@ -29,6 +29,17 @@ func TestLanePlans(t *testing.T){
     v.Heard=now.Add(-time.Duration(i%21)*time.Millisecond)
     fmt.Printf("lane %d %.0f %d %d %d %d\n",i,l.rate(),l.takes(1200),l.bring(1200,1,now),l.surely(1200,1,now),l.done(2<<20))
  }
+ c:=&Conn{lane:&lane{}}
+ for i:=0;i<64;i++ {
+    c.pv.SRTT=time.Duration(i*i*76543)
+    c.pv.OutLeast=time.Duration(i-32)*10*time.Millisecond
+    for delta:=-1;delta<=1;delta++ {
+        c.pv.Out=c.pv.OutLeast+c.pv.SRTT/4+time.Duration(delta)
+        c.pv.Queue=time.Second
+        if delta>0 {c.pv.Queue=0}
+        fmt.Println("reports",i,delta,c.reportsQueue())
+    }
+ }
  for i:=0;i<48;i++ {
     var tr trial
     for j:=0;j<8;j++ {
@@ -55,13 +66,13 @@ func TestLanePlans(t *testing.T){
  }
 }
 GO
-(cd "$work" && go test -count=1 -run '^TestLanePlans$' -v ./internal/stream) | grep -E '^(lane|trial|yield|arrival) ' >"$work/go.out"
-for name in lane::lane_trace lane::search::helper_trace arrival::tests::arrival_trace; do
-    cargo test --locked --lib "streams::$name" -- --nocapture | grep -E '^(lane|trial|yield|arrival) ' >>"$work/rust.out"
+(cd "$work" && go test -count=1 -run '^TestLanePlans$' -v ./internal/stream) | grep -E '^(lane|reports|trial|yield|arrival) ' >"$work/go.out"
+for name in lane::lane_trace lane::report_queue_trace lane::search::helper_trace arrival::tests::arrival_trace; do
+    cargo test --locked --lib "streams::$name" -- --nocapture | grep -E '^(lane|reports|trial|yield|arrival) ' >>"$work/rust.out"
 done
-test "$(wc -l <"$work/go.out")" -eq 9532
+test "$(wc -l <"$work/go.out")" -eq 9724
 diff -u "$work/go.out" "$work/rust.out"
-echo "Matched 192 arrival estimates, 384 helper decisions, 48 sharing ratios and 8,908 reorder updates"
+echo "Matched 192 arrival estimates, 192 ACK queue decisions, 384 helper decisions, 48 sharing ratios and 8,908 reorder updates"
 
 cat >"$work/internal/cc/stream_flight_test.go" <<'GO'
 package cc

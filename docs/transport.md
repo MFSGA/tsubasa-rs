@@ -395,6 +395,16 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
+On Linux, a single-path Streams sender can submit the datagrams ready
+in one scheduling turn with `sendmmsg`. It never waits for a full batch.
+Each datagram keeps its own counter and packet boundary. A short write
+accounts for the accepted prefix once and sends the remaining datagrams
+individually, preserving MTU error handling. Other platforms and
+multipath sessions use individual writes. The receiver samples arrival
+before decoding. To decide when to defer an acknowledgement, it compares
+the smoothed outbound delay above the recent minimum with one quarter
+of the smoothed RTT. See the [Linux measurements](../interop/results/main/README.md#linux-streams-batching).
+
 For a connected UDP initiator, schedule `Session::keep_open` after the
 first keepalive interval and follow `KeepOpen::again` thereafter.
 `sent_on` records the path used, if any. The call checks the last outgoing

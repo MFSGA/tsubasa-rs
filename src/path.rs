@@ -87,7 +87,11 @@ impl Path {
     pub fn was_long(&self, ctr: u64) -> bool {
         self.long.contains(&ctr)
     }
+    #[cfg(test)]
     pub fn record(&mut self, counter: u64, wire: &[u8], carries: bool) {
+        self.record_at(counter, wire, carries, Instant::now());
+    }
+    pub fn record_at(&mut self, counter: u64, wire: &[u8], carries: bool, now: Instant) {
         if wire.len() >= 600 {
             if self.long.len() >= 128 {
                 self.long.pop_front();
@@ -97,7 +101,6 @@ impl Path {
         if self.sent.len() == 2048 {
             self.sent.pop_front();
         }
-        let now = Instant::now();
         let tag = self
             .pacer
             .as_mut()

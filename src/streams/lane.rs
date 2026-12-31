@@ -46,6 +46,14 @@ pub(crate) struct View {
     pub keep: Duration,
 }
 
+impl View {
+    // Go's reportsQueue compares the smoothed outbound clock offset with
+    // the recent minimum. The latest queue sample is for rate control.
+    fn reports_queued(&self) -> bool {
+        self.out.saturating_sub(self.low) > nanos(self.budget.srtt / 4)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Lane<'a> {
     path: View,
@@ -540,7 +548,7 @@ impl Connection {
         self.encoder.lane = view.id;
         self.install_budget(view.budget)?;
         self.set_policy(view.policy);
-        self.feedback.repeated.queued = view.queue > view.budget.srtt / 4;
+        self.feedback.repeated.queued = view.reports_queued();
         let before = self.pn;
         let duplicate = !helper
             && remaining > 1
@@ -674,6 +682,27 @@ fn lane_trace() {
             l.conservative(1200, 1, now),
             l.finish(2 << 20)
         );
+    }
+}
+
+#[test]
+fn report_queue_trace() {
+    let mut v = example(0);
+    for i in 0..64_u64 {
+        v.budget.srtt = Duration::from_nanos(i * i * 76_543);
+        v.low = (i as i64 - 32) * 10_000_000;
+        for delta in [-1, 0, 1] {
+            v.out = v.low + nanos(v.budget.srtt / 4) + delta;
+            // An isolated spike and a low sample after a sustained queue
+            // must not override the smoothed measurement.
+            v.queue = if delta > 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            };
+            assert_eq!(v.reports_queued(), delta > 0);
+            println!("reports {i} {delta} {}", v.reports_queued());
+        }
     }
 }
 
