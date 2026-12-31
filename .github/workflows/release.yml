@@ -1,0 +1,72 @@
+name: Publish stable release
+run-name: Publish ${{ inputs.tag }} from ${{ github.ref_name }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable tag matching Cargo.toml (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validate the release and look for a green master run at this SHA
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: python3 -B scripts/release.py check "$TAG"
+
+  interop:
+    needs: candidate
+    if: needs.candidate.outputs.tested != 'true'
+    uses: ./.github/workflows/interop.yml
+
+  binaries:
+    needs: candidate
+    uses: ./.github/workflows/binaries.yml
+
+  publish:
+    needs: [candidate, interop, binaries]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/master' &&
+      needs.candidate.result == 'success' && needs.binaries.result == 'success' &&
+      (needs.interop.result == 'success' ||
+      (needs.interop.result == 'skipped' && needs.candidate.outputs.tested == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: relay-*
+          path: target/artifacts
+      - name: Verify the four archives and create SHA256SUMS
+        run: python3 -B scripts/release.py collect
+      - name: Publish the checked archives as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: python3 -B scripts/release.py publish "$TAG"
