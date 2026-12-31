@@ -1,5 +1,11 @@
 # Tracking Tsubasa main
 
+The [Streams packet assembly comparison](streams-packets/README.md)
+covers the hosted binaries and gateways at `0aab635` alongside v0.2.0
+and Go. It includes all four pairings, a separate comparison with
+`6ccf5ad` and a 16-pair application matrix with both Chimera programs
+linked to the new code.
+
 The [UDP forwarding comparison](udp-forwarding/README.md) covers the
 changes after v0.2.0. It includes 16 rounds with the hosted Linux
 commands, a separate native UDP driver, the Streams gateways, and
