@@ -553,6 +553,21 @@ finding stalls and regressions. They do not characterize a physical link.
   Separate tests [exchange the fast routes](rounds/flip.csv),
   [disconnect each in turn](rounds/swap.csv) or
   [delay and discard selected packets](rounds/gaps.csv).
+- [Size survey trigger](hint/summary.csv) matched the original 6,144
+  classifications and 60 active Go surveys. A Rust-specific, additional
+  trigger handles ambiguous consecutive missing sizes. A 12,000-case
+  enumeration checked when packet counts and aggregate bytes can explain
+  the missing data another way. The [instrumented baseline](hint/instrumented.csv)
+  is a diagnostic run before this change using temporary length logging
+  on the server. The [four repetitions](hint/repeat.csv) on the new
+  build had detection medians of 29.868 / 17.306 / 15.891 / 16.526 s.
+  All 816 fresh messages after detection passed. The Rust to Rust median
+  here is a property of this size mix and report timing. Earlier timeouts
+  are retained in their original runs.
+  The [additional run](hint/dense.csv) detected the band after
+  24.781 / 21.977 / 17.613 / 15.790 s. All four [MTU tests](hint/mtu.csv)
+  settled at 1,273 bytes with ten distinct replies apiece. Reproduce
+  the repeated test with `python3 -B interop/discovery.py out.csv dense --repeat 4`.
 
 ## Migration fixture
 

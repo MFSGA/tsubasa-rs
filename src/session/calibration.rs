@@ -39,6 +39,7 @@ pub(super) struct Link {
     ready: Option<Instant>,
     retry: Duration,
     quiet: Duration,
+    hinted: Option<Instant>,
     survey: Option<Survey>,
     replies: Vec<(usize, Vec<u8>)>,
 }
@@ -52,6 +53,18 @@ impl Link {
             .into_iter()
             .chain(self.survey.as_ref().map(|s| s.due).or(self.next))
             .min()
+    }
+    fn needs_survey(&mut self, changed: bool, hint: bool, now: Instant) -> bool {
+        if changed
+            || (hint
+                && self.watched
+                && self.hinted.is_none_or(|at| now.duration_since(at) >= RETRY))
+        {
+            self.hinted = Some(now);
+            true
+        } else {
+            false
+        }
     }
     fn look(&mut self, now: Instant) {
         if self.enabled && self.survey.is_none() {
@@ -246,7 +259,7 @@ impl Session {
         let gap = signal.vanished > 0 && signal.vanished != r.path.lengths.drops;
         let found = r.reach.report(v, now, &mut r.path, signal, limits);
         self.refresh_mss();
-        if found || gap {
+        if self.link.needs_survey(found || gap, signal.survey, now) {
             if self.initiator {
                 self.link.look(now);
             } else if self.link.replies.len() <= 93 {
@@ -321,6 +334,7 @@ impl Session {
         self.reports.arm(self.initiator, false, now);
         self.link.enabled = calibrate;
         self.link.ready = None;
+        self.link.hinted = None;
         self.link.retry = RETRY;
         self.link.quiet = RETRY;
         self.link.watched = self.caps & SHORT != 0;
@@ -433,4 +447,19 @@ fn declarations_retry_until_seen_and_ignore_old_sizes() {
     sender.declaration.seen(&[17, 0, 2], t + ms(26), &mut round);
     assert_eq!(round, ms(26));
     assert!(sender.deadline().is_none());
+}
+
+#[test]
+fn extra_survey_requests_obey_backoff_but_normal_discovery_is_immediate() {
+    let mut link = Link::default();
+    let at = Instant::now();
+    assert!(!link.needs_survey(false, true, at));
+    link.watched = true;
+    assert!(link.needs_survey(false, true, at));
+    assert!(!link.needs_survey(false, true, at + RETRY / 2));
+    assert!(link.needs_survey(true, false, at + RETRY / 2));
+    assert!(!link.needs_survey(false, true, at + RETRY));
+    assert!(link.needs_survey(false, true, at + 2 * RETRY));
+    link.look(at);
+    assert!(link.next.is_none());
 }

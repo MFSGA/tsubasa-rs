@@ -1,5 +1,6 @@
 //! Infer which payload lengths consistently disappear from aggregate
 //! packet and byte counts. Early sends are ambiguous across report edges.
+mod hint;
 const BINS: usize = 64;
 const STEP: usize = 32;
 const DOUBT: f64 = 1e-9;
@@ -69,6 +70,9 @@ impl Evidence {
     fn chance(&self) -> f64 {
         (self.missed + 1) as f64 / (self.controls + 2) as f64
     }
+    fn confirmed(&self) -> bool {
+        self.reports >= 3 && self.tested as f64 >= DOUBT.ln() / self.chance().ln()
+    }
     fn weight(&self) -> f64 {
         if self.reports < 3 {
             return 0.;
@@ -85,6 +89,7 @@ impl Evidence {
 
 pub(crate) struct Lengths {
     missing: [Evidence; BINS],
+    hint: hint::Hint,
     longer: [Evidence; BINS],
     pub passed: usize,
     pub drops: usize,
@@ -93,6 +98,7 @@ impl Default for Lengths {
     fn default() -> Self {
         Self {
             missing: [Evidence::default(); BINS],
+            hint: Default::default(),
             longer: [Evidence::default(); BINS],
             passed: 0,
             drops: 0,
@@ -104,6 +110,7 @@ pub(crate) struct Signal {
     pub delivered: usize,
     pub suspect: usize,
     pub vanished: usize,
+    pub survey: bool,
 }
 fn bin(n: usize) -> usize {
     (n / STEP).min(BINS - 1)
@@ -262,10 +269,7 @@ impl Lengths {
             } else if min == group.count && lost < span.count {
                 let g = &mut self.missing[k];
                 g.add(group.count, 0, span.count - group.count, lost - group.count);
-                if vanished == 0
-                    && g.reports >= 3
-                    && g.tested as f64 >= DOUBT.ln() / g.chance().ln()
-                {
+                if vanished == 0 && g.confirmed() {
                     *g = Evidence::default();
                     vanished = (k * STEP).max(1);
                     if self.passed <= vanished + STEP {
@@ -309,6 +313,7 @@ impl Lengths {
             delivered: 0,
             suspect,
             vanished: self.judge(span, lost, bytes),
+            survey: self.hint.consider(span, lost, bytes),
         }
     }
 }

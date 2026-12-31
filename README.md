@@ -45,6 +45,14 @@ single path can trigger a size sweep from silence alone. On multiple
 paths a sweep needs evidence from packet lengths or a socket error.
 An inactive path forgets a provisional limit and keeps confirmed ones.
 
+On short headers Rust can also request a size survey when repeated
+reports lose a group of at least four identical intermediate sizes.
+Packet counts and byte totals must rule out a mixture of shorter and
+longer losses. The evidence must pass the usual three-report and
+probability thresholds, with 15 seconds between additional requests.
+This extra trigger can make survey timing differ from Go. The active
+survey still has to confirm the range before the profile changes.
+
 See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
 

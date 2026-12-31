@@ -1,7 +1,7 @@
 """Observe real automatic calibration without setting a window on either end."""
+import argparse
 import csv
 import select
-import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -110,11 +110,19 @@ def trial(client, server, case):
 
 
 if __name__ == "__main__":
-    with open(sys.argv[1], "w") as output, ThreadPoolExecutor(4) as pool:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output")
+    parser.add_argument("cases", nargs="*")
+    parser.add_argument("--repeat", type=int, default=1)
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("repeat count must be positive")
+    with open(args.output, "w") as output, ThreadPoolExecutor(4) as pool:
         w = csv.writer(output, lineterminator="\n")
-        w.writerow(COLUMNS)
-        for scenario in sys.argv[2:] or ["band", "combined"]:
-            jobs = [pool.submit(trial, c, s, scenario) for c, s in PAIRS]
-            for job in jobs:
-                w.writerow(job.result())
-                output.flush()
+        w.writerow(COLUMNS + (["run"] if args.repeat > 1 else []))
+        for run in range(1, args.repeat + 1):
+            for scenario in args.cases or ["band", "combined"]:
+                jobs = [pool.submit(trial, c, s, scenario) for c, s in PAIRS]
+                for job in jobs:
+                    w.writerow(job.result() + ([run] if args.repeat > 1 else []))
+                    output.flush()
