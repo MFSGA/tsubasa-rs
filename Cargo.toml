@@ -24,8 +24,9 @@ serde = { version = "1", features = ["derive"], optional = true }
 tokio = { version = "1.54", features = ["io-util", "net", "sync", "time", "rt", "macros"], optional = true }
 
 [features]
-default = ["fast-fec"]
+default = ["fast-fec", "fast-aead"]
 fast-fec = ["dep:pulp"]
+fast-aead = ["dep:ring"]
 transport = ["dep:tokio"]
 profiles = ["transport", "dep:serde"]
 
@@ -37,6 +38,7 @@ nix = { version = "0.31.3", default-features = false, features = ["net", "socket
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 pulp = { version = "=0.22.3", optional = true, default-features = false, features = ["std", "x86-v3"] }
+ring = { version = "=0.17.14", optional = true }
 
 [[example]]
 name = "async_streams"

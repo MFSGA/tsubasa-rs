@@ -198,9 +198,18 @@ when possible. Go can choose the same path twice. The first probe uses
 the estimated arrival time and the second avoids that first path when a
 current alternative exists. A stale path cannot serve as the alternate.
 
+On x86-64 and AArch64 the default `fast-aead` feature uses `ring` to
+authenticate ordinary packets with AES-256-GCM. Building it requires a
+target C compiler. The Nix shell includes one for the host. Other targets
+and builds without this feature use RustCrypto. Both keep the wire header
+as authenticated data, check the full tag and update replay state only
+after verification. Each active receive path allocates a 1 KiB bitmap
+covering the most recent 8,128 counters.
+
 The default `fast-fec` feature uses safe vector operations from `pulp`
 on x86-64-v3 and AArch64 NEON. All other CPUs use scalar arithmetic.
-Embedders can set `default-features = false` to omit this dependency.
+Embedders can set `default-features = false` and enable either accelerator
+independently, alongside `transport` or `profiles` as needed.
 Run `./interop/compare-recovery.sh` in the interop shell to check coded
 bytes against Go and time recovery of up to 256 lost packets.
 

@@ -33,7 +33,15 @@ jobs:
         run: |
           rustup show active-toolchain
           rustup target add ${{ matrix.target }}
+      - name: Install the native musl C compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build and exercise the relay on the target host
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: python scripts/package.py ${{ matrix.target }} --build
       - name: Save checked binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

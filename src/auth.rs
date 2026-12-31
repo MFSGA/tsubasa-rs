@@ -1,13 +1,22 @@
 //! Offline authenticated ordinary packet envelope (Wire v2 section 4).
 //! No session handshake, network I/O, or traffic classification.
-use aes_gcm::{
-    Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
-};
-use std::collections::BTreeSet;
+#[cfg(all(
+    feature = "fast-aead",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "auth/accelerated.rs"]
+mod packet;
+#[cfg(not(all(
+    feature = "fast-aead",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+#[path = "auth/portable.rs"]
+mod packet;
+
 pub(crate) const PATHS: usize = 16;
 const MAX_NUMBER: u64 = (1u64 << 56) - 1;
-const WINDOW: u64 = 8128;
+const BLOCKS: usize = 128;
+const WINDOW: u64 = (BLOCKS as u64 - 1) * 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     InvalidSession,
@@ -21,21 +30,52 @@ pub enum Error {
 pub struct Sender {
     pub(crate) short: bool,
     second: bool,
-    cipher: Aes256Gcm,
+    cipher: packet::Key,
     session: u32,
     next: [Option<u64>; PATHS],
 }
 pub struct Receiver {
     pub(crate) short: bool,
     second: bool,
-    cipher: Aes256Gcm,
+    cipher: packet::Key,
     session: u32,
     windows: [Window; PATHS],
 }
 #[derive(Default)]
 struct Window {
     highest: Option<u64>,
-    seen: BTreeSet<u64>,
+    seen: Option<Box<[u64; BLOCKS]>>,
+}
+impl Window {
+    // RFC 6479, with the same 8,128-counter span as Go. The spare block
+    // prevents a live bit from sharing a slot with the next block to clear.
+    // Call only after the packet has passed authentication.
+    fn accept(&mut self, number: u64) -> Result<(), Error> {
+        let high = self.highest.unwrap_or(0);
+        if high.saturating_sub(number) >= WINDOW {
+            return Err(Error::Replay);
+        }
+        let words = self.seen.get_or_insert_with(|| Box::new([0; BLOCKS]));
+        let block = number / 64;
+        let previous = high / 64;
+        if block > previous {
+            if block - previous >= BLOCKS as u64 {
+                words.fill(0);
+            } else {
+                for i in previous + 1..=block {
+                    words[i as usize % BLOCKS] = 0;
+                }
+            }
+        }
+        let word = &mut words[block as usize % BLOCKS];
+        let bit = 1u64 << (number % 64);
+        if *word & bit != 0 {
+            return Err(Error::Replay);
+        }
+        *word |= bit;
+        self.highest = Some(high.max(number));
+        Ok(())
+    }
 }
 fn nonce(counter: u64) -> [u8; 12] {
     let mut n = [0; 12];
@@ -55,7 +95,7 @@ impl Sender {
         Ok(Self {
             short: false,
             second: false,
-            cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
+            cipher: packet::Key::new(key)?,
             session,
             next: [Some(0); PATHS],
         })
@@ -88,23 +128,19 @@ impl Sender {
         } else {
             &header[..]
         };
-        let result = self
+        let mut out = Vec::with_capacity(header.len() + plain.len() + 16);
+        out.extend_from_slice(header);
+        out.extend_from_slice(plain);
+        let tag = self
             .cipher
-            .encrypt(
-                Nonce::from_slice(&nonce(c)),
-                Payload {
-                    msg: plain,
-                    aad: header,
-                },
-            )
-            .map_err(|_| Error::Authentication)?;
+            .seal(nonce(c), header, &mut out[header.len()..])?;
+        out.extend_from_slice(tag.as_ref());
         self.next[path] = if number < MAX_NUMBER {
             Some(number + 1)
         } else {
             None
         };
-        let mut out = header.to_vec();
-        out.extend_from_slice(&result);
+
         Ok((out, c))
     }
 }
@@ -121,7 +157,7 @@ impl Receiver {
         Ok(Self {
             short: false,
             second: false,
-            cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
+            cipher: packet::Key::new(key)?,
             session,
             windows: Default::default(),
         })
@@ -154,36 +190,95 @@ impl Receiver {
         } else {
             u64::from_be_bytes(header[4..].try_into().map_err(|_| Error::Bounds)?)
         };
-        let plain = self
-            .cipher
-            .decrypt(
-                Nonce::from_slice(&nonce(counter)),
-                Payload {
-                    msg: &datagram[size..],
-                    aad: header,
-                },
-            )
-            .map_err(|_| Error::Authentication)?;
-        let window = &mut self.windows[path];
-        let number = counter & MAX_NUMBER;
-        if window
-            .highest
-            .is_some_and(|h| h.saturating_sub(number) >= WINDOW)
-            || !window.seen.insert(number)
-        {
-            return Err(Error::Replay);
-        }
-        let high = window.highest.unwrap_or(0).max(number);
-        window.highest = Some(high);
-        while window.seen.first().is_some_and(|&v| high - v >= WINDOW) {
-            window.seen.pop_first();
-        }
+        let mut plain = datagram[size..].to_vec();
+        let len = self.cipher.open(nonce(counter), header, &mut plain)?;
+        plain.truncate(len);
+        self.windows[path].accept(counter & MAX_NUMBER)?;
         Ok((plain, counter))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packet_backends_preserve_the_original_wire_bytes() {
+        use aes_gcm::{
+            Aes256Gcm, KeyInit, Nonce,
+            aead::{Aead, Payload},
+        };
+        for short in [false, true] {
+            let key = [9 + u8::from(short); 32];
+            let reference = Aes256Gcm::new_from_slice(&key).unwrap();
+            let mut tx = Sender::second(13, &key).unwrap();
+            let mut rx = Receiver::second(13, &key).unwrap();
+            tx.short = short;
+            rx.short = short;
+            let prefix = if short { 8 } else { 12 };
+            for (i, size) in [1, 15, 16, 17, 1200, 65507 - prefix - 16]
+                .into_iter()
+                .enumerate()
+            {
+                let data = vec![i as u8; size];
+                let (wire, count) = tx.seal_counted(i % 3, &data).unwrap();
+                let (header, sealed) = wire.split_at(prefix);
+                let expected = reference
+                    .encrypt(
+                        Nonce::from_slice(&nonce(count)),
+                        Payload {
+                            msg: &data,
+                            aad: header,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(sealed, expected);
+                let mut tampered = wire.clone();
+                *tampered.last_mut().unwrap() ^= 1;
+                assert_eq!(rx.open(&tampered), Err(Error::Authentication));
+                assert_eq!(rx.open(&wire).unwrap(), data);
+                assert_eq!(rx.open(&wire), Err(Error::Replay));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_bitmap_tracks_the_set_across_wraps_and_jumps() {
+        use std::collections::BTreeSet;
+        let mut window = Window::default();
+        let mut seen = BTreeSet::new();
+        let mut high = 0u64;
+        let mut compare = |number: u64| {
+            let accept = high.saturating_sub(number) < 8128 && seen.insert(number);
+            high = high.max(number);
+            while seen.first().is_some_and(|&n| high - n >= 8128) {
+                seen.pop_first();
+            }
+            let expected = if accept { Ok(()) } else { Err(Error::Replay) };
+            assert_eq!(
+                window.accept(number),
+                expected,
+                "high={high}, number={number}"
+            );
+            assert_eq!(window.highest, Some(high));
+        };
+        for n in [0, 63, 64, 8128, 1, 0, 8191, 8192, 65, 64, 8192] {
+            compare(n);
+        }
+        for n in 8193..44000 {
+            compare(n);
+            compare(n - (n * 5137 % 8300));
+        }
+        for n in [
+            1 << 32,
+            (1 << 32) - 8127,
+            MAX_NUMBER,
+            MAX_NUMBER - 8128,
+            MAX_NUMBER - 8127,
+            MAX_NUMBER - 8127,
+            MAX_NUMBER,
+        ] {
+            compare(n);
+        }
+    }
     #[test]
     fn compact_wrap_reorder_and_replay() {
         let mut tx = Sender::second(5, &[3; 32]).unwrap();
@@ -237,6 +332,8 @@ mod tests {
         let mut tampered = p.clone();
         tampered[12] ^= 1;
         assert_eq!(rx.open(&tampered), Err(Error::Authentication));
+        assert!(rx.windows[0].seen.is_none());
+        assert_eq!(rx.windows[0].highest, None);
         assert_eq!(rx.open(&p).unwrap(), b"data");
     }
 }
