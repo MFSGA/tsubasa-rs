@@ -20,10 +20,21 @@ pub(crate) struct Codec {
     started: Option<Instant>,
     incoming: VecDeque<(u32, Group)>,
     newest: Option<u32>,
+    sent: VecDeque<Sent>,
+    extra: Vec<Vec<u8>>,
+    peer_harq: bool,
+    declared: Option<Instant>,
+    acknowledged: bool,
+    ack: Option<[u8; 3]>,
+    // Half-token units. Each new source earns half a repair, up to 256.
+    spent: usize,
 }
 
 #[derive(Default)]
 struct Group {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    copies: u8,
     sources: BTreeMap<usize, Vec<u8>>,
     shape: Option<(usize, usize)>,
     repairs: BTreeMap<u32, Vec<u8>>,
@@ -56,14 +67,14 @@ impl Codec {
         Ok(output)
     }
     pub fn due(&mut self) -> R<Vec<Vec<u8>>> {
+        let mut frames = self.feedback()?;
         if self
             .started
             .is_some_and(|at| at.elapsed() >= Duration::from_millis(25))
         {
-            self.finish()
-        } else {
-            Ok(vec![])
+            frames.extend(self.finish()?);
         }
+        Ok(frames)
     }
     fn finish(&mut self) -> R<Vec<Vec<u8>>> {
         let k = self.pending.len();
@@ -80,12 +91,19 @@ impl Codec {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "FEC symbol")?;
         let seed = rand_core::RngCore::next_u32(&mut rand_core::OsRng);
-        let mut frame = vec![8];
-        frame.extend(self.id.to_be_bytes());
-        frame.extend((k as u16).to_be_bytes());
-        frame.extend((width as u16).to_be_bytes());
-        frame.extend(seed.to_be_bytes());
-        frame.extend(repair(&symbols, seed).map_err(|_| "FEC repair")?);
+        let mut sent = Sent {
+            id: self.id,
+            at: Instant::now(),
+            symbols,
+            next_seed: seed,
+            answered: 0,
+        };
+        let frame = sent.frame()?;
+        self.spent = self.spent.saturating_sub(k);
+        if self.sent.len() == WINDOW {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(sent);
         self.pending.clear();
         self.id = self.id.wrapping_add(1);
         self.started = None;
@@ -151,6 +169,10 @@ impl Codec {
             g.sources.insert(n, body[6..].to_vec());
             ready.push(body[6..].to_vec());
         }
+        g.first.get_or_insert_with(Instant::now);
+        if g.copies == 0 {
+            g.last = Some(Instant::now())
+        }
         g.solve(&mut ready)?;
         Ok(ready)
     }
@@ -199,6 +221,136 @@ impl Group {
     }
 }
 
+struct Sent {
+    id: u32,
+    at: Instant,
+    symbols: Vec<Vec<u8>>,
+    next_seed: u32,
+    answered: u8,
+}
+impl Sent {
+    fn frame(&mut self) -> R<Vec<u8>> {
+        let seed = self.next_seed;
+        self.next_seed = seed.wrapping_add(1);
+        let mut frame = vec![8];
+        frame.extend(self.id.to_be_bytes());
+        frame.extend((self.symbols.len() as u16).to_be_bytes());
+        frame.extend((self.symbols[0].len() as u16).to_be_bytes());
+        frame.extend(seed.to_be_bytes());
+        frame.extend(repair(&self.symbols, seed).map_err(|_| "FEC repair")?);
+        Ok(frame)
+    }
+}
+
+impl Codec {
+    pub fn control(&mut self, packet: &crate::Packet<'_>) -> R<()> {
+        for field in &packet.fields {
+            if field.tag == 0x10 && field.value.len() == 7 {
+                let version = &field.value[..2];
+                self.peer_harq = field.value[6] & 1 != 0;
+                self.ack = Some([0x10, version[0], version[1]]);
+            }
+            if field.tag == 2 && field.value.as_chunks::<3>().0.contains(&[0x10, 0, 1]) {
+                self.acknowledged = true;
+            }
+        }
+        let Frame::Other { kind: 13, body } = packet.frame else {
+            return Ok(());
+        };
+        let (&count, entries) = body.split_first().ok_or("empty NACK")?;
+        let entries = entries.get(..7 * count as usize).ok_or("short NACK")?;
+        for entry in entries.as_chunks::<7>().0 {
+            let id = u32::from_be_bytes(entry[..4].try_into()?);
+            let have = u16::from_be_bytes(entry[4..6].try_into()?) as usize;
+            let attempt = entry[6];
+            if let Some(sent) = self
+                .sent
+                .iter_mut()
+                .find(|s| s.id == id && s.at.elapsed() < Duration::from_millis(800))
+            {
+                if attempt < sent.answered || attempt >= 3 {
+                    continue;
+                }
+                let amount = (sent.symbols.len().saturating_sub(have) + usize::from(attempt > 0))
+                    .max(1)
+                    .min((512 - self.spent) / 2);
+                if amount > 0 {
+                    for _ in 0..amount {
+                        self.extra.push(sent.frame()?)
+                    }
+                    self.spent += amount * 2;
+                    sent.answered = attempt + 1;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn feedback(&mut self) -> R<Vec<Vec<u8>>> {
+        let mut out = std::mem::take(&mut self.extra);
+        while self
+            .sent
+            .front()
+            .is_some_and(|s| s.at.elapsed() >= Duration::from_millis(800))
+        {
+            self.sent.pop_front();
+        }
+        let ack = self.ack.take();
+        let mut fields = Vec::new();
+        if let Some(ref value) = ack {
+            fields.push(crate::Field { tag: 2, value })
+        }
+        if !self.acknowledged
+            && self
+                .declared
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            self.declared = Some(Instant::now());
+            fields.push(crate::Field {
+                tag: 0x10,
+                value: &[0, 1, 0, 1, 0, 0, 1],
+            });
+        }
+        if !fields.is_empty() {
+            out.push(crate::encode(&crate::Packet {
+                frame: Frame::Empty,
+                report_requested: false,
+                fields,
+            })?)
+        }
+        if self.peer_harq {
+            let mut request = vec![13, 0];
+            for (id, g) in &mut self.incoming {
+                let Some((k, _)) = g.shape else { continue };
+                let Some(first) = g.first else { continue };
+                if g.sources.len() == k
+                    || first.elapsed() >= Duration::from_millis(400)
+                    || g.copies >= 6
+                {
+                    continue;
+                }
+                let delay = match g.copies {
+                    0 => 50,
+                    1 | 3 | 5 => 20,
+                    _ => 60,
+                };
+                if g.last.unwrap_or(first).elapsed() < Duration::from_millis(delay) {
+                    continue;
+                }
+                request[1] += 1;
+                request.extend(id.to_be_bytes());
+                request.extend(((g.sources.len() + g.repairs.len()) as u16).to_be_bytes());
+                request.push(g.copies / 2);
+                g.copies += 1;
+                g.last = Some(Instant::now());
+            }
+            if request[1] > 0 {
+                out.push(request)
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +396,51 @@ mod tests {
         assert!(rx.receive(7, &first[1..]).unwrap().is_empty());
         assert!(rx.receive(7, &[0; 5]).is_err());
         assert!(rx.receive(8, &[0; 12]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    #[test]
+    fn extra_repairs_require_advertisement_and_deduplicate_requests() {
+        let mut sender = Codec::default();
+        let mut receiver = Codec::default();
+        let mut sources = vec![];
+        for i in 0..4 {
+            let frame = vec![1, 0, 1, 0, 0, 0, i, i];
+            sources.push(sender.push(frame).unwrap().remove(0));
+        }
+        for source in &sources[2..] {
+            receiver.receive(7, &source[1..]).unwrap();
+        }
+        let initial = sender.finish().unwrap().remove(0);
+        receiver.receive(8, &initial[1..]).unwrap();
+        let before = Instant::now() - Duration::from_millis(55);
+        receiver.incoming[0].1.last = Some(before);
+        let feedback = receiver.feedback().unwrap();
+        assert!(feedback.iter().all(|f| f[0] != 13));
+        let announcement = sender.feedback().unwrap().remove(0);
+        receiver.control(&decode(&announcement).unwrap()).unwrap();
+        let request = receiver
+            .feedback()
+            .unwrap()
+            .into_iter()
+            .find(|f| f[0] == 13)
+            .unwrap();
+        assert_eq!(request, [13, 1, 0, 0, 0, 0, 0, 3, 0]);
+        for _ in 0..2 {
+            sender.control(&decode(&request).unwrap()).unwrap();
+        }
+        let extra = sender.feedback().unwrap();
+        assert_eq!(extra.len(), 1);
+        assert_ne!(initial[9..13], extra[0][9..13]);
+        sender.sent[0].at = Instant::now() - Duration::from_secs(1);
+        let mut retry = request;
+        retry[8] = 1;
+        sender.control(&decode(&retry).unwrap()).unwrap();
+        assert!(sender.feedback().unwrap().is_empty());
+        assert!(sender.sent.is_empty());
     }
 }

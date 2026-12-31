@@ -1,4 +1,4 @@
-"""Drop one large encrypted packet in each direction without reading its contents."""
+"""Drop large encrypted packets in each direction without reading its contents."""
 import os
 import secrets
 import select
@@ -9,8 +9,8 @@ from contextlib import ExitStack
 from matrix import address, stop, udp
 
 
-def run(client, server, fec=True):
-    print(f"loss {client} -> {server} fec={fec}", flush=True)
+def run(client, server, fec=True, losses=1):
+    print(f"loss {client} -> {server} fec={fec} losses={losses}", flush=True)
     env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
     with ExitStack() as stack:
         app, echo, front, back, relay = [stack.enter_context(udp()) for _ in range(5)]
@@ -40,7 +40,7 @@ def run(client, server, fec=True):
                 if addr != remote:
                     peer = addr
                 relay.sendto(data, peer if addr == remote else remote)
-        dropped = set()
+        dropped = [0, 0]
         for request in [b"warmup", bytes(range(256)) * 32]:
             large = len(request) > 900
             count = replies = 0
@@ -54,8 +54,8 @@ def run(client, server, fec=True):
                         reverse = addr == remote
                         if not reverse:
                             peer = addr
-                        if large and len(data) > 900 and reverse not in dropped:
-                            dropped.add(reverse)
+                        if large and len(data) > 900 and dropped[reverse] < losses:
+                            dropped[reverse] += 1
                             continue
                         relay.sendto(data, peer if reverse else remote)
                     elif sock is echo:
@@ -69,9 +69,9 @@ def run(client, server, fec=True):
                             raise ValueError("duplicate or corrupted reply")
                         deadline = time.monotonic() + 0.12
             if large and not fec:
-                if count or replies or dropped != {False}:
+                if count or replies or dropped != [1, 0]:
                     raise ValueError("loss control did not lose request")
-            elif (count, replies) != (1, 1) or (large and len(dropped) != 2):
+            elif (count, replies) != (1, 1) or (large and dropped != [losses, losses]):
                 raise ValueError((len(request), count, replies, dropped))
         print("loss check OK", flush=True)
 
@@ -80,3 +80,4 @@ if __name__ == "__main__":
     run("Rust", "Rust", False)
     for c, s in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
         run(c, s)
+        run(c, s, losses=2)

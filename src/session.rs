@@ -297,6 +297,9 @@ impl Session {
     pub fn receive(&mut self, wire: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
         let bytes = self.rx.open(wire).map_err(|_| "open")?;
         let packet = decode(&bytes)?;
+        if let Some(codec) = &mut self.fec {
+            codec.control(&packet)?;
+        }
         let s = &mut self.stats;
         let ctr = u64::from_be_bytes(wire[4..12].try_into()?);
         if ctr >= s.highest {

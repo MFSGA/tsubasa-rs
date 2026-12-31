@@ -102,3 +102,20 @@ up the session, then drops the first packet over 900 bytes in each direction
 during an 8192-byte exchange. The test expects exactly one byte-identical
 request and one reversed response. With FEC off, the Rust control must
 lose the fragmented request. The relay never decrypts packets.
+
+## Additional repairs
+
+With FEC enabled the Rust endpoint announces support for repair requests
+and acknowledges the peer's declaration. After a repair supplies the source
+count, an incomplete generation can request additional equations from a
+peer advertising HARQ. The receiver waits 50 ms for late packets, sends a
+second copy after 20 ms and allows three attempts 60 ms apart after each
+pair. Requests expire after 400 ms. The sender retains at most 16 groups
+for up to 800 ms, ignores duplicate attempts and caps extra repairs at a
+burst of 256, replenished by one per two sources. Unlike upstream, the
+wait is fixed and entirely unseen generations are not requested.
+
+The loss script repeats each FEC pairing with two large packets dropped
+per direction. A unit test checks the request bytes, negotiation, duplicate
+suppression, fresh repair seed and expiry separately. Encrypted packet
+counts alone cannot identify which repair mechanism the Go side used.
