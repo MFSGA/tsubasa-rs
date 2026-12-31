@@ -4,13 +4,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::controller::{Controller, Sample};
+use crate::controller::{Controller, Low, Origin, Sample};
 #[derive(Clone, Copy, Default)]
 struct Report {
     bytes: u64,
     received: u64,
     packets: u64,
     counter: u64,
+    sum: u64,
     sent: Option<Instant>,
 }
 #[derive(Clone, Copy, Default)]
@@ -18,11 +19,13 @@ pub(crate) struct Tag {
     prior: Report,
     sum: u64,
     limited: bool,
-    gain: f64,
+    origin: Origin,
 }
 #[derive(Default)]
 pub(crate) struct Pacer {
     model: Controller,
+    epoch: Option<Instant>,
+    one_way: Low<i128>,
     baseline: Report,
     sent: u64,
     confirmed: u64,
@@ -41,13 +44,14 @@ impl Pacer {
             prior: self.baseline,
             sum: self.sent,
             limited,
-            gain: self.model.gain(),
+            origin: self.model.origin(limited),
         }
     }
     pub fn report(&mut self, tag: Tag, v: &[u8], sent: Instant, now: Instant, rtt: Duration) {
         let field = |at| u64::from_be_bytes(v[at..at + 8].try_into().unwrap());
         let ack = Report {
             counter: field(1),
+            sum: tag.sum,
             packets: field(9),
             bytes: field(17),
             received: field(25),
@@ -73,11 +77,16 @@ impl Pacer {
                 .max(Duration::from_micros(1))
                 .as_secs_f64();
         self.confirmed = self.confirmed.max(tag.sum);
-        let packets = if last.sent.is_some() {
-            ack.counter - last.counter
-        } else {
-            ack.packets
-        };
+        // The two clocks can have arbitrary origins. Only the excess
+        // over the minimum offset contributes to the forward queue.
+        let offset = i128::from(ack.received) * 1000
+            - sent
+                .duration_since(*self.epoch.get_or_insert(sent))
+                .as_nanos() as i128;
+        let excess = offset - self.one_way.add(now, offset);
+        let queue = Duration::from_nanos(excess.min(i128::from(u64::MAX)) as u64);
+        let delivered = ack.bytes.saturating_sub(last.bytes);
+        let sent_bytes = tag.sum.saturating_sub(last.sum);
         self.model.observe(
             now,
             Sample {
@@ -88,9 +97,10 @@ impl Pacer {
                 rtt,
                 inflight: self.sent - self.confirmed,
                 limited: tag.limited,
-                packets,
-                lost: packets.saturating_sub(ack.packets - last.packets),
-                gain: tag.gain,
+                bytes: sent_bytes,
+                missing: sent_bytes.saturating_sub(delivered),
+                origin: tag.origin,
+                queue: Some(queue),
             },
         );
         self.baseline = ack;

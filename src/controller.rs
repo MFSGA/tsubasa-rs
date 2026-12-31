@@ -1,4 +1,7 @@
 //! Per-path delivery model. Its clock is passed in by the report consumer.
+mod cycle;
+pub(crate) use cycle::Origin;
+use cycle::{Fate, History};
 use rand_core::{OsRng, RngCore};
 use std::{
     collections::VecDeque,
@@ -20,18 +23,23 @@ pub(crate) enum Mode {
     ProbeRtt,
 }
 
-#[derive(Default, Clone, Copy)]
-struct Fate {
-    packets: u64,
-    missing: u64,
+// Two adjacent time buckets bound memory and retain a low-water mark
+// across a boundary. Signed values also support arbitrary clock offsets.
+#[derive(Default)]
+pub(crate) struct Low<T> {
+    bucket: Option<(Instant, T)>,
+    previous: Option<T>,
 }
-impl Fate {
-    fn loss(self) -> f64 {
-        self.missing as f64 / self.packets.max(1) as f64
-    }
-    fn add(&mut self, n: u64, lost: u64) {
-        self.packets += n;
-        self.missing += lost.min(n);
+impl<T: Copy + Ord> Low<T> {
+    pub fn add(&mut self, now: Instant, v: T) -> T {
+        let (at, current) = self.bucket.get_or_insert((now, v));
+        if now.duration_since(*at) > HORIZON {
+            self.previous = Some(*current);
+            *at = now;
+            *current = v;
+        }
+        *current = (*current).min(v);
+        self.previous.map_or(*current, |p| p.min(*current))
     }
 }
 
@@ -43,9 +51,10 @@ pub(crate) struct Sample {
     pub rate: f64,
     pub rtt: Duration,
     pub limited: bool,
-    pub packets: u64,
-    pub lost: u64,
-    pub gain: f64,
+    pub bytes: u64,
+    pub missing: u64,
+    pub origin: Origin,
+    pub queue: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -71,14 +80,26 @@ pub(crate) struct Controller {
     assess: Option<Instant>,
     probe_from: Option<u64>,
     probe_min: Option<Duration>,
-    quiet: [Fate; 2],
-    cycle: [Fate; 3],
-    cycles: u64,
+    history: History,
+    round_fate: Fate,
+    round_at: Option<Instant>,
+    delivered_rate: f64,
+    inflated_rate: f64,
+    sampled: bool,
+    trip: Duration,
+    back: Duration,
+    delay: Option<(Duration, Duration)>,
+    queue_min: Option<Duration>,
+    last_queue: Duration,
+    least: Low<Duration>,
+    recent_min: Duration,
+    own: Duration,
+    probe_share: f64,
+    previous: Option<(Instant, Duration)>,
     skip: bool,
     fruitless: u8,
     ceiling: Option<f64>,
     step: f64,
-    held_round: bool,
 }
 impl Controller {
     pub fn bandwidth(&self) -> f64 {
@@ -101,27 +122,35 @@ impl Controller {
             _ => 1.,
         }
     }
-    fn loss_factor(&self) -> f64 {
-        let [down, cruise] = self.quiet;
-        let loss = down.loss();
-        if down.packets < 32 || loss >= 1. || cruise.loss() > loss + 0.02f64.max(loss / 2.) {
-            1.
-        } else {
-            1. / (1. - loss)
+    fn unheard(&self) -> u64 {
+        (self.bandwidth() * self.back.as_secs_f64() * self.loss_factor()) as u64
+    }
+    fn flight(&self) -> u64 {
+        let bw = self.bandwidth();
+        let factor = self.loss_factor();
+        if self.mode == Mode::ProbeRtt {
+            return (self.probe_share * bw * self.recent_min.as_secs_f64() * factor).max(FLOOR)
+                as u64;
         }
+        let gain = if self.mode == Mode::ProbeBw {
+            2.
+        } else {
+            START
+        };
+        let mut w = (gain * bw * self.min_rtt.as_secs_f64()).floor() * factor + 3. * MSS;
+        if self.mode == Mode::ProbeBw && !self.own.is_zero() && self.own < self.min_rtt {
+            w = bw * (self.min_rtt + self.own).as_secs_f64() * factor + 3. * MSS;
+        }
+        if self.mode == Mode::Startup {
+            w += (bw * self.trip.saturating_sub(self.min_rtt).as_secs_f64()).floor();
+        }
+        if bw == 0. || !self.sampled && w < FIRST {
+            w = FIRST;
+        }
+        w.max(FLOOR) as u64
     }
     pub fn window(&self) -> u64 {
-        let bdp = self.bdp() * self.loss_factor();
-        let bytes = match self.mode {
-            Mode::ProbeRtt => bdp * 0.5,
-            _ if self.bandwidth() == 0. => FIRST,
-            Mode::Startup | Mode::Drain => {
-                (START * self.bandwidth() * self.min_rtt.as_secs_f64()).floor() * self.loss_factor()
-                    + 3. * MSS
-            }
-            Mode::ProbeBw => 2. * bdp + 3. * MSS,
-        };
-        bytes.max(FLOOR) as u64
+        self.flight().saturating_add(self.unheard())
     }
     pub fn rate(&self, srtt: Duration) -> f64 {
         let rtt = if srtt.is_zero() {
@@ -147,56 +176,24 @@ impl Controller {
         self.since = Some(now);
         self.assess = None;
         self.gain_delta = 0.25;
-        self.skip = true;
-        self.cycle = Default::default();
+        self.open_cycle(false);
     }
     fn begin_probe(&mut self, now: Instant, queue: Duration) {
         self.phase = 0;
         self.since = Some(now);
-        self.cycles += 1;
-        self.skip = !self.cycles.is_multiple_of(1 << self.fruitless.min(3));
+        self.open_cycle(true);
         self.probe_rate = self.bandwidth();
         self.probe_queue = queue;
-    }
-    fn judge_probe(&mut self) {
-        let [down, cruise, up] = self.cycle;
-        if self.skip || self.cycle.iter().any(|f| f.packets < 30) {
-            return;
-        }
-        self.cycle = Default::default();
-        let loss = cruise.loss();
-        let extra = (1.25 * (1. - up.loss()) - (1. - loss)) / 0.25;
-        let base = down.loss();
-        let confidence = 2.
-            * (loss * (1. - loss) / cruise.packets as f64
-                + base * (1. - base) / down.packets as f64)
-                .sqrt();
-        if extra < (1. - base) / 2. {
-            self.fruitless = self.fruitless.saturating_add(1);
-            if loss > base + confidence.max(0.02) {
-                self.ceiling = Some(self.bandwidth() * (1. - loss));
-                self.step = 1. / 32.;
-            }
-        } else {
-            self.fruitless = 0;
-            if let Some(limit) = self.ceiling {
-                self.ceiling = (self.step < 0.25).then_some(limit * (1. + self.step));
-                self.step = (self.step * 2.).min(0.25);
-            }
-        }
-        if let Some(cap) = self.ceiling {
-            for (_, v) in &mut self.rates {
-                *v = v.min(cap)
-            }
-        }
     }
     fn advance(&mut self, now: Instant, s: &Sample, queue: Duration) {
         if self.assess.is_some_and(|time| s.sent > time) {
             self.assess = None;
-            if self.ceiling.is_none()
+            if !self.skip
+                && self.ceiling.is_none()
                 && self.bandwidth() > self.probe_rate * (1. + self.gain_delta / 2.)
                 && queue <= self.probe_queue
             {
+                self.origin(true);
                 self.gain_delta = (self.gain_delta * 2.).min(START - 1.);
                 self.begin_probe(now, queue);
                 return;
@@ -215,6 +212,9 @@ impl Controller {
         if self.gain() > 1. {
             self.assess = Some(now)
         }
+        if self.gain() == 1. {
+            self.cruise(elapsed);
+        }
         self.phase = (self.phase + 1) % 8;
         self.since = Some(now);
         match self.phase {
@@ -223,16 +223,37 @@ impl Controller {
             _ => {}
         }
     }
-    fn round_start(&mut self, s: &Sample, queue: Duration) {
+    fn round_start(&mut self, now: Instant, s: &Sample) {
         self.round += 1;
         self.boundary = s.delivered;
+        let queue = self.queue_min.take();
         if self.fed {
-            self.bw_round += if queue > Duration::from_millis(2) {
+            self.bw_round += if queue.is_some_and(|q| !q.is_zero()) {
                 3
             } else {
                 1
             };
             self.fed = false;
+        }
+        if let Some((trip, back)) = self.delay.take() {
+            self.trip = trip;
+            self.back = back;
+        }
+        let elapsed = self
+            .round_at
+            .replace(now)
+            .map_or(Duration::ZERO, |t| now.duration_since(t));
+        let fate = std::mem::take(&mut self.round_fate);
+        let prior = self.delivered_rate;
+        self.delivered_rate = if elapsed.is_zero() {
+            0.
+        } else {
+            (fate.sent - fate.lost) / elapsed.as_secs_f64()
+        };
+        self.finish_round();
+        let growth = queue.unwrap_or_default().saturating_sub(self.last_queue);
+        if let Some(value) = queue {
+            self.last_queue = value;
         }
         if self.mode != Mode::Startup || s.limited {
             return;
@@ -240,48 +261,69 @@ impl Controller {
         let peak = self.bandwidth();
         if peak >= 1.25 * self.growth {
             self.growth = peak;
-            self.flat = 0
+            self.flat = 0;
         } else {
             self.flat += 1;
         }
-        if queue > self.min_rtt / 4 + Duration::from_millis(2) {
-            self.inflated += 1
-        } else {
-            self.inflated = 0
-        }
-        if s.packets >= 32 && s.lost > s.packets / 2 {
-            self.losses += 1
-        } else {
-            self.losses = 0
-        }
-        self.filled = self.flat >= 3 || self.inflated >= 3 || self.losses >= 2;
-    }
-    pub fn observe(&mut self, now: Instant, s: Sample) {
-        let queue = if self.min_rtt.is_zero() {
-            Duration::ZERO
-        } else {
-            s.rtt.saturating_sub(self.min_rtt)
-        };
-        let phase = if s.limited || s.gain < 1. {
-            0
-        } else if s.gain > 1. {
-            2
-        } else {
-            1
-        };
-        if phase < 2 {
-            let f = &mut self.quiet[phase];
-            f.add(s.packets, s.lost);
-            if f.packets > 4096 {
-                f.packets /= 2;
-                f.missing /= 2
+        self.filled = self.flat >= 3
+            || !elapsed.is_zero()
+                && growth > elapsed / 2
+                && growth > self.min_rtt / 4
+                && self.delivered_rate <= 1.25 * prior;
+        if queue.is_some()
+            && !self.min_rtt.is_zero()
+            && self.trip > self.min_rtt * 5 / 4 + Duration::from_millis(2)
+        {
+            if self.inflated == 0 {
+                self.inflated_rate = peak;
             }
+            self.inflated += 1;
+            if self.inflated >= 3 {
+                self.filled |= peak <= 1.25 * self.inflated_rate;
+                self.inflated = 0;
+            }
+        } else {
+            self.inflated = 0;
         }
-        if self.mode == Mode::ProbeBw && !s.limited {
-            self.cycle[phase].add(s.packets, s.lost)
+        if fate.sent >= 32. * MSS && fate.loss() > 0.5 {
+            self.losses += 1;
+        } else {
+            self.losses = 0;
         }
+        let top = prior.max(self.delivered_rate);
+        if self.losses >= 2 && top > 0. && prior.min(self.delivered_rate) >= 0.6 * top {
+            if top < peak {
+                self.rates.clear();
+                self.rates.push_back((self.bw_round, top));
+            }
+            self.filled = true;
+        }
+    }
+    fn probe_rtt(&mut self, share: f64) {
+        self.mode = Mode::ProbeRtt;
+        self.probe_share = share;
+        self.probe_from = None;
+        self.probe_min = None;
+    }
+    fn held(&self, rtt: Duration) -> bool {
+        self.mode == Mode::ProbeBw && rtt > self.min_rtt + self.own
+    }
+    pub fn observe(&mut self, now: Instant, mut s: Sample) {
+        s.inflight = s.inflight.saturating_sub(self.unheard());
+        self.recent_min = self.least.add(now, s.rtt);
+        let back = if let Some(q) = s.queue {
+            self.queue_min = Some(self.queue_min.unwrap_or(q).min(q));
+            s.rtt.saturating_sub(self.recent_min.saturating_add(q))
+        } else {
+            Duration::ZERO
+        };
+        s.rtt -= back;
+        let (trip, ret) = self.delay.get_or_insert((s.rtt, back));
+        *trip = (*trip).min(s.rtt);
+        *ret = (*ret).min(back);
+        self.count(s.origin, s.bytes as f64, s.missing as f64);
         if s.prior >= self.boundary {
-            self.round_start(&s, queue)
+            self.round_start(now, &s);
         }
         if s.rate > 0. && (!s.limited || s.rate > self.bandwidth()) {
             let rate = s.rate.min(self.ceiling.unwrap_or(f64::MAX));
@@ -292,14 +334,29 @@ impl Controller {
                 self.rates.push_back((self.bw_round, rate))
             }
             self.fed |= !s.limited;
+            self.sampled |= !s.limited;
         }
         let expired = self
             .min_at
             .is_some_and(|at| now.duration_since(at) > HORIZON);
+        if let Some((sent, rtt)) = self.previous.replace((s.sent, s.rtt))
+            && self.held(s.rtt)
+        {
+            let increase = s.rtt.saturating_sub(rtt);
+            if increase > s.rtt.saturating_sub(self.min_rtt) / 2
+                && increase > s.sent.saturating_duration_since(sent) * 2
+            {
+                self.min_rtt = s.rtt;
+                self.min_at = Some(now);
+            }
+        }
         if self.min_rtt.is_zero()
             || s.rtt <= self.min_rtt
             || (expired && s.limited && self.mode != Mode::ProbeRtt)
         {
+            if self.min_rtt.is_zero() || s.rtt > self.min_rtt || s.rtt < self.own {
+                self.own = s.rtt;
+            }
             self.min_rtt = s.rtt;
             self.min_at = Some(now);
         }
@@ -308,15 +365,20 @@ impl Controller {
             Mode::Startup => {}
             Mode::Drain => {
                 if s.inflight as f64 <= self.bdp() * self.loss_factor() {
-                    self.enter_bw(now)
+                    self.enter_bw(now);
+                    if !s.limited && self.held(self.trip) {
+                        self.probe_rtt(1.);
+                    }
                 }
             }
-            Mode::ProbeBw => self.advance(now, &s, queue),
+            Mode::ProbeBw => self.advance(now, &s, self.last_queue),
             Mode::ProbeRtt => {
                 if let Some(round) = self.probe_from {
                     self.probe_min = Some(self.probe_min.unwrap_or(s.rtt).min(s.rtt));
                     if self.round >= round {
                         self.min_rtt = self.probe_min.take().unwrap();
+                        self.own = self.min_rtt;
+                        self.trip = self.min_rtt;
                         self.min_at = Some(now);
                         self.probe_from = None;
                         if self.filled {
@@ -325,23 +387,20 @@ impl Controller {
                             self.mode = Mode::Startup
                         }
                     }
-                } else if s.inflight <= self.window() {
+                } else if s.inflight <= self.flight() {
+                    self.boundary = s.delivered;
                     self.probe_from = Some(self.round + 1)
                 }
             }
         }
-        let persistent = self.mode == Mode::ProbeBw && !s.limited && queue > self.min_rtt;
         if self.mode != Mode::ProbeRtt
             && (self
                 .min_at
                 .is_some_and(|at| now.duration_since(at) > HORIZON)
-                || persistent && self.held_round)
+                || !s.limited && self.held(self.trip))
         {
-            self.mode = Mode::ProbeRtt;
-            self.probe_min = None;
-            self.probe_from = None;
+            self.probe_rtt(0.5);
         }
-        self.held_round = persistent;
     }
 }
 
@@ -350,6 +409,7 @@ mod tests {
     use super::*;
     fn tick(c: &mut Controller, now: Instant, n: u64, ms: u64, limited: bool) {
         let rtt = Duration::from_millis(ms);
+        let origin = c.origin(limited);
         c.observe(
             now,
             Sample {
@@ -360,9 +420,10 @@ mod tests {
                 rate: 1e6,
                 rtt,
                 limited,
-                packets: 40,
-                lost: 0,
-                gain: c.gain(),
+                bytes: 40000,
+                missing: 0,
+                origin,
+                queue: None,
             },
         );
         let name = match c.mode {
@@ -400,6 +461,67 @@ mod tests {
         tick(&mut c, base + Duration::from_secs(14), 16, 43, false);
         assert_eq!(c.mode, Mode::ProbeBw);
         assert_eq!(c.min_rtt, Duration::from_millis(43));
+    }
+    #[test]
+    fn feedback_trace() {
+        let base = Instant::now();
+        for case in 0..4 {
+            let mut c = Controller::default();
+            for n in 0u64..24 {
+                let now = base + Duration::from_millis(100 * n);
+                let delay = match case {
+                    0 => {
+                        if n > 0 {
+                            15
+                        } else {
+                            0
+                        }
+                    }
+                    1 => 5 * (n % 5),
+                    _ => 0,
+                };
+                let rtt = Duration::from_millis(40 + delay);
+                let queue = Duration::from_millis(if case == 0 { delay } else { 0 });
+                let rate = if case == 2 && n >= 7 {
+                    1e6 * (1.4f64).powi(n.min(13) as i32 - 6)
+                } else {
+                    1e6
+                };
+                let limited = case == 3 && n < 8;
+                let origin = c.origin(limited);
+                c.observe(
+                    now,
+                    Sample {
+                        sent: now - rtt,
+                        prior: n * 40000,
+                        delivered: (n + 1) * 40000,
+                        inflight: 0,
+                        rate,
+                        rtt,
+                        limited,
+                        bytes: 40000,
+                        missing: 0,
+                        origin,
+                        queue: Some(queue),
+                    },
+                );
+                let mode = match c.mode {
+                    Mode::Startup => "startup",
+                    Mode::Drain => "drain",
+                    Mode::ProbeBw => "probe-bw",
+                    Mode::ProbeRtt => "probe-rtt",
+                };
+                println!(
+                    "sample {case}.{n} {mode} {:.3} {} {:.0}",
+                    c.gain(),
+                    c.window(),
+                    c.bandwidth()
+                );
+                if c.mode == Mode::ProbeBw && c.history.current == 1 {
+                    c.phase = 7;
+                }
+            }
+        }
     }
     #[test]
     fn application_limited_rounds_do_not_fill_pipe() {

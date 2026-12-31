@@ -191,12 +191,17 @@ waits on readable sockets and pacing deadlines. The relay sheds datagrams
 above 50 ms of wait or 256 queued entries.
 
 `nix develop .#interop -c ./interop/compare-controller.sh` compares mode,
-pacing gain and window against the pinned Go rate controller for 17
+pacing gain and window against the pinned Go rate controller for 113
 synthetic ACKs. Both enter the cycle at the same cruise offset. The
-scenario covers a steady rate, a drain and an expired minimum RTT. It
-does not validate every loss distribution. Queue estimation, competing
-flow detection, per-cycle loss statistics and resume heuristics still
-differ from Go.
+first 17 cover a steady rate, a drain and an expired minimum RTT. Four
+24-ACK traces also compare the bandwidth estimate under forward queueing,
+return-path delay, rate growth and application-limited traffic. The clock
+and initial cruise offset are controlled. Each path tracks the minimum
+one-way offset over two 10-second buckets. Late reports retain the gain
+and cycle at transmission. The four-cycle history excludes incomplete
+probes and discounts older observations. Attribution within an aggregate
+report, competing flow detection, loss classification during drain and
+resume heuristics still differ from Go.
 
 After building with check.sh, run the following for Go→Go, Rust→Go,
 Go→Rust and Rust→Rust. Each of three repetitions measures 128 sequential

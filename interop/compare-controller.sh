@@ -9,7 +9,7 @@ git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cad
 export GOMODCACHE="$PWD/target/go-mod"
 cat > "$work/internal/cc/trace_test.go" <<'GO'
 package cc
-import ("fmt"; "testing"; "time")
+import ("fmt"; "math"; "testing"; "time")
 func TestWireTrace(t *testing.T) {
     c := NewRate(1452)
     for i:=0; i<17; i++ {
@@ -23,10 +23,27 @@ func TestWireTrace(t *testing.T) {
         fmt.Printf("sample %d %s %.3f %d\n",i,c.mode,c.pacingGain,c.cwnd())
         if i==5 { c.cycleIdx=7 } // align the randomized cruise offset
     }
+    for scenario:=0; scenario<4; scenario++ {
+        c:=NewRate(1452)
+        for i:=0; i<24; i++ {
+            now:=time.UnixMilli(int64(100*i))
+            var q,back time.Duration
+            if scenario==0 && i>0 {q=15*time.Millisecond}
+            if scenario==1 {back=time.Duration(5*(i%5))*time.Millisecond}
+            rate:=1e6
+            if scenario==2 && i>=7 {rate*=math.Pow(1.4,float64(min(i,13)-6))}
+            d:=40*time.Millisecond+q+back
+            c.onAck(now,uint64(i+1)*40000,rateSample{rate:rate,priorDelivered:uint64(i)*40000,
+                rtt:d,sent:now.Add(-d),out:d-back,queue:q,appLimited:scenario==3 && i<8},0)
+            fmt.Printf("sample %d.%d %s %.3f %d %.0f\n",scenario,i,c.mode,c.pacingGain,c.cwnd(),c.bw.get())
+            if c.mode==bbrProbeBW && c.cycles==1 {c.cycleIdx=7}
+        }
+    }
 }
 GO
 (cd "$work"; go test -count=1 -v ./internal/cc -run '^TestWireTrace$') | grep '^sample ' >"$work/go.trace"
 cargo test --locked --lib controller::tests::full_cycle -- --nocapture | grep '^sample ' >"$work/rust.trace"
-test "$(wc -l <"$work/go.trace")" -eq 17
+cargo test --locked --lib controller::tests::feedback_trace -- --nocapture | grep '^sample ' >>"$work/rust.trace"
+test "$(wc -l <"$work/go.trace")" -eq 113
 diff -u "$work/go.trace" "$work/rust.trace"
 cat "$work/rust.trace"
