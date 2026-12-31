@@ -307,6 +307,12 @@ finding stalls and regressions. They do not characterize a physical link.
   [explicit outage](depart/outage.csv) test discarded 13,089 old-path
   packets and completed all 24 handovers. Median rates were 99.264,
   207.425, 90.631 and 215.052 Mbit/s.
+- [Feedback timing](clock/summary.csv) matched the Go estimator on
+  7,835 delivery samples across eight synthetic packet trains. Both sides
+  choose the same starting bandwidth probe phase in the trace only. The
+  [40 repeated short-request tests](clock/rpc-repeat.csv) still showed
+  higher latency without loss. Client p50 medians were 27.198, 53.542,
+  23.330 and 54.137 ms. A matching estimator alone did not resolve it.
 
 ## Migration fixture
 

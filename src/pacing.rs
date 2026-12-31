@@ -26,6 +26,7 @@ pub(crate) struct Tag {
     trial_bytes: u64,
     number: u64,
     clocked: bool,
+    receive_origin: i128,
 }
 impl Tag {
     #[cfg(test)]
@@ -51,7 +52,7 @@ pub(crate) struct Pacer {
     phases: VecDeque<(u64, Origin)>,
     offset: Option<i128>,
     forward_queue: Duration,
-    burst_start: Option<Instant>,
+    anchor: Option<Tag>,
     limited_until: Option<u64>,
     offered: bool,
     confirmed: u64,
@@ -209,38 +210,10 @@ impl Pacer {
                 && self.limited_until.is_none()
                 && !idle
                 && self.model.probing_capacity();
-        let mut prior = self.baseline;
-        let mut clocked = prior.sent.is_some();
-        if idle || prior.sent < self.burst_start {
-            if idle {
-                self.burst_start = Some(now);
-            }
-            prior.sent = self.burst_start;
-            clocked = self.offset.is_some();
-            if let Some(offset) = self.offset {
-                prior.received =
-                    ((prior.sent.unwrap_or(now).duration_since(epoch).as_nanos() as i128 + offset)
-                        / 1000)
-                        .clamp(0, u64::MAX as i128) as u64;
-            }
-        }
         self.sent += bytes as u64;
         self.number += 1;
-        // Control packets participate in packet/byte delivery reports and RTT
-        // samples. They do not consume the byte window or complete a probe.
-        if bytes == 0 {
-            return Tag {
-                pushed,
-                prior,
-                sum: self.sent,
-                limited: true,
-                origin: Origin::default(),
-                trial_bytes: self.trial_bytes,
-                number: self.number,
-                clocked,
-            };
-        }
-        let limited = self.model.paused(now)
+        let limited = bytes == 0
+            || self.model.paused(now)
             || self.model.probing_rtt()
             || if self.offered {
                 self.limited_until.is_some()
@@ -249,19 +222,39 @@ impl Pacer {
                     && self.held.is_none_or(|t| now.duration_since(t) >= srtt)
                     && self.sent - self.confirmed < self.model.window()
             };
-        if self.model.trial_packet(bytes as u64) {
-            self.trial_bytes += bytes as u64;
-        }
-        let origin = self.model.origin(limited);
-        if let Some((end, _)) = self.phases.back_mut().filter(|(_, o)| *o == origin) {
-            *end = self.sent;
+        let origin = if bytes == 0 {
+            Origin::default()
         } else {
-            if self.phases.len() == 2048 {
-                self.phases.pop_front();
+            if self.model.trial_packet(bytes as u64) {
+                self.trial_bytes += bytes as u64;
             }
-            self.phases.push_back((self.sent, origin));
-        }
-        Tag {
+            self.model.origin(limited)
+        };
+        // Reuse the send and delivery clocks for an unchanged run. A
+        // different traffic classification starts from the most recent
+        // delivery report, even before the first report comes back.
+        let (prior, clocked, receive_origin) = if !idle
+            && let Some(last) = self.anchor
+            && (last.limited, last.pushed, last.origin) == (limited, pushed, origin)
+        {
+            (last.prior, last.clocked, last.receive_origin)
+        } else {
+            let mut prior = self.baseline;
+            if idle {
+                prior.sent = Some(now);
+                (
+                    prior,
+                    self.offset.is_some(),
+                    now.saturating_duration_since(epoch).as_nanos() as i128
+                        + self.offset.unwrap_or_default(),
+                )
+            } else {
+                let measured = prior.sent.is_some();
+                prior.sent.get_or_insert(epoch);
+                (prior, measured, i128::from(prior.received) * 1000)
+            }
+        };
+        let tag = Tag {
             pushed,
             prior,
             sum: self.sent,
@@ -270,7 +263,24 @@ impl Pacer {
             trial_bytes: self.trial_bytes,
             number: self.number,
             clocked,
+            receive_origin,
+        };
+        self.anchor = Some(tag);
+        if bytes == 0 {
+            return tag;
         }
+        if let Some((end, _)) = self.phases.back_mut().filter(|(_, o)| *o == origin) {
+            *end = self.sent;
+        } else {
+            if self.phases.len() == 2048 {
+                self.phases.pop_front();
+            }
+            self.phases.push_back((self.sent, origin));
+        }
+        tag
+    }
+    pub fn start_at(&mut self, epoch: Instant) {
+        self.epoch.get_or_insert(epoch);
     }
     // The report gives a count for the entire interval, not individual
     // outcomes. Split its loss share over the phases in which the bytes left.
@@ -325,9 +335,10 @@ impl Pacer {
         let prior = tag.prior;
         let base = prior.sent.unwrap_or(sent);
         let elapsed = if tag.clocked {
-            sent.duration_since(base).max(Duration::from_micros(
-                ack.received.saturating_sub(prior.received),
-            ))
+            let delta = (i128::from(ack.received) * 1000 - tag.receive_origin)
+                .clamp(0, i128::from(u64::MAX));
+            sent.saturating_duration_since(base)
+                .max(Duration::from_nanos(delta as u64))
         } else {
             now.duration_since(base)
         };
@@ -377,6 +388,7 @@ impl Pacer {
             },
         );
         self.baseline = ack;
+        self.anchor = None;
     }
     pub fn udp_rate(&self, srtt: Duration) -> Option<f64> {
         (!self.model.min_rtt().is_zero()).then(|| self.model.rate(srtt))
@@ -500,3 +512,6 @@ fn held_and_dry_have_distinct_delivery_tags() {
     p.held(t);
     assert!(!p.tag(100, trip, t).limited);
 }
+
+#[cfg(test)]
+mod feedback;

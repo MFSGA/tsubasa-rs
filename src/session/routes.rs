@@ -489,6 +489,9 @@ impl Session {
             along.sent(id, ctr);
         }
         self.brief.sent(id, ctr);
+        if let Some(p) = &mut r.path.pacer {
+            p.start_at(self.routes.epoch);
+        }
         r.path.record(ctr, &wire, carries);
         Ok(())
     }

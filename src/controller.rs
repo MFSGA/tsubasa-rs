@@ -113,6 +113,20 @@ pub(crate) struct Controller {
 impl Controller {
     // The delivery history survives a change in UDP size. Only thresholds
     // expressed in packets are converted again at the new ceiling.
+    #[cfg(test)]
+    pub(crate) fn trace_state(&mut self, previous: &mut Mode) -> (&'static str, u64) {
+        if self.mode == Mode::ProbeBw && *previous != Mode::ProbeBw {
+            self.phase = 7;
+        }
+        *previous = self.mode;
+        let name = match self.mode {
+            Mode::Startup => "startup",
+            Mode::Drain => "drain",
+            Mode::ProbeBw => "probe-bw",
+            Mode::ProbeRtt => "probe-rtt",
+        };
+        (name, self.round)
+    }
     pub fn resize(&mut self, limit: u16) {
         self.ceiling_bytes = std::num::NonZeroU16::new(limit);
     }
