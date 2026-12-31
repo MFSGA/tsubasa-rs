@@ -232,7 +232,11 @@ Keep receiving on previous sockets while `accepts` is true. Call `flush`
 on the current socket and schedule `next_send` even when no application
 writes are pending. [The migration example](examples/migrate.rs) uses
 one dedicated connection with sixteen concurrent streams and switches
-its UDP socket twice.
+its UDP socket twice. If the host knows the entire old path has failed,
+use `replace_after_outage` instead of `replace`. After validating the
+successor, it schedules replacement symbols for outstanding work on
+the failed paths. Normal handovers allow the old packets time to arrive.
+Within a session the scheduler handles departed paths automatically.
 
 A replacement takes the largest delivery estimate from the previous
 session. It waits for a new RTT and more than 32 packets of queued data

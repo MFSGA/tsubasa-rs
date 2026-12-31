@@ -99,6 +99,10 @@ pub struct CodingStats {
     pub groups: u64,
     pub largest_group: usize,
     pub repairs: u64,
+    /// Extra symbols scheduled when a lane or an old transport disappears.
+    pub rerouted_repairs: u64,
+    /// Disappearances from the active Streams path set.
+    pub departed_paths: u64,
     pub whole_repairs: u64,
     /// Reliable replies protected separately during bulk transfers.
     pub interactive_sources: u64,
@@ -287,7 +291,7 @@ impl Connection {
         if self.high != 0 {
             self.feedback.received(now, true, true);
         }
-        if !self.sent.is_empty() {
+        if !self.sent.is_empty() && !self.encoder.owed() {
             self.encoder.probe(self.mtu);
         }
     }

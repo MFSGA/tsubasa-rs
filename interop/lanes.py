@@ -16,6 +16,9 @@ FIELDS = ("client server run case flows echo_bytes elapsed_us echo_mbps ports si
           "up0 up1 down0 down1 cut_path lost_up lost_down after_up after_down first_reply_ms max_read_gap_ms").split() + COUNTERS
 
 
+SWAP = "first_cut first_lost_up first_lost_down first_after_up first_after_down first_gap_ms".split()
+
+
 def trial(client, server, mode, run=1):
     if HOST != "127.0.0.1":
         raise ValueError("local fixture")
@@ -41,6 +44,8 @@ def trial(client, server, mode, run=1):
         large, lost, after = [[0, 0], [0, 0]], [0, 0], [0, 0]
         sid, cut, cut_at, gap = None, None, None, None
         pending, serial = [], 0
+        first_cut, first_stats = None, []
+        free = [0., 0.]
         start = time.monotonic()
         while c.poll() is None:
             now = time.monotonic()
@@ -76,6 +81,20 @@ def trial(client, server, mode, run=1):
                 if mode == "cut" and cut is None and sum(large[1]) >= 1024:
                     cut = int(large[0][1] > large[0][0])
                     cut_at = time.monotonic()
+                if mode == "swap":
+                    # The first outage cuts the busier upload. Restore it
+                    # before permanently removing the other route.
+                    replies = sum(large[1])
+                    if first_cut is None and replies >= 768:
+                        first_cut = cut = int(large[0][1] > large[0][0])
+                        cut_at = time.monotonic()
+                    if cut == first_cut and cut is not None and replies >= 1792:
+                        first_stats = [first_cut, *lost, *after, gap]
+                        cut, gap = None, None
+                        lost, after = [0, 0], [0, 0]
+                    if cut is None and replies >= 3328:
+                        cut = 1-first_cut
+                        cut_at = time.monotonic()
                 if path == cut:
                     lost[down] += 1
                     continue
@@ -85,7 +104,11 @@ def trial(client, server, mode, run=1):
                         after[down] += 1
                         if down and gap is None:
                             gap = round(1000 * (time.monotonic()-cut_at), 3)
-                if mode == "skew" and path != int(down):
+                if mode == "swap":
+                    serial += 1
+                    free[down] = max(free[down], time.monotonic()) + len(data)/4_000_000
+                    heapq.heappush(pending, (free[down]+.004, serial, tx, data, dst))
+                elif mode == "skew" and path != int(down):
                     serial += 1
                     heapq.heappush(pending, (time.monotonic()+.012, serial, tx, data, dst))
                 else:
@@ -95,22 +118,27 @@ def trial(client, server, mode, run=1):
             raise RuntimeError((client, server, mode, line, c.returncode, s.poll(), large, lost, after))
         if len(set(ports.values())) != 2 or sid is None:
             raise RuntimeError(("expected two active paths", ports, large))
-        if mode == "cut" and (min(after) < 512 or not sum(lost) or gap is None):
+        if mode == "swap" and (not first_stats or first_stats[-1] is None
+                               or not sum(first_stats[1:3]) or min(first_stats[3:5]) < 512
+                               or first_cut == cut):
+            raise RuntimeError(("first outage not observed", first_stats, cut))
+        if mode in ("cut", "swap") and (min(after) < 512 or not sum(lost) or gap is None):
             raise RuntimeError(("insufficient traffic after interruption", large, lost, after, gap))
         us = int(line[3])
         result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
                   *large[0], *large[1], cut, *lost, *after, gap, int(line[4]) / 1000, *counters(client, line[5:])]
+        result.extend(first_stats)
         print(*result, flush=True)
         return result
 
 
 if __name__ == "__main__":
     scenarios = sys.argv[3:] or ["clean", "skew", "cut"]
-    if not set(scenarios) <= {"clean", "skew", "cut"}:
+    if scenarios != ["swap"] and not set(scenarios) <= {"clean", "skew", "cut"}:
         raise ValueError(scenarios)
     with open(sys.argv[1], "w") as out:
         w = csv.writer(out, lineterminator="\n")
-        w.writerow(FIELDS)
+        w.writerow(FIELDS + (SWAP if scenarios == ["swap"] else []))
         for it in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for case in scenarios:
                 for pair in PAIRS:

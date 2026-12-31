@@ -93,7 +93,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>, expected: usize) -
     Ok(true)
 }
 
-fn server(addr: SocketAddr, expected: usize) -> R<()> {
+fn server(addr: SocketAddr, expected: usize, outage: bool) -> R<()> {
     let s = UdpSocket::bind(addr)?;
     tune_buffers(&s);
     s.set_nonblocking(true)?;
@@ -146,7 +146,12 @@ fn server(addr: SocketAddr, expected: usize) -> R<()> {
                 if next.replaces() != Some(a.session().id()) {
                     continue;
                 }
-                a.replace(&(), waiting.remove(&id).unwrap(), now)?;
+                let next = waiting.remove(&id).unwrap();
+                if outage {
+                    a.replace_after_outage(&(), next, now)?;
+                } else {
+                    a.replace(&(), next, now)?;
+                }
                 a.dispatch(now)?;
                 dest = from;
             } else if let Some(token) = next.pending_stream_token() {
@@ -217,7 +222,11 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
                 .unwrap()
                 .join()
                 .map_err(|_| "handshake thread")??;
-            active.replace(&addr, next, Instant::now())?;
+            if mode == Some("outage") {
+                active.replace_after_outage(&addr, next, Instant::now())?;
+            } else {
+                active.replace(&addr, next, Instant::now())?;
+            }
             sockets.push((active.session().id(), s));
         }
         let t = Instant::now();
@@ -339,7 +348,7 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
                 print!("migrated {N} {got} {} {} ", at[0], at[1]);
             }
             println!(
-                "{elapsed} {} {} {} {} {} {} {} {} {}",
+                "{elapsed} {} {} {} {} {} {} {} {} {} {} {}",
                 longest_gap.as_micros(),
                 stats.sources,
                 stats.groups,
@@ -348,7 +357,9 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
                 stats.whole_repairs,
                 stats.compact_sources,
                 stats.compact_repairs,
-                stats.halved
+                stats.halved,
+                stats.departed_paths,
+                stats.rerouted_repairs
             );
             return Ok(());
         }
@@ -469,19 +480,21 @@ fn main() -> R<()> {
     if !addr.ip().is_loopback() {
         return Err("local fixture".into());
     }
+    let case = args.next();
     match mode.as_str() {
-        "client" => match args.next().as_deref() {
+        "client" => match case.as_deref() {
             Some("bursts") => bursts::<32768>(addr, false),
             Some("quick") => bursts::<1024>(addr, true),
             mode => client(addr, mode),
         },
         "server" => server(
             addr,
-            match args.next().as_deref() {
+            match case.as_deref() {
                 Some("quick") => 16 * 1024,
                 Some("rpc") => 0,
                 _ => SIZE,
             },
+            case.as_deref() == Some("outage"),
         ),
         _ => Err("role".into()),
     }

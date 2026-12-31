@@ -1,6 +1,7 @@
 //! Go stripe members are coded as whole packets or two length-prefixed halves.
 //! Solve only for unknown symbols so long stripes with a few gaps are cheap.
 pub(super) mod brief;
+mod depart;
 #[cfg(test)]
 mod interactive;
 use super::*;
@@ -115,6 +116,7 @@ struct Block {
     // Zero while adding members. Closed groups code either halves or wholes.
     cut: usize,
     received: usize,
+    received_repairs: usize,
     repairs: VecDeque<(u64, usize)>,
     sent: u32,
     due: usize,
@@ -146,6 +148,7 @@ impl Block {
         }
         self.cut = 2;
         self.repairs.clear();
+        self.received_repairs = 0;
         self.due = self
             .due
             .max(self.last_missing)
@@ -481,6 +484,7 @@ impl Encoder {
                 d.settle(got == k, limit);
             }
             b.received = got;
+            b.received_repairs = reps;
             if got == k {
                 for (pn, _) in &b.members {
                     sent.remove(pn);
@@ -507,31 +511,7 @@ impl Encoder {
                 self.stats.largest_group = self.stats.largest_group.max(k);
             }
             b.repairs.retain(|&(pn, lane)| pn >= limit(lane));
-            if missing != 0 && (missing != b.last_missing || b.repairs.is_empty() && b.due == 0) {
-                let need = (missing * b.cut).saturating_sub(reps);
-                let small = b.size <= 512;
-                let work = Demand {
-                    k,
-                    cut: b.cut,
-                    flying: 0,
-                    need,
-                    tail: false,
-                    small,
-                    critical: b.critical(),
-                };
-                let requested = if b.brief.is_some() {
-                    b.policy.brief_retry(&work, self.again)
-                } else {
-                    b.policy.budget(&work)
-                };
-                let extra = requested.saturating_sub(b.repairs.len());
-                if need > 0 {
-                    b.due = extra;
-                } else if b.repairs.is_empty() && b.due == 0 && b.sent < (4 * k + 8) as u32 {
-                    b.due = 1;
-                }
-            }
-            b.last_missing = missing;
+            b.replace_missing(missing, self.again, false);
             true
         });
         true

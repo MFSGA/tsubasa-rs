@@ -298,6 +298,15 @@ finding stalls and regressions. They do not characterize a physical link.
   in each direction. Go clients had 30.463 and 23.872 ms with 48/48
   overlapping. Lower latency in the loss case does not establish a
   general improvement.
+- [Lost paths](depart/summary.csv) matched 1,024 repair decisions.
+  [Two successive lane outages](depart/swap.csv) delivered 96 MiB
+  despite 9,089 drops, with median maximum client read gaps of 106.048,
+  269.582, 329.793 and 183.768 ms. The [previous scheduler](depart/before.csv)
+  had 107.053, 161.754, 282.891 and 207.173 ms. Results vary with
+  the timing of recovery. There was no consistent speedup. A separate
+  [explicit outage](depart/outage.csv) test discarded 13,089 old-path
+  packets and completed all 24 handovers. Median rates were 99.264,
+  207.425, 90.631 and 215.052 Mbit/s.
 
 ## Migration fixture
 
@@ -334,6 +343,21 @@ rejected for size. The late case delivers delayed packets from retired
 paths. Cutover discards them. Smaller delivers them while rejecting
 packets above 948 bytes on both replacement paths. Three runs per pair
 and scenario verify 288 MiB of replies over 72 session changes.
+
+For an explicit failure notification, run
+`python3 interop/pressure.py out.csv 3 outage`. This uses the cutover
+fixture. Rust endpoints call replace_after_outage, while Go endpoints
+use SwitchTo as before. The two extra Rust columns count departed lanes
+and replacement symbols scheduled before accounting for later feedback.
+Scheduled work can be cancelled and can exceed the number sent.
+
+`python3 interop/lanes.py out.csv 3 swap` removes the busiest upload
+path in both directions after 768 large replies, restores it after
+1,792 and blocks the other path at 3,328. Each path adds 4 ms per
+direction and caps delivery at 4 MB/s per direction. Both outages must
+leave at least 512 large packets in each direction on the surviving
+path within the same session. The first outage has a separate set of
+counters prefixed with `first_`.
 
 From the compact batch, the migration and two-port CSV files also
 record client-side Rust encoder counts. The Go relay does not publish

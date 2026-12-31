@@ -198,6 +198,12 @@ pub(super) struct Search {
     sought: Option<Instant>,
 }
 impl Search {
+    pub fn retire(&mut self, id: usize) {
+        self.tracks[id] = Track::default();
+        if self.trial.as_ref().is_some_and(|t| t.id == id) {
+            self.trial = None;
+        }
+    }
     pub fn change(&mut self, old: Option<usize>, new: usize) {
         self.trial = None;
         self.sought = None;

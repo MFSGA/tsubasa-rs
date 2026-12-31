@@ -167,7 +167,16 @@ impl<K: Eq> StreamPeer<K> {
     /// Replace only after a successful new handshake. On every validation
     /// error the original transport remains live. A responder must have
     /// received the peer's PLACE field on the new session first.
-    pub fn replace(&mut self, identity: &K, mut next: Session, now: Instant) -> R<()> {
+    pub fn replace(&mut self, identity: &K, next: Session, now: Instant) -> R<()> {
+        self.move_session(identity, next, now, false)
+    }
+    /// Use when the transport being replaced can no longer deliver its
+    /// packets. Apply the same authenticated handover checks as `replace`
+    /// before scheduling recovery of all outstanding stripe members.
+    pub fn replace_after_outage(&mut self, identity: &K, next: Session, now: Instant) -> R<()> {
+        self.move_session(identity, next, now, true)
+    }
+    fn move_session(&mut self, identity: &K, mut next: Session, now: Instant, lost: bool) -> R<()> {
         let old = &mut self.live;
         if *identity != self.identity
             || old.initiator != next.initiator
@@ -207,6 +216,9 @@ impl<K: Eq> StreamPeer<K> {
         }
         self.connection
             .follow_limit(next.stream_payload_limit_for(self.connection.token()))?;
+        if lost {
+            self.connection.transport_lost();
+        }
         self.connection.moved(now);
         let retired = std::mem::replace(&mut self.live, next);
         self.retired.push_back((now + GRACE, retired));
@@ -413,6 +425,34 @@ mod tests {
         let before = old.clone();
         client.ask_on_data(0, &mut old, now);
         assert_eq!(before, old);
+    }
+
+    #[test]
+    fn an_outage_only_reassigns_packets_after_a_valid_replacement() {
+        let (a, _) = pair();
+        let old = a.id();
+        let mut peer = StreamPeer::new("a", a, 9).unwrap();
+        let id = peer.connection().open("app").unwrap();
+        peer.connection().write(id, &[1; 4096]).unwrap();
+        let now = Instant::now();
+        while peer.connection().poll_transmit(now).is_some() {}
+        let stats = peer.connection().coding_stats();
+        assert!(stats.sources >= 3);
+        let (other, _) = pair();
+        assert!(
+            peer.replace_after_outage(&"b", other, Instant::now())
+                .is_err()
+        );
+        assert_eq!(peer.session().id(), old);
+        assert_eq!(peer.connection().coding_stats().departed_paths, 0);
+        let (next, _) = pair();
+        peer.replace_after_outage(&"a", next, Instant::now())
+            .unwrap();
+        let after = peer.connection().coding_stats();
+        assert_eq!(after.departed_paths, 1);
+        assert_eq!(after.rerouted_repairs, stats.sources * 2);
+        assert!(peer.accepts(old, now + Duration::from_millis(50)));
+        assert!(!peer.accepts(old, now + Duration::from_secs(5)));
     }
 
     #[test]

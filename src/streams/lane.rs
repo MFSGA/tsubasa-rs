@@ -159,6 +159,7 @@ pub(super) struct Picker {
     quick: Option<usize>,
     search: Search,
     spread: usize,
+    present: u16,
 }
 fn lane<'a>(clock: &'a Clock, path: &View) -> Lane<'a> {
     Lane {
@@ -349,12 +350,43 @@ impl Connection {
             quiet,
         );
     }
+    fn drop_lanes(&mut self, mask: u16) {
+        if mask == 0 {
+            return;
+        }
+        self.encoder.stats.departed_paths += u64::from(mask.count_ones());
+        self.encoder.depart(mask, self.pn + 1);
+        self.clock.progress(
+            self.encoder.far.1.max(self.encoder.far.2),
+            &self.encoder.ways,
+        );
+        for id in 0..crate::auth::PATHS {
+            if mask & (1 << id) == 0 {
+                continue;
+            }
+            self.picker.search.retire(id);
+            if self.picker.main == Some(id) {
+                self.picker.main = None;
+            }
+            if self.picker.quick == Some(id) {
+                self.picker.quick = None;
+            }
+            self.clock.ticks[id] = Default::default();
+        }
+    }
+    pub(crate) fn transport_lost(&mut self) {
+        let paths = self.picker.present | (1 << self.encoder.lane);
+        self.drop_lanes(paths);
+    }
     pub(crate) fn prepare_paths(
         &mut self,
         views: &[View],
         count: usize,
         now: Instant,
     ) -> [Option<usize>; crate::auth::PATHS] {
+        let here = views.iter().fold(0u16, |mask, v| mask | (1 << v.id));
+        self.drop_lanes(self.picker.present & !here);
+        self.picker.present = here;
         self.active_bdp = views.iter().map(|v| v.policy.bdp).max().unwrap_or(0);
         self.picker.spread = if count == 0 {
             views.len()

@@ -18,7 +18,7 @@ COLUMNS = ("client server run case flows echo_bytes elapsed_us echo_mbps ports s
 
 
 def trial(client, server, mode, run=1):
-    if HOST != "127.0.0.1" or mode not in ("late", "cutover", "smaller"):
+    if HOST != "127.0.0.1" or mode not in ("late", "cutover", "smaller", "outage"):
         raise ValueError("unexpected migration fixture")
     with ExitStack() as stack:
         def bind():
@@ -28,7 +28,8 @@ def trial(client, server, mode, run=1):
 
         def launch(lang, role, addr):
             exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
-            proc = subprocess.Popen([exe, role, addr, "migrate"], stdout=subprocess.PIPE, text=True)
+            name = "outage" if lang == "Rust" and mode == "outage" else "migrate"
+            proc = subprocess.Popen([exe, role, addr, name], stdout=subprocess.PIPE, text=True)
             stack.callback(stop, proc)
             return proc
 
@@ -52,7 +53,7 @@ def trial(client, server, mode, run=1):
                 raise TimeoutError((client, server, mode, total, lost, late, retired, large))
             while pending and pending[0][0] <= now:
                 _, _, path, down, tx, data, dst = heapq.heappop(pending)
-                if path < live and mode == "cutover":
+                if path < live and mode in ("cutover", "outage"):
                     retired[down] += 1
                     continue
                 if len(data) >= 600:
@@ -114,13 +115,15 @@ def trial(client, server, mode, run=1):
             raise ValueError(("move times", line))
         if (len(sessions) != 3 or len(paths) != 3 or min(map(min, total)) < 16
                 or min(lost) == 0 or (mode == "late" and sum(late) == 0)
-                or (mode == "cutover" and sum(retired) == 0)
+                or (mode in ("cutover", "outage") and sum(retired) == 0)
                 or (mode == "smaller" and sum(large) == 0)):
             raise RuntimeError(("incomplete trial", mode, total, lost, late, retired, large))
         gaps = [round(1000 * max(0, first[i + 1] - last[i]), 3) for i in range(2)]
         row = [client, server, run, mode, 16, SIZE, us, round(8 * SIZE / us, 3),
                len(paths), len(sessions), a, b, *total[0], *total[1], *lost,
                *retired, *late, *large, *gaps, gap / 1000, *counters(client, line[7:])]
+        if mode == "outage" and client == "Rust" and int(row[-2]) != 2:
+            raise ValueError(("expected both retired transports", row))
         print(*row, flush=True)
         return row
 

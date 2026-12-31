@@ -12,7 +12,7 @@ from measure import PAIRS
 
 SIZE = 16 * 512 * 1024
 COUNTERS = ("rust_sources rust_groups rust_max_group rust_repairs rust_whole "
-            "rust_compact_sources rust_compact_repairs rust_halved").split()
+            "rust_compact_sources rust_compact_repairs rust_halved rust_departed rust_rerouted").split()
 COLUMNS = ("client server run drop_every flows echo_bytes move1_at move2_at elapsed_us "
            "echo_mbps ports sids up_large down_large up_drops down_drops gap1_ms gap2_ms max_read_gap_ms "
            "up0 up1 up2 down0 down1 down2").split() + COUNTERS
@@ -24,9 +24,10 @@ def counters(client, fields):
     if client != "Rust" or len(fields) != len(COUNTERS):
         raise RuntimeError(("unexpected coding statistics", client, fields))
     data = list(map(int, fields))
-    sources, groups, largest, repairs, whole, compact, compact_repairs, halved = data
+    sources, groups, largest, repairs, whole, compact, compact_repairs, halved, departed, rerouted = data
     if not (0 < compact <= sources and 0 < groups <= sources and 1 <= largest <= 256
-            and 0 <= whole <= repairs and compact_repairs == repairs and 0 <= halved <= groups):
+            and 0 <= whole <= repairs and compact_repairs == repairs and 0 <= halved <= groups
+            and min(departed, rerouted) >= 0):
         raise RuntimeError(("inconsistent coding statistics", data))
     return data
 
