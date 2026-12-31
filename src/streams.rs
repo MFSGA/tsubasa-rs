@@ -19,6 +19,7 @@ mod wire;
 use crate::session::R;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use stripe::Stripe;
@@ -182,7 +183,7 @@ impl Pending {
 }
 struct Sent {
     at: Instant,
-    packet: Vec<u8>,
+    packet: Arc<[u8]>,
     tries: u8,
     fast: bool,
 }
@@ -1203,7 +1204,7 @@ impl Connection {
                         self.encoder.probe(self.mtu);
                         break;
                     }
-                    return Some(sent.packet.clone());
+                    return Some(sent.packet.to_vec());
                 }
             }
         }
@@ -1318,14 +1319,15 @@ impl Connection {
             .and_then(|id| self.pending.get(id)?.front())
             .is_some_and(|next| next.tag() == 10);
         self.encoder.policy.burst_loss = self.clock.ticks[self.clock.lane].bursts.worst();
-        self.encoder
+        let packet = self
+            .encoder
             .member(pn, &mut p, now, self.mtu, boundary, packed);
         debug_assert!(p.len() <= self.mtu);
         self.sent.insert(
             self.pn,
             Sent {
                 at: now,
-                packet: p.clone(),
+                packet,
                 tries: 0,
                 fast: false,
             },

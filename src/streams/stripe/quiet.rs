@@ -163,7 +163,7 @@ mod tests {
                     repairs: VecDeque::from(vec![(100, 0); i % 7]),
                     cut: if i % 3 == 1 { 1 } else { 2 },
                     size: k * 300,
-                    members: (1..=k as u64).map(|n| (n, vec![])).collect(),
+                    members: (1..=k as u64).map(|n| (n, Arc::default())).collect(),
                     ..Block::default()
                 },
             );
@@ -178,7 +178,9 @@ mod tests {
                     sooner: i % 11 < 3,
                     size: more * 200,
                     longest: 200,
-                    members: (first..first + more as u64).map(|n| (n, vec![])).collect(),
+                    members: (first..first + more as u64)
+                        .map(|n| (n, Arc::default()))
+                        .collect(),
                     ..Block::default()
                 },
             );

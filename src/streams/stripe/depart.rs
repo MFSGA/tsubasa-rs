@@ -83,7 +83,7 @@ mod tests {
                 cut,
                 received: got,
                 received_repairs: n / 2,
-                members: (0..k).map(|j| (5 + 2 * j as u64, vec![])).collect(),
+                members: (0..k).map(|j| (5 + 2 * j as u64, Arc::default())).collect(),
                 repairs: (0..n).map(|j| (170 + j as u64, (i + j) % 2)).collect(),
                 ..Default::default()
             };

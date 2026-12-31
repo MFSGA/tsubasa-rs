@@ -173,7 +173,7 @@ fn review_trace() {
                     },
                     ..Default::default()
                 };
-                e.member(pn, &mut packet, now, 1452, false, pack);
+                let packet = e.member(pn, &mut packet, now, 1452, false, pack);
                 sent.insert(
                     pn,
                     Sent {
@@ -213,7 +213,7 @@ fn review_trace() {
         let interactive = n % 7 == 0;
         let cut = if !interactive && n % 5 == 2 { 1 } else { 2 };
         let mut b = Block {
-            members: vec![(0, vec![]); k],
+            members: vec![(0, Arc::default()); k],
             received: k - fly - miss,
             received_repairs: n * 73 % (miss * cut + 3),
             repairs: vec![(0, 0); n * 13 % (miss * cut + 5)].into(),
@@ -238,7 +238,7 @@ fn a_missing_ping_does_not_pin_other_lanes_and_a_truncated_tail_waits() {
     for pn in 2..=13 {
         e.lane = (pn - 2) as usize % 3;
         let mut packet = vec![0; 300];
-        e.member(pn, &mut packet, now, 1452, false, Packing::default());
+        let packet = e.member(pn, &mut packet, now, 1452, false, Packing::default());
         sent.insert(
             pn,
             Sent {

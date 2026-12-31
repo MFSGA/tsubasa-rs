@@ -119,7 +119,7 @@ impl Encoder {
         wire::numbers(packet, &[16, b.members.len() as u64, pn - first]);
         b.size += packet.len();
         b.longest = b.longest.max(packet.len());
-        b.members.push((pn, packet.clone()));
+        b.members.push((pn, packet.as_slice().into()));
         self.stats.sources += 1;
         self.stats.datagram_sources += 1;
         let end = self.schedule.end(d.began, now);

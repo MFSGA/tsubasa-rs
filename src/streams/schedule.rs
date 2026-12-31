@@ -788,7 +788,7 @@ mod tests {
             assert_eq!(p.len(), mtu);
             let packet = wire::parse(&p).unwrap();
             assert!(packet.ack.is_some());
-            assert_eq!(packet.own, c.sent[&packet.pn].packet);
+            assert_eq!(packet.own, c.sent[&packet.pn].packet.as_ref());
             assert_eq!(packet.member, Some((1, 0)));
             assert_eq!(c.coding_stats().compact_sources, 1);
             // Recover this packet from compact repair symbols.

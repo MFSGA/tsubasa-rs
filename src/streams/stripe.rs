@@ -115,7 +115,7 @@ struct Block {
     tail: bool,
     lane: usize,
     policy: Policy,
-    members: Vec<(u64, Vec<u8>)>,
+    members: Vec<(u64, Arc<[u8]>)>,
     longest: usize,
     size: usize,
     // Zero while adding members. Closed groups code either halves or wholes.
@@ -438,7 +438,7 @@ impl Encoder {
         mtu: usize,
         boundary: bool,
         packed: Packing,
-    ) {
+    ) -> Arc<[u8]> {
         self.stops[self.lane] = quiet::Stop::Running;
         let last = packed.last;
         let interactive = packed.class == Class::Interactive;
@@ -467,7 +467,10 @@ impl Encoder {
         self.stats.compact_sources += u64::from(last);
         b.longest = b.longest.max(packet.len());
         b.size += packet.len();
-        b.members.push((pn, packet.clone()));
+        // The repair encoder and retransmission history must retain
+        // exactly the same numbered bytes, excluding any later TALLY.
+        let source: Arc<[u8]> = packet.as_slice().into();
+        b.members.push((pn, source.clone()));
         self.stats.sources += 1;
         if boundary || b.members.len() >= self.policy.group() || pn + 1 - first >= 1024 {
             if interactive {
@@ -476,6 +479,7 @@ impl Encoder {
                 self.close(self.lane, mtu, boundary, true);
             }
         }
+        source
     }
 }
 
@@ -643,7 +647,7 @@ fn interleaved_gaps_settle_on_their_own_path() {
         encoder.lane = (pn as usize - 1) % 2;
         let mut packet = Vec::new();
         numbers(&mut packet, &[pn, pn - 1, 6]);
-        encoder.member(pn, &mut packet, now, 1100, pn >= 7, Packing::default());
+        let packet = encoder.member(pn, &mut packet, now, 1100, pn >= 7, Packing::default());
         flight.insert(
             pn,
             Sent {
@@ -709,6 +713,32 @@ fn stalled_gap_can_still_emit_repairs_past_queue_limit() {
 }
 
 #[test]
+fn sending_shares_numbered_bytes_but_not_the_returned_packet() {
+    let now = Instant::now();
+    let mut c = Connection::new(7, true);
+    let id = c.open("echo:7").unwrap();
+    c.write(id, &[5; 4096]).unwrap();
+    let mut wire = c.poll_transmit(now).unwrap();
+    let original = wire.clone();
+    let (&pn, sent) = c.sent.first_key_value().unwrap();
+    let source = c
+        .encoder
+        .blocks
+        .values()
+        .flat_map(|b| &b.members)
+        .find(|(number, _)| *number == pn)
+        .unwrap();
+    assert!(Arc::ptr_eq(&sent.packet, &source.1));
+    let weak = Arc::downgrade(&sent.packet);
+    wire.fill(0);
+    assert_eq!(sent.packet.as_ref(), original);
+    c.sent.get_mut(&pn).unwrap().fast = true;
+    assert_eq!(c.poll_transmit(now).unwrap(), original);
+    c.close();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
 fn lost_repair_before_lost_member_keeps_the_received_prefix() {
     let now = Instant::now();
     let mut a = Connection::new(7, true);
@@ -718,13 +748,14 @@ fn lost_repair_before_lost_member_keeps_the_received_prefix() {
     for pn in [1, 3, 4] {
         let mut bytes = vec![];
         numbers(&mut bytes, &[pn, pn - 1, 6]);
-        a.encoder
+        let packet = a
+            .encoder
             .member(pn, &mut bytes, now, a.mtu, pn == 4, Packing::default());
         a.sent.insert(
             pn,
             Sent {
                 at: now,
-                packet: bytes.clone(),
+                packet,
                 tries: 0,
                 fast: false,
             },
@@ -791,7 +822,7 @@ fn recovery_trace() {
                     members: packets
                         .iter()
                         .enumerate()
-                        .map(|(i, p)| (i as u64 + 1, p.clone()))
+                        .map(|(i, p)| (i as u64 + 1, Arc::from(p.as_slice())))
                         .collect(),
                     cut,
                     longest: 1400,
