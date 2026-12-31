@@ -93,8 +93,11 @@ probing) and the server accepts `-idle 120s`. Both also accept milliseconds.
 ## Generation FEC and loss
 
 Append `-fec` to both commands. The full-header Wire v2 codec sends each
-DATA or FRAG immediately and closes a generation at 16 sources or 25 ms.
-It starts with one repair and adapts to peer feedback. The receiver retains a
+DATA or FRAG immediately. The usual limits are 16 sources and 25 ms.
+A gap estimate shortens the deadline on quiet streams. Up to 64 KiB/s
+of small datagrams can close their own group, with an extra repair held
+for 25 ms. Groups of up to four sources initially get at least three
+repairs until the first explicit peer request. The receiver retains a
 16-generation window and accepts up to 128 sources and 2048-byte symbols.
 These local limits differ from upstream.
 
@@ -133,12 +136,21 @@ the race where an earlier handshake succeeds after the next retry starts.
 ## Adaptive redundancy
 
 The receiver counts original sources separately from reconstructed ones.
-It samples groups of known size after two newer groups, retaining 64 samples.
-After 64 sources it estimates the one-sided Wilson upper bound (z=1.645)
-and sizes the binomial loss tail to 0.001, requesting 1–16 repairs via
-versioned field 0x10. The sender limits repairs to the source count.
-The sampling window and change threshold are local choices. Upstream's
-wide and resting generation policies remain outside this implementation.
+A rebuilt group allows 200 ms for delayed originals unless the group
+leaves the bounded receive window first. Groups missing their repair are
+charged at the estimated size on eviction. Counts are halved above 4096
+symbols. Sizing uses the ratio of the second and first moving moments
+of k, with weight 1/64, a one-sided Wilson bound (z=1.645) and a target
+of 0.001. Sparse traffic uses packet gaps and a smoothed loss estimate.
+Versioned field 0x10 carries requests for 1–16 repairs on a randomized
+1.4–2.6 second schedule, with early increases on sparse loss.
+
+After 3001 clean packets, a receiver may request plain sparse traffic
+or wider groups (up to 128 for busy senders). A gap revokes permission.
+The clean interval grows after loss, with 60 ms to distinguish recovery
+when penalizing wider groups. The Rust history is per session. It is
+reset on reconnect. These policies are tested separately from the
+binary echo checks.
 
 ## Path timing
 

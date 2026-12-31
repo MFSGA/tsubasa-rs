@@ -401,6 +401,10 @@ impl Session {
     fn emit(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
         const CHUNK: usize = 1200;
         let total = u16::try_from(data.len())?;
+        let protect = self
+            .fec
+            .as_mut()
+            .is_some_and(|c| c.begin_message(data.len(), data.len().max(1).div_ceil(CHUNK)));
         for offset in (0..data.len().max(1)).step_by(CHUNK) {
             let frame = if data.len() <= CHUNK {
                 Frame::Data { seq, payload: data }
@@ -418,13 +422,18 @@ impl Session {
                 report_requested: false,
                 fields: vec![],
             })?;
-            let frames = if let Some(codec) = &mut self.fec {
+            let frames = if protect && let Some(codec) = &mut self.fec {
                 codec.push(bytes)?
             } else {
                 vec![bytes]
             };
             for frame in frames {
                 self.transmit(sock, peer, frame)?;
+            }
+        }
+        if protect && let Some(codec) = &mut self.fec {
+            for f in codec.end_message()? {
+                self.transmit(sock, peer, f)?;
             }
         }
         Ok(())
@@ -464,6 +473,7 @@ impl Session {
             codec.retry =
                 (self.path.srtt + self.path.variance * 4).max(std::time::Duration::from_millis(60));
             codec.control(&packet)?;
+            codec.arrived(u64::from_be_bytes(wire[4..12].try_into()?));
         }
         let s = &mut self.stats;
         let ctr = u64::from_be_bytes(wire[4..12].try_into()?);

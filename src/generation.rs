@@ -1,6 +1,8 @@
 //! Full-header generation FEC (Wire v2 §5.5). Only authenticated frames enter here.
 use crate::{
-    Frame, decode,
+    Frame,
+    adapt::{HARQ, KEEP, REST, WIDE},
+    decode,
     fec::{coefficients, recover, repair, symbol, unpack_symbol},
     session::R,
 };
@@ -16,6 +18,10 @@ const WINDOW: usize = 16;
 #[derive(Default)]
 pub(crate) struct Codec {
     id: u32,
+    grouping: Grouping,
+    held: VecDeque<(Instant, Vec<u8>)>,
+    peer_flags: u8,
+    wanted: bool,
     pending: Vec<Vec<u8>>,
     started: Option<Instant>,
     incoming: VecDeque<(u32, Group)>,
@@ -41,6 +47,7 @@ struct Group {
     copies: u8,
     original: u128,
     sampled: bool,
+    solved: Option<Instant>,
     sources: BTreeMap<usize, Vec<u8>>,
     shape: Option<(usize, usize)>,
     repairs: BTreeMap<u32, Vec<u8>>,
@@ -58,7 +65,95 @@ fn inner(data: &[u8]) -> R<()> {
     Ok(())
 }
 
+const FLUSH: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
+struct Grouping {
+    last: Option<Instant>,
+    gap: Duration,
+    credit: Option<Instant>,
+    epoch: Option<Instant>,
+    count: usize,
+    rate: f64,
+    wide: bool,
+    alone: bool,
+}
+impl Grouping {
+    fn begin(
+        &mut self,
+        bytes: usize,
+        parts: usize,
+        now: Instant,
+        flags: u8,
+        pending: bool,
+    ) -> bool {
+        let epoch = self.epoch.get_or_insert(now);
+        let intervals = now.duration_since(*epoch).as_millis() / FLUSH.as_millis();
+        if intervals > 32 {
+            *epoch = now;
+            self.rate = 0.;
+            self.count = 0;
+        } else {
+            for _ in 0..intervals {
+                self.rate += (self.count as f64 - self.rate) / 4.;
+                self.count = 0;
+                *epoch += FLUSH;
+            }
+        }
+        self.count += parts;
+        self.wide = flags & (REST | WIDE) != 0 && self.rate >= 16.;
+        if flags & REST != 0 && !self.wide && !pending {
+            return false;
+        }
+        let gap = self.last.map_or(FLUSH, |t| now.duration_since(t));
+        self.gap = if gap >= FLUSH {
+            Duration::ZERO
+        } else {
+            gap.max(self.gap - self.gap / 16)
+        };
+        self.last = Some(now);
+        let cost = Duration::from_nanos(bytes as u64 * 1_000_000_000 / 65536);
+        let until = self.credit.unwrap_or(now).max(now) + cost;
+        self.alone = !self.wide && until <= now + Duration::from_millis(100);
+        if self.alone {
+            self.credit = Some(until);
+        }
+        true
+    }
+    fn due(&self, first: Instant) -> Instant {
+        let idle = (FLUSH / 2).max(self.gap * 5 / 4);
+        (first + FLUSH).min(self.last.unwrap_or(first) + idle)
+    }
+}
+
 impl Codec {
+    pub fn arrived(&mut self, counter: u64) {
+        self.adapt.arrived(counter, Instant::now());
+    }
+    pub fn begin_message(&mut self, bytes: usize, parts: usize) -> bool {
+        self.grouping.begin(
+            bytes,
+            parts,
+            Instant::now(),
+            self.peer_flags,
+            !self.pending.is_empty(),
+        )
+    }
+    pub fn end_message(&mut self) -> R<Vec<Vec<u8>>> {
+        if let Some(first) = self.started {
+            if self.grouping.alone {
+                let frames = self.finish()?;
+                let extra = self.sent.back_mut().unwrap().frame()?;
+                self.held.push_back((Instant::now() + FLUSH, extra));
+                return Ok(frames);
+            }
+            if first.elapsed() + self.grouping.gap >= FLUSH {
+                return self.finish();
+            }
+        }
+        Ok(vec![])
+    }
+
     pub fn push(&mut self, data: Vec<u8>) -> R<Vec<Vec<u8>>> {
         self.started.get_or_insert_with(Instant::now);
         let mut frame = vec![7];
@@ -67,17 +162,25 @@ impl Codec {
         frame.extend_from_slice(&data);
         self.pending.push(data);
         let mut output = vec![frame];
-        if self.pending.len() == 16 {
+        if self.pending.len() >= if self.grouping.wide { MAX_K } else { 16 } {
             output.extend(self.finish()?)
         }
         Ok(output)
     }
     pub fn due(&mut self) -> R<Vec<Vec<u8>>> {
+        let now = Instant::now();
+        for (_, g) in &mut self.incoming {
+            g.score(&mut self.adapt, now, false);
+        }
+        if self.adapt.poll(now) {
+            self.acknowledged = false;
+            self.declared = None;
+        }
         let mut frames = self.feedback()?;
-        if self
-            .started
-            .is_some_and(|at| at.elapsed() >= Duration::from_millis(25))
-        {
+        while self.held.front().is_some_and(|(t, _)| *t <= now) {
+            frames.push(self.held.pop_front().unwrap().1);
+        }
+        if self.started.is_some_and(|at| now >= self.grouping.due(at)) {
             frames.extend(self.finish()?);
         }
         Ok(frames)
@@ -104,7 +207,9 @@ impl Codec {
             next_seed: seed,
             answered: 0,
         };
-        let frames = (0..self.redundancy.clamp(1, k))
+        let frames = (0..self
+            .redundancy
+            .max(if k <= 4 && !self.wanted { 3 } else { 1 }))
             .map(|_| sent.frame())
             .collect::<R<Vec<_>>>()?;
         self.spent = self.spent.saturating_sub(k);
@@ -143,24 +248,22 @@ impl Codec {
         let newest = self.newest.get_or_insert(id);
         if (id.wrapping_sub(*newest) as i32) > 0 {
             *newest = id;
-            for (old, g) in &mut self.incoming {
-                if !g.sampled
-                    && id.wrapping_sub(*old) >= 2
-                    && let Some((k, _)) = g.shape
-                {
-                    g.sampled = true;
-                    if self.adapt.sample(k, g.original.count_ones() as usize) {
-                        self.acknowledged = false;
-                        self.declared = None;
-                    }
+            self.incoming.retain_mut(|(old, g)| {
+                let retire = id.wrapping_sub(*old) >= WINDOW as u32;
+                if retire {
+                    g.score(&mut self.adapt, Instant::now(), true);
                 }
-            }
-            self.incoming
-                .retain(|(old, _)| id.wrapping_sub(*old) < WINDOW as u32);
+                !retire
+            });
         }
         if newest.wrapping_sub(id) >= WINDOW as u32 {
             return Ok(vec![]);
         }
+        self.adapt.symbol(Instant::now(), || {
+            Duration::from_millis(
+                1400 + u64::from(rand_core::RngCore::next_u32(&mut rand_core::OsRng) % 1201),
+            )
+        });
         if !self.incoming.iter().any(|(i, _)| *i == id) {
             self.incoming.push_back((id, Group::default()))
         }
@@ -172,7 +275,11 @@ impl Codec {
             {
                 return Err("inconsistent generation".into());
             }
+            if g.shape.is_none() {
+                self.adapt.observe(n);
+            }
             g.shape = Some((n, w));
+            g.score(&mut self.adapt, Instant::now(), false);
             if g.sources.len() == n || g.repairs.len() >= MAX_K || g.repairs.contains_key(&seed) {
                 return Ok(ready);
             }
@@ -184,6 +291,7 @@ impl Codec {
                 return Err("inconsistent source".into());
             }
             g.original |= 1u128 << n;
+            g.score(&mut self.adapt, Instant::now(), false);
             if g.sources.contains_key(&n) {
                 return Ok(ready);
             }
@@ -194,11 +302,32 @@ impl Codec {
         if g.copies == 0 {
             g.last = Some(Instant::now())
         }
+        let count = g.sources.len();
         g.solve(&mut ready)?;
+        if g.sources.len() > count {
+            self.adapt.recovered((g.sources.len() - count) as u64);
+            g.solved = Some(Instant::now());
+        }
         Ok(ready)
     }
 }
 impl Group {
+    fn score(&mut self, adapt: &mut crate::adapt::Adapt, now: Instant, retire: bool) {
+        if self.sampled {
+            return;
+        }
+        let arrived = self.original.count_ones() as usize;
+        let size = self.shape.map(|s| s.0);
+        if retire
+            || size == Some(arrived)
+            || self
+                .solved
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(200))
+        {
+            adapt.sample(size, arrived);
+            self.sampled = true;
+        }
+    }
     fn solve(&mut self, ready: &mut Vec<Vec<u8>>) -> R<()> {
         let Some((k, w)) = self.shape else {
             return Ok(());
@@ -277,12 +406,14 @@ impl Codec {
                 }
                 self.remote_version = Some(serial);
                 let r = u16::from_be_bytes(field.value[2..4].try_into()?).clamp(1, 16) as usize;
-                self.redundancy = if field.value[6] & 4 != 0 {
+                self.peer_flags = field.value[6];
+                self.wanted |= self.peer_flags & KEEP == 0;
+                self.redundancy = if self.peer_flags & KEEP != 0 {
                     self.redundancy.max(r)
                 } else {
                     r
                 };
-                self.peer_harq = field.value[6] & 1 != 0;
+                self.peer_harq = self.peer_flags & HARQ != 0;
                 self.ack = Some([0x10, version[0], version[1]]);
             }
             if field.tag == 2
@@ -348,7 +479,7 @@ impl Codec {
             config[..2].copy_from_slice(&self.adapt.version.max(1).to_be_bytes());
             config[2..4].copy_from_slice(&self.adapt.repairs.max(1).to_be_bytes());
             config[4..6].copy_from_slice(&self.adapt.loss.to_be_bytes());
-            config[6] = 1;
+            config[6] = self.adapt.flags();
             fields.push(crate::Field {
                 tag: 0x10,
                 value: &config,
@@ -400,6 +531,52 @@ mod tests {
     use super::*;
     fn source(index: u8) -> Vec<u8> {
         vec![1, 0, 1, 0, 0, 0, index, index]
+    }
+
+    #[test]
+    fn sparse_datagram_gets_three_immediate_and_one_delayed_repair() {
+        let mut tx = Codec::default();
+        assert!(tx.begin_message(100, 1));
+        tx.push(source(0)).unwrap();
+        assert_eq!(tx.end_message().unwrap().len(), 3);
+        assert_eq!(tx.held.len(), 1);
+        tx.held[0].0 = Instant::now();
+        assert_eq!(tx.due().unwrap().iter().filter(|v| v[0] == 8).count(), 1);
+        assert!(tx.held.is_empty());
+    }
+
+    #[test]
+    fn rest_wide_and_idle_close() {
+        let mut g = Grouping::default();
+        let t = Instant::now();
+        assert!(!g.begin(100, 64, t, REST, false));
+        assert!(g.begin(20000, 17, t + FLUSH, REST, false));
+        assert!(g.wide && !g.alone);
+        assert_eq!(g.due(t + FLUSH), t + FLUSH + FLUSH / 2);
+        assert!(!g.begin(10, 1, t + FLUSH * 35, REST, false));
+        assert!(!g.wide);
+        let mut tx = Codec::default();
+        tx.grouping.wide = true;
+        for i in 0..127 {
+            assert_eq!(tx.push(source(i)).unwrap().len(), 1);
+        }
+        assert_eq!(tx.push(source(127)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wait_for_late_originals() {
+        let t = Instant::now();
+        let mut g = Group {
+            shape: Some((2, 10)),
+            original: 1,
+            solved: Some(t),
+            ..Default::default()
+        };
+        let mut a = crate::adapt::Adapt::default();
+        g.score(&mut a, t + Duration::from_millis(199), false);
+        assert!(!g.sampled);
+        g.score(&mut a, t + Duration::from_millis(200), false);
+        assert!(g.sampled);
     }
 
     #[test]
