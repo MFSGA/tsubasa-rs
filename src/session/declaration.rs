@@ -173,7 +173,14 @@ impl Session {
         {
             return Ok(());
         }
-        let id = self.routes.steady();
+        // A fresh path often opens with WANT and a declaration together.
+        // Return the combined acknowledgement on the requesting socket.
+        let id = self
+            .routes
+            .entries
+            .iter()
+            .position(|route| route.open && route.stats.requested && route.stats.wait.is_none())
+            .unwrap_or_else(|| self.routes.steady());
         let mut frame = vec![128];
         let room = self.outbound_max() as usize - self.overhead() - 3;
         self.gather(&mut frame, room, now, true);

@@ -465,6 +465,22 @@ finding stalls and regressions. They do not characterize a physical link.
   took 9.774, 9.549, 9.805 and 9.374 ms. Rust sent one watermark PING
   per clean run. Other traffic had already cleared the large stripe
   by the early sample in the loss case.
+- [Opening each path](opening/summary.csv) matched 512 Go KEEP answer
+  decisions. An [initial run](opening/before-secondary-incomplete.csv)
+  stopped after an opening loss left one large upload on the spare socket.
+  The contact test now measures control traffic and large packets separately.
+  Existing skew and cut requirements did not change. Compared with
+  [the previous sender](opening/before-open.csv), requesting feedback on
+  first flush reduced the Rust sender's median time to contact from 10.120
+  ms to 0.040 and 0.038 ms with Go and Rust servers respectively.
+  [Opening only](opening/after-open.csv) left Go→Rust at 29.798 ms for
+  the first reply. Returning [explicit answers](opening/explicit.csv)
+  on the requested socket reduced this to 2.621 ms. The
+  [64 final trials](opening/contact.csv) recorded 2.635, 2.695, 2.615 and
+  2.663 ms for that reply, or 23.068, 12.680, 23.199 and 12.649 ms after
+  the first upload was lost. All [12 swaps](opening/swap.csv) finished.
+  Their median maximum read gaps were 266.767, 274.399, 612.669 and
+  458.972 ms. Fast contact alone offers no bound on outage recovery.
 
 ## Migration fixture
 
@@ -773,6 +789,21 @@ a report interval in this fixture, adding eight bytes. Each client
 verifies 12 replies of 4,132 bytes, each triggered by 128 bytes. Reject
 a reply above the ceiling or fewer than 12 packets exactly at the cap.
 The four low-volume trials in a round run on separate ports concurrently.
+
+## Opening a secondary path
+
+Run `python3 -B interop/lanes.py out.csv 8 start start_loss`. A single
+session transfers 8 MiB on sixteen streams. The proxy adds 2.5 ms
+in each direction after the handshake. In start_loss it discards the
+first session packet uploaded on path one. Both sockets must exchange
+traffic in both directions. The test verifies every byte and EOF.
+Large packets have at least 800 bytes. Each direction must carry at
+least 512 across the two paths. The scheduler can use the secondary
+for control alone, so the first large-packet times on that path can
+be blank. `open_ms` times the first secondary upload from the first
+session packet. `reply_ms` runs from this first attempt to the first
+secondary reply observed at the proxy, before downstream delay.
+The other timestamps are relative to the first session packet.
 
 ## Fixed interruptions and retransmission probes
 

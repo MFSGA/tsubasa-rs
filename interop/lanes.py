@@ -18,6 +18,8 @@ FIELDS = ("client server run case flows echo_bytes elapsed_us echo_mbps ports si
 
 
 FLIP = [f"fast_{phase}_{d}" for phase in ("first", "last") for d in ("up", "down")]
+START = ("open_ms reply_ms first_up_bytes first_down_bytes first_bulk_up_ms "
+         "first_bulk_down_ms first_large_path1_up_ms first_large_path1_down_ms").split()
 SWAP = "first_cut first_lost_up first_lost_down first_after_up first_after_down first_gap_ms".split()
 
 
@@ -47,6 +49,13 @@ def trial(client, server, mode, run=1):
         large, lost, after = [[0, 0], [0, 0]], [0, 0], [0, 0]
         sid, cut, cut_at, gap = None, None, None, None
         pending, serial = [], 0
+        opened = mode in ("start", "start_loss")
+        began = None
+        contact = [None, None]
+        length = [None, None]
+        primary = [False, False]
+        bulk = [None, None]
+        secondary = [None, None]
         first_cut, first_stats = None, []
         free = [0., 0.]
         arrived = [[0., 0.], [0., 0.]]
@@ -83,6 +92,22 @@ def trial(client, server, mode, run=1):
                 if path > 1 or not (data[4] & 128) or ports.setdefault(path, port) != port:
                     raise RuntimeError(("unexpected path", client, server, run, mode, path, down,
                                         data[4], len(data), ports, port, large))
+                if opened:
+                    seen = time.monotonic()
+                    began = began or seen
+                    if len(data) >= 800:
+                        bulk[down] = bulk[down] or seen
+                    if path == 0:
+                        primary[down] = True
+                    if path == 1:
+                        if contact[down] is None:
+                            contact[down] = seen
+                            length[down] = len(data)
+                            if not down and mode == "start_loss":
+                                lost[down] += 1
+                                continue
+                        if len(data) >= 800:
+                            secondary[down] = secondary[down] or seen
                 if mode in ("cut", "cut0", "cut1") and cut is None and sum(large[1]) >= 1024:
                     cut = int(large[0][1] > large[0][0]) if mode == "cut" else int(mode[-1])
                     cut_at = time.monotonic()
@@ -120,6 +145,9 @@ def trial(client, server, mode, run=1):
                     # Keep FIFO order within a path as the delays change.
                     arrived[down][path] = max(arrived[down][path], due)
                     heapq.heappush(pending, (arrived[down][path], serial, tx, data, dst))
+                elif opened:
+                    serial += 1
+                    heapq.heappush(pending, (time.monotonic()+.0025, serial, tx, data, dst))
                 elif mode == "swap":
                     serial += 1
                     free[down] = max(free[down], time.monotonic()) + len(data)/4_000_000
@@ -148,6 +176,18 @@ def trial(client, server, mode, run=1):
         result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
                   *large[0], *large[1], cut, *lost, *after, gap, int(line[4]) / 1000, *counters(client, line[5:])]
         result.extend(first_stats)
+        if opened:
+            # Contact is bidirectional on both sockets. The scheduler can
+            # keep the secondary for reports alone after the opening loss.
+            if (not all(primary) or None in contact + bulk or lost[0] != int(mode == "start_loss")
+                    or min(map(sum, large)) < 512):
+                raise RuntimeError(("path did not join", contact, large, lost))
+
+            def offset(at):
+                return round(1000 * (at - began), 3) if at is not None else ""
+
+            result.extend([offset(contact[0]), round(1000 * (contact[1]-contact[0]), 3),
+                           *length, *map(offset, bulk + secondary)])
         if mode == "flip":
             for rows in coverage:
                 for entries in rows:
@@ -161,11 +201,12 @@ def trial(client, server, mode, run=1):
 
 if __name__ == "__main__":
     scenarios = sys.argv[3:] or ["clean", "skew", "cut"]
-    if scenarios not in (["swap"], ["flip"]) and not set(scenarios) <= {"clean", "skew", "cut", "cut0", "cut1"}:
+    joining = set(scenarios) <= {"start", "start_loss"}
+    if scenarios not in (["swap"], ["flip"]) and not joining and not set(scenarios) <= {"clean", "skew", "cut", "cut0", "cut1"}:
         raise ValueError(scenarios)
     with open(sys.argv[1], "w") as out:
         w = csv.writer(out, lineterminator="\n")
-        w.writerow(FIELDS + (SWAP if scenarios == ["swap"] else FLIP + ["helper_sources", "helper_repairs"] if scenarios == ["flip"] else []))
+        w.writerow(FIELDS + (START if joining else SWAP if scenarios == ["swap"] else FLIP + ["helper_sources", "helper_repairs"] if scenarios == ["flip"] else []))
         for it in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for case in scenarios:
                 for pair in PAIRS:

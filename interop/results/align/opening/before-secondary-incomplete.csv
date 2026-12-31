@@ -1,0 +1,6 @@
+client,server,run,case,flows,echo_bytes,elapsed_us,echo_mbps,ports,sids,up0,up1,down0,down1,cut_path,lost_up,lost_down,after_up,after_down,first_reply_ms,max_read_gap_ms,rust_sources,rust_groups,rust_max_group,rust_repairs,rust_whole,rust_compact_sources,rust_compact_repairs,rust_halved,rust_departed,rust_rerouted,open_ms,reply_ms,first_up_bytes,first_down_bytes,first_bulk_up_ms,first_bulk_down_ms,first_large_path1_up_ms,first_large_path1_down_ms
+Go,Go,1,start,16,8388608,260700,257.418,2,1,5926,1111,5761,216,,0,0,0,0,,6.019,,,,,,,,,,,0.184,2.714,40,68,17.122,20.387,79.065,49.498
+Rust,Go,1,start,16,8388608,200948,333.961,2,1,5920,33,4392,1572,,0,0,0,0,,3.0,5969,45,236,0,0,5950,0,0,0,0,10.098,2.566,28,46,0.036,4.698,47.134,82.61
+Go,Rust,1,start,16,8388608,179783,373.277,2,1,5923,224,5495,513,,0,0,0,0,,2.877,,,,,,,,,,,0.15,29.848,40,26,17.304,20.189,71.951,38.026
+Rust,Rust,1,start,16,8388608,166707,402.556,2,1,5871,87,5546,511,,0,0,0,0,,3.792,5959,43,245,0,0,5956,0,0,0,0,10.113,2.619,28,46,0.031,2.835,20.204,112.731
+Go,Go,1,start_loss,16,8388608,209059,321.004,2,1,5895,69,4825,1127,,1,0,0,0,,3.07,,,,,,,,,,,0.155,22.603,40,54,16.142,19.529,41.787,38.697

@@ -340,6 +340,8 @@ impl Session {
         self.refresh_mss();
         Ok(())
     }
+    /// Attach a connected UDP socket. Drive the session's next deadline
+    /// immediately so the peer can learn this path before application data.
     pub fn add_path(&mut self, socket: &UdpSocket) -> R<()> {
         self.routes.add(socket)?;
         self.refresh_mss();
@@ -472,6 +474,59 @@ mod tests {
         assert_eq!(routes.pick(later), 1);
         routes.entries[0].path.rates.set(300, 0);
         assert_eq!(routes.pick(later + Duration::from_secs(1)), 0);
+    }
+    #[test]
+    fn opening_keep_teaches_an_idle_peer_the_new_socket_only_once() {
+        let (mut client, mut server) = super::super::migration::streams_pair();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let dest = receiver.local_addr().unwrap();
+        let main = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let extra = UdpSocket::bind("127.0.0.1:0").unwrap();
+        extra.connect(dest).unwrap();
+        client.add_path(&extra).unwrap();
+        let now = Instant::now();
+        assert!(client.next_send().is_some_and(|at| at <= now));
+        assert_eq!(
+            client.routes.probe_at(1, now, true),
+            Some((client.routes.epoch, true))
+        );
+        client.flush(&main, dest).unwrap();
+        let mut buf = [0; 2048];
+        loop {
+            let (n, addr) = receiver.recv_from(&mut buf).unwrap();
+            server.receive_from(&buf[..n], addr).unwrap();
+            if addr == extra.local_addr().unwrap() {
+                break;
+            }
+        }
+        assert_eq!(client.routes.entries[1].watch.total, 1);
+        assert_eq!(
+            server.routes.entries[1].peer,
+            Some(extra.local_addr().unwrap())
+        );
+        assert!(server.routes.entries[1].stats.requested);
+        assert!(server.routes.entries[1].stats.wait.is_none());
+        assert_eq!(server.routes.probe_at(1, now, true), None);
+        server
+            .answer(&receiver, main.local_addr().unwrap())
+            .unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let n = extra.recv(&mut buf).unwrap();
+        client.receive(&buf[..n]).unwrap();
+        assert_eq!(client.routes.entries[1].watch.questions, 0);
+        let now = Instant::now();
+        // Another alarm may be armed for a future reporting period.
+        assert!(
+            client
+                .routes
+                .probe_at(1, now, true)
+                .is_none_or(|(at, _)| at > now)
+        );
     }
     #[test]
     fn confidence_and_response_deadline() {

@@ -102,3 +102,26 @@ fn delivery_reports_travel_with_data_and_respect_the_limit() {
     assert_eq!(d.fields[1].value.len(), 33);
     assert!(!session.routes.entries[0].stats.probe);
 }
+
+#[test]
+fn opening_trace() {
+    let (mut client, mut server) = migration::streams_pair();
+    let addr = "127.0.0.1:4009".parse().unwrap();
+    for i in 0..512 {
+        let id = i % crate::auth::PATHS;
+        let want = i / crate::auth::PATHS % 2 == 0;
+        let mut keep = vec![0; 1 + if want { 0 } else { i % 8 }];
+        keep[0] = if want { 0x43 } else { 3 };
+        let (msg, _) = client.tx.seal_counted(id, &keep).unwrap();
+        server.receive_from(&msg, addr).unwrap();
+        let mut answered = -1;
+        for (path, route) in server.routes.entries.iter_mut().enumerate() {
+            let s = &mut route.stats;
+            if s.requested && s.wait.is_none() {
+                s.requested = false;
+                answered = path as i32;
+            }
+        }
+        println!("hello {i} {id} {want} {answered}");
+    }
+}

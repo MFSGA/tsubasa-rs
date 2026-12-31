@@ -180,6 +180,12 @@ impl Routes {
         if !r.open {
             return None;
         }
+        // A locally attached socket must teach the far end its return
+        // address even when no streams are busy. The first KEEP requests
+        // counters. Later samples use the ordinary question clock.
+        if id != 0 && r.socket.is_some() && r.watch.total == 0 {
+            return Some((self.epoch, true));
+        }
         let busy = self.busy_at(now);
         let w = &r.watch;
         let query = if w.asked.is_some() {

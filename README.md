@@ -308,9 +308,10 @@ session because the controller needs the connection's current backlog.
 
 ## Path selection
 
-Call `Session::add_path` with a connected socket per extra path. Keep
-reading each socket. The path ID is authenticated on the wire. The
-responder associates a new address only with newer packets. With
+Call `Session::add_path` with a connected socket per extra path. The
+first `flush` sends a KEEP asking for counters on each new local socket,
+even when the application is idle. Keep reading every socket. The path ID
+is authenticated on the wire. The responder associates a new address only with newer packets. With
 `limit_paths(n)`, up to `n` measured paths can carry traffic while the
 remaining sockets take part in probes. Zero removes the cap. Check
 `paths()` for the active set and the more stable `steady` choice.
@@ -329,7 +330,8 @@ missed reports uses both directions to set a retry threshold. The delay
 is measured from the latest request. Traffic on other paths can trigger
 short samples without requesting immediate delivery reports.
 
-A KEEP can leave a report pending for up to 20 ms. Ordinary traffic can
+A KEEP with an explicit WANT requests an immediate reply. A periodic
+sample without WANT can leave a report pending for up to 20 ms. Traffic can
 carry it earlier, with preference given to the outgoing path. A full
 payload or an excluded size band can leave the report pending. Call
 `Session::flush` when `next_send` comes due even on an otherwise idle link.

@@ -731,7 +731,12 @@ impl Session {
                         })
                 });
         if asks {
-            s.request(now, matches!(packet.frame, Frame::Other { kind: 3, .. }));
+            // WANT is explicit even on a KEEP. Only periodic reports for
+            // idle samples can wait to share a packet with application data.
+            s.request(
+                now,
+                !packet.report_requested && matches!(packet.frame, Frame::Other { kind: 3, .. }),
+            );
         }
         s.closed |= matches!(
             packet.frame,
