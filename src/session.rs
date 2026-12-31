@@ -48,6 +48,17 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 pub type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+// Darwin rejects sendto on an already connected UDP socket, even if
+// the address matches. Only use send for the intended connected peer.
+// Unconnected listeners still address each authenticated path separately.
+fn send_wire(sock: &UdpSocket, peer: SocketAddr, bytes: &[u8]) -> std::io::Result<usize> {
+    #[cfg(target_vendor = "apple")]
+    if sock.peer_addr().is_ok_and(|connected| connected == peer) {
+        return sock.send(bytes);
+    }
+    sock.send_to(bytes, peer)
+}
+
 fn expand(prk: &[u8], label: &[u8], suffix: &[u8]) -> R<Zeroizing<[u8; 32]>> {
     let hk = Hkdf::<Sha256>::from_prk(prk).map_err(|_| "invalid PRK")?;
     let mut info = label.to_vec();
@@ -453,7 +464,7 @@ impl Session {
             self.retry_keys = None;
         }
         for reply in self.replies.drain(..) {
-            sock.send_to(&reply, peer)?;
+            send_wire(sock, peer, &reply)?;
         }
         if self.chain.is_some() {
             return Ok(());

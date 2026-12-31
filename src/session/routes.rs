@@ -447,7 +447,7 @@ impl Session {
         let send = if let Some(wire_path) = &r.socket {
             wire_path.send(&wire)
         } else {
-            sock.send_to(&wire, r.peer.unwrap_or(peer))
+            send_wire(sock, r.peer.unwrap_or(peer), &wire)
         };
         if let Err(e) = send {
             if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) {

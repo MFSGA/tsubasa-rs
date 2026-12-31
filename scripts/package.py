@@ -77,6 +77,14 @@ def stop(proc):
 
 
 def smoke(programs):
+    if platform.system() == "Darwin":
+        with bind() as source, bind() as dest:
+            source.connect(dest.getsockname())
+            try:
+                source.sendto(b"probe", dest.getsockname())
+            except OSError as err:
+                print(f"Darwin connected UDP sendto probe: {err}", flush=True)
+            source.send(b"connected")
     env = os.environ.copy()
     env.pop("TSUBASA_PASSWORD", None)
     for role, path in programs.items():
@@ -108,6 +116,7 @@ def smoke(programs):
         target.settimeout(15)
         app.settimeout(15)
         for n in (1, 128, 512, 1200, 1452, 4096, 8192):
+            print(f"Checking {n}-byte application payload", flush=True)
             data = secrets.token_bytes(n)
             app.sendto(data, local)
             msg, peer = target.recvfrom(65536)
