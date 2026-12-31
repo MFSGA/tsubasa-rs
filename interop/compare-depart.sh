@@ -6,7 +6,7 @@ mkdir -p target
 export GOMODCACHE="$PWD/target/go-mod"
 work=$(mktemp -d "$PWD/target/depart.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+git -C "${TSUBASA_REF:-../tsubasa}" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 cat >"$work/internal/stream/compare_test.go" <<'GO'
 package stream
 import ("testing";"fmt")

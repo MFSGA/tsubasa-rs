@@ -6,7 +6,7 @@ mkdir -p target
 export GOMODCACHE="$PWD/target/go-mod"
 work=$(mktemp -d "$PWD/target/interactive.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+git -C "${TSUBASA_REF:-../tsubasa}" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 cat >"$work/internal/stream/compare_test.go" <<'GO'
 package stream
 import ("testing";"fmt";"time")
@@ -26,6 +26,7 @@ func TestCompareInteractive(t *testing.T) {
     c.fill(nil,1400,nil)
     c.lane=&lane{}
     c.pv.SRTT=time.Duration(1000+i*1793%31000)*time.Microsecond
+    c.pv.Pacing=[]float64{0,625000,16e6,100e6}[i/7%4]
     c.stripeAdd(nil,&sentPacket{pn:1,at:now},make([]byte,101),0,true,false)
     wait:=int64(0)
     if c.beside {wait=c.briefDue.Sub(now).Nanoseconds()}

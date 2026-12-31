@@ -429,7 +429,10 @@ impl Session {
         self.reports
             .arm(true, !self.streams_available(), Instant::now());
         for r in &mut self.routes.entries {
-            r.path.pacer.get_or_insert_with(Default::default);
+            r.path
+                .pacer
+                .get_or_insert_with(Default::default)
+                .seed_resume(self.routes.handshake);
         }
         self.refresh_mss();
     }

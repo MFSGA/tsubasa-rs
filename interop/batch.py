@@ -29,13 +29,13 @@ def summarize(root):
                       and data["duplicates"] == 0, (client, server, i, key, data))
             ping, bulk = sample["ping"], sample["bulk"]
             udp_samples.append([client, server, i+1, ping["echoed"], bulk["echoed"],
-                                ping["median_ms"], ping["p95_ms"], bulk["mbps"]])
+                                ping["median_ms"], ping["p95_ms"], ping["p99_ms"], bulk["mbps"]])
 
         def med(key, field):
             return median(s[key][field] for s in samples)
 
         rows.append([client, server, 3456, med("ping", "median_ms"), med("ping", "p95_ms"),
-                     med("bulk", "mbps")])
+                     med("ping", "p99_ms"), med("bulk", "mbps")])
     for filename, axis, size, modes in [
         ("streams", "loss", "262144", ("0", "1")),
         ("datagrams", "mode", "32768", ("inline", "packet")),
@@ -228,11 +228,11 @@ def summarize(root):
                 row.append("timeout")
     with (root / "udp.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow("client server run ping_echoes bulk_echoes p50_ms p95_ms bulk_mbps".split())
+        w.writerow("client server run ping_echoes bulk_echoes p50_ms p95_ms p99_ms bulk_mbps".split())
         w.writerows(udp_samples)
     with (root / "summary.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
-        columns = "client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
+        columns = "client server udp_echoes p50_ms p95_ms p99_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
         if (root / "brief.csv").exists():
             columns += " brief_echoes_of_192 serial_mbps"
         if (root / "mixed.csv").exists():

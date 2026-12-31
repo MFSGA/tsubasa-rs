@@ -84,6 +84,11 @@ impl Routes {
             });
         }
         if ids.iter().all(|i| stale & (1 << i) != 0) {
+            // A newly heard return route may have no delivery timing yet.
+            if stale & (1 << self.held) == 0 {
+                ids.clear();
+                ids.push(self.held);
+            }
             stale = 0;
         }
         (ids, stale)

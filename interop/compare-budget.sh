@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 mkdir -p target
 work=$(mktemp -d "$PWD/target/budget.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+git -C "${TSUBASA_REF:-../tsubasa}" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 cp src/adapt.rs "$work/budget.rs"
 cat >>"$work/budget.rs" <<'RS'
 fn main() {

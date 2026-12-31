@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 mkdir -p target
 work=$(mktemp -d "$PWD/target/rate.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+git -C "${TSUBASA_REF:-../tsubasa}" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 export GOMODCACHE="$PWD/target/go-mod"
 cat > "$work/internal/cc/trace_test.go" <<'GO'
 package cc
@@ -27,7 +27,7 @@ func TestWireTrace(t *testing.T) {
         b:=NewRate(1452)
         b.mode,b.cycleIdx=bbrProbeBW,4
         b.sentFrom,b.sentFor=time.UnixMilli(1000),60*time.Millisecond
-        b.bw.update(1,1e6)
+        b.bw.update(1,1e6,1)
         for j,d:=range q{ b.seen[j]=true;b.thirds[j]=d*time.Millisecond }
         if i==3 {b.Gap(4*time.Millisecond)}
         b.giveWay(time.UnixMilli(1070))

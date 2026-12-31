@@ -282,7 +282,7 @@ pub(super) enum Class {
 pub(super) struct Packing {
     pub class: Class,
     pub last: bool,
-    pub trip: Duration,
+    pub interactive_span: Duration,
 }
 
 impl super::Stream {
@@ -297,6 +297,9 @@ impl super::Stream {
     }
     pub(super) fn age(&mut self, trips: u32, worth: u64) {
         self.lately >>= trips;
+        if self.waiting_bytes > 0 {
+            return;
+        }
         self.answered = self
             .answered
             .saturating_sub(worth.saturating_mul(u64::from(trips)) / 16);
@@ -426,6 +429,26 @@ impl Connection {
         } else {
             Service::Ordinary
         }
+    }
+    pub(super) fn interactive_span(&self) -> Duration {
+        // At low rates an isolated packet per stripe would spend most
+        // of the link on repairs. Allow time for sixteen packets.
+        let Some(b) = self.clock.budget else {
+            return Duration::from_secs(1);
+        };
+        let seconds = (16. * self.mtu as f64 / b.bytes_per_second).min(1.);
+        (b.srtt / 8).max(Duration::from_nanos((seconds * 1e9) as u64))
+    }
+    pub(super) fn interactive_pending(&self) -> bool {
+        self.choose().is_some_and(|i| {
+            let id = self.scheduled[i];
+            let busiest = self.streams.values().map(|s| s.lately).max().unwrap_or(0);
+            matches!(self.pending[&id][0].tag(), 1 | 5)
+                && self
+                    .streams
+                    .get(&id)
+                    .is_some_and(|s| s.class(busiest, self.worth()) == Class::Interactive)
+        })
     }
     pub(super) fn waiting(&self) -> bool {
         let Some(i) = self.choose() else {
@@ -558,7 +581,7 @@ impl Connection {
         (packet.len() > begin).then(|| Packing {
             last,
             class: class.unwrap_or_default(),
-            trip: self.trip(),
+            interactive_span: self.interactive_span(),
         })
     }
     // Keep the age limit across streams, even behind a pending OPEN.

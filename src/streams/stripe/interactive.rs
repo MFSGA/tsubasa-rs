@@ -22,7 +22,30 @@ fn interactive_trace() {
         let trip = Duration::from_micros(1000 + (i as u64 * 1793) % 31000);
         let mut e = Encoder::default();
         let mut source = vec![0; 101];
-        e.member(1, &mut source, now, 1400, false, Packing { trip, ..packed });
+        c.mtu = 1400;
+        let rate = [0., 625000., 16e6, 100e6][(i / 7) % 4];
+        if rate > 0. {
+            c.set_send_budget(SendBudget {
+                window: 65536,
+                bytes_per_second: rate,
+                overhead: 32,
+                srtt: trip,
+                variation: Duration::ZERO,
+                probing_rtt: false,
+            })
+            .unwrap();
+        }
+        e.member(
+            1,
+            &mut source,
+            now,
+            1400,
+            false,
+            Packing {
+                interactive_span: c.interactive_span(),
+                ..packed
+            },
+        );
         let wait = e.interactive.map_or(0, |(_, _, at)| (at - now).as_nanos());
         let k = 1 + i % 9;
         let mut block = Block {
@@ -56,7 +79,7 @@ fn reliable_replies_are_retained_and_split_even_after_a_long_pause() {
         false,
         Packing {
             class: Class::Interactive,
-            trip: Duration::from_millis(8),
+            interactive_span: Duration::from_millis(1),
             last: false,
         },
     );
@@ -108,5 +131,36 @@ fn only_the_short_write_uses_a_brief_last() {
     let bulk = c.streams.get_mut(&bulk).unwrap();
     bulk.answered = 4096;
     bulk.age(2, 8192);
-    assert_eq!((bulk.answered, bulk.lately), (3072, 750));
+    assert_eq!(bulk.answered, 4096);
+    bulk.waiting_bytes = 0;
+    bulk.age(0, 8192);
+    bulk.age(2, 8192);
+    assert_eq!((bulk.answered, bulk.lately), (3072, 187));
+}
+
+#[test]
+fn paced_interactive_tail_waits_only_while_there_is_more_to_send() {
+    let now = Instant::now();
+    let mut e = Encoder::default();
+    let span = Duration::from_millis(36);
+    let paced = now + Duration::from_millis(4);
+    e.member(
+        1,
+        &mut vec![0; 1200],
+        now,
+        1400,
+        false,
+        Packing {
+            class: Class::Interactive,
+            interactive_span: span,
+            last: false,
+        },
+    );
+    assert_eq!(e.quiet(), Some(now + QUIET));
+    e.extend_interactive(now + QUIET, paced, span);
+    e.expire(2, now + QUIET, 1400);
+    assert_eq!(e.quiet(), Some(paced + QUIET));
+    e.extend_interactive(now + span, now + span + QUIET, span);
+    e.expire(2, now + span, 1400);
+    assert_eq!(e.stats.interactive_groups, 1);
 }

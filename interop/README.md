@@ -4,9 +4,15 @@ Run from the Rust repository root. Skip the clone if the checkout exists.
 Set `TSUBASA_REF` to select another checkout of the same revision.
 
 ```sh
-git clone --depth 1 --branch v314.03 https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+git clone --no-checkout https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+git -C ../tsubasa switch --detach "$(cat interop/upstream.rev)"
 nix develop .#interop -c ./interop/check.sh
 ```
+
+Run `nix develop .#interop -c ./interop/batch.sh my-run core` for the
+[current four-pair matrix](results/main/README.md). Use a fresh run name
+each time. Omit `core` to include calibration, path cuts and interactive
+tests. All comparison scripts read [one pin](upstream.rev).
 
 The script checks the revision, exports the committed tree into a temporary
 directory, verifies Go modules, runs the Go crypto and frame tests, and
@@ -14,6 +20,8 @@ builds both upstream commands before adding any oracle. It runs all three
 oracles and the binary comparisons. First use needs network access for
 dependencies. Test traffic defaults to IPv4 loopback. For matrix.py and measure.py, TSUBASA_TEST_HOST selects another local IPv4 address. The Go server runs
 with `-firewall=false`.
+
+## Earlier v314.03 results
 
 | Client | Server | Go client calibration | Payloads | Two clients and restart |
 |---|---|---|---|---|

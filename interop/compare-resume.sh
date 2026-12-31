@@ -5,7 +5,7 @@ mkdir -p target
 export GOMODCACHE="$PWD/target/go-mod"
 work=$(mktemp -d "$PWD/target/resume.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+git -C "${TSUBASA_REF:-../tsubasa}" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 cat > "$work/internal/cc/careful_test.go" <<'GO'
 package cc
 import ("testing"; "fmt"; "time")
@@ -39,7 +39,7 @@ func TestRustResume(t *testing.T) {
     show(2)
     if b.sendPhase(false)==crPhase {
         b.cr.sent+=100000
-        b.crRTT(rtt+rtt/2+time.Duration(9+scenario[3])*time.Millisecond)
+        b.crReport(rtt+rtt/2+time.Duration(9+scenario[3])*time.Millisecond,40000,rtt)
         b.crFate(40000*(1-scenario[2]),40000*scenario[2])
         b.crCheck(delayed.Add(rtt),0)
         show(3)
@@ -52,6 +52,6 @@ func TestRustResume(t *testing.T) {
 GO
 (cd "$work" && go test -count=1 -run '^TestRustResume$' -v ./internal/cc) | grep '^resume ' >"$work/go.out"
 cargo test --locked --lib controller::resume::tests::reference_trace -- --nocapture | grep '^resume ' >"$work/rust.out"
-test "$(wc -l <"$work/go.out")" -eq 560
+test "$(wc -l <"$work/go.out")" -eq 574
 diff -u "$work/go.out" "$work/rust.out"
-echo "Matched 560 careful-resume states in 140 scenarios"
+echo "Matched 574 careful-resume states in 140 scenarios"

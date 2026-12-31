@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 ref=${TSUBASA_REF:-../tsubasa}
-revision=9d262116bb47a0c2b657286ba4baf90e4cadc79c
+revision="$(<interop/upstream.rev)"
 if [[ $(git -C "$ref" rev-parse HEAD) != "$revision" ]]; then
-  echo "Expected upstream v314.03 ($revision)" >&2
+  echo "Expected upstream ($revision)" >&2
   exit 1
 fi
 mkdir -p target

@@ -373,6 +373,18 @@ impl Encoder {
             b.due = b.due.max(b.policy.probes(b.cut, critical));
         }
     }
+    pub fn interactive_due(&self, now: Instant) -> bool {
+        self.interactive.is_some_and(|(_, _, due)| now >= due)
+    }
+    pub fn extend_interactive(&mut self, now: Instant, next: Instant, span: Duration) {
+        if let Some((_, start, due)) = &mut self.interactive
+            && now >= *due
+            && now < *start + span
+            && next > now
+        {
+            *due = next + QUIET;
+        }
+    }
     pub fn expire(&mut self, pn: u64, now: Instant, mtu: usize) {
         self.expire_brief(pn, now, mtu);
         if self
@@ -438,7 +450,7 @@ impl Encoder {
                 self.close_interactive(mtu, true);
             }
             let slot = self.interactive.get_or_insert((pn, now, now));
-            slot.2 = (slot.1 + packed.trip / 8).min(now + QUIET);
+            slot.2 = (slot.1 + packed.interactive_span).min(now + QUIET);
             slot.0
         } else {
             *self.open[self.lane].get_or_insert(pn)

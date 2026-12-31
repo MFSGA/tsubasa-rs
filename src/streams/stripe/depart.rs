@@ -160,7 +160,7 @@ mod tests {
             1400,
             false,
             Packing {
-                trip: rtt,
+                interactive_span: rtt / 8,
                 class: Class::Interactive,
                 last: false,
             },

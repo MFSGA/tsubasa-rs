@@ -1,6 +1,8 @@
 # Ordinary authenticated UDP research
 
-Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
+The [current reference](interop/upstream.rev) is AFK-in-RL/tsubasa main.
+See [current comparisons](interop/results/main/README.md). The older
+Wire and incremental reports below used v314.03 (9d26211).
 
 ## Verified locally
 

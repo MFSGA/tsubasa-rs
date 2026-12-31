@@ -137,6 +137,9 @@ impl Pacer {
     pub fn estimate(&self, loss: f64) -> Option<Estimate> {
         self.model.estimate(loss)
     }
+    pub fn seed_resume(&mut self, trip: Duration) {
+        self.model.seed_resume(trip);
+    }
     pub fn resume(&mut self, hint: Estimate) {
         self.model.remember(hint);
     }
@@ -416,7 +419,8 @@ impl Pacer {
         self.forward_queue = queue;
         let min = self.model.min_rtt();
         let least = if min.is_zero() { rtt } else { min.min(rtt) };
-        self.model.outbound_rtt(least.saturating_add(queue));
+        self.model
+            .resume_report(least.saturating_add(queue), ack.bytes, ack.received);
         self.settle(ack, interval_loss);
         self.model.observe(
             now,

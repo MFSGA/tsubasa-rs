@@ -987,6 +987,14 @@ impl Connection {
             0
         };
         let before = self.pn;
+        if let Some(next) = self.clock.ticks[self.clock.lane].next
+            && next > now
+            && self.encoder.interactive_due(now)
+            && self.interactive_pending()
+        {
+            self.encoder
+                .extend_interactive(now, next, self.interactive_span());
+        }
         self.encoder.expire(self.pn + 1, now, self.mtu);
         if !self.encoder.owed() && self.pending.is_empty() {
             self.encoder.certainty();

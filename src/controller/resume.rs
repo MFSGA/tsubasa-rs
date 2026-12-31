@@ -34,6 +34,8 @@ pub(super) struct Resume {
     delivered: f64,
     lost: f64,
     worst: Duration,
+    handshake: Duration,
+    first_delivery: Option<(u64, u64)>,
     filled_at: Option<f64>,
 }
 
@@ -50,6 +52,9 @@ impl Controller {
     }
     pub fn resume_status(&self) -> ResumeStatus {
         self.resume.status
+    }
+    pub fn seed_resume(&mut self, trip: Duration) {
+        self.resume.handshake = trip;
     }
     pub fn remember(&mut self, hint: Estimate) {
         if self.resume.status == ResumeStatus::Fresh && hint.rate > 0. && !hint.rtt.is_zero() {
@@ -80,18 +85,26 @@ impl Controller {
     }
     pub fn offer(&mut self, now: Instant, bytes: usize) {
         match self.resume.status {
-            ResumeStatus::Waiting if !self.min_rtt.is_zero() && bytes > self.first() as usize => {
+            ResumeStatus::Waiting if bytes > self.first() as usize => {
                 let prior = self.resume.hint;
-                let rtt = self.min_rtt;
-                if rtt < prior.rtt / 2 || rtt > prior.rtt.saturating_mul(2) {
+                let rtt = if self.min_rtt.is_zero() {
+                    self.resume.handshake
+                } else {
+                    self.min_rtt
+                };
+                if rtt.is_zero() {
+                    return;
+                }
+                if rtt.saturating_mul(2) < prior.rtt || rtt > prior.rtt.saturating_mul(2) {
                     self.resume.status = ResumeStatus::DifferentRtt;
                     return;
                 }
-                let trial = prior.rate * 0.5;
+                let trial = prior.rate * 0.75;
                 if prior.lower_bound && trial * rtt.as_secs_f64() < self.first() {
                     self.resume.status = ResumeStatus::BelowInitial;
                     return;
                 }
+                self.min_rtt = rtt;
                 self.record_rate(trial);
                 self.seed_loss(prior.loss);
                 self.mode = Mode::Startup;
@@ -122,9 +135,30 @@ impl Controller {
         self.resume.sent += bytes;
         true
     }
-    pub fn outbound_rtt(&mut self, rtt: Duration) {
-        if self.holding() {
-            self.resume.worst = self.resume.worst.max(rtt);
+    fn queued(&self) -> bool {
+        !self.min_rtt.is_zero()
+            && self.resume.worst > self.min_rtt + self.min_rtt / 2 + Duration::from_millis(10)
+    }
+    // Use the receiver clock. ACK compression on the return path should
+    // not mask a slow forward path during a trial.
+    pub fn resume_report(&mut self, rtt: Duration, bytes: u64, received_us: u64) {
+        if !self.holding() {
+            return;
+        }
+        self.resume.worst = self.resume.worst.max(rtt);
+        let &(from, at) = &*self
+            .resume
+            .first_delivery
+            .get_or_insert((bytes, received_us));
+        let took = Duration::from_micros(received_us.saturating_sub(at));
+        if self.queued() && took > self.min_rtt / 4 && bytes >= from {
+            let rate = (bytes - from) as f64 / took.as_secs_f64();
+            if rate < self.bandwidth() / 1.25 {
+                self.rates.clear();
+                self.record_rate(rate);
+                self.filled = true;
+                self.resume.status = ResumeStatus::Retreated;
+            }
         }
     }
     pub fn settle(&mut self, bytes: u64, loss: f64) {
@@ -164,8 +198,8 @@ impl Controller {
             return;
         }
         let normal = r.hint.loss.max(r.hint.observed);
-        let overloaded = r.worst > self.min_rtt + self.min_rtt / 2 + Duration::from_millis(10)
-            || r.lost / (r.delivered + r.lost) > normal + 0.05f64.max(normal * 0.5);
+        let overloaded =
+            self.queued() || r.lost / (r.delivered + r.lost) > normal + 0.05f64.max(normal * 0.5);
         if overloaded {
             self.retreat(r.delivered * 0.5 / r.interval.max(self.min_rtt).as_secs_f64());
         } else {
@@ -227,7 +261,7 @@ mod tests {
                         show(2, &c);
                         if c.trial_packet(100000) {
                             let q = rtt + rtt / 2 + Duration::from_millis(9 + extra);
-                            c.outbound_rtt(q);
+                            c.resume_report(q, 40_000, rtt.as_micros() as u64);
                             c.settle(40000, miss);
                             c.offer(delayed + rtt, 0);
                             assert_eq!(c.resume_status(), Validating);
@@ -242,6 +276,28 @@ mod tests {
             }
         }
         assert_eq!(case, 140);
+    }
+
+    #[test]
+    fn use_handshake_before_first_ack_and_cap_a_growing_queue() {
+        let mut c = Controller::default();
+        let trip = Duration::from_millis(40);
+        c.seed_resume(trip);
+        c.remember(Estimate {
+            rate: 8e6,
+            rtt: trip,
+            ..Default::default()
+        });
+        c.offer(Instant::now(), 100000);
+        assert_eq!(c.bandwidth(), 6e6);
+        assert_eq!(c.min_rtt, trip);
+        c.resume_report(trip, 1000, 5000);
+        c.resume_report(trip * 2, 2000, 15000);
+        assert_eq!(c.resume_status(), ResumeStatus::Trial);
+        c.resume_report(trip * 2, 21000, 25000);
+        assert_eq!(c.resume_status(), ResumeStatus::Retreated);
+        assert_eq!(c.bandwidth(), 1e6);
+        assert!(c.filled());
     }
 
     #[test]

@@ -6,7 +6,7 @@ mkdir -p target
 export GOMODCACHE="$PWD/target/go-mod"
 work=$(mktemp -d "$PWD/target/probeclock.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+git -C "${TSUBASA_REF:-../tsubasa}" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 cat >"$work/internal/cc/probeclock_trace_test.go" <<'GO'
 package cc
 import (
@@ -20,7 +20,7 @@ func TestProbeclockTrace(t *testing.T) {
         b:=NewRate(1452)
         e:=&Estimator{rate:b}
         b.minRTT,b.minAt,b.own,b.filled=40*time.Millisecond,start,40*time.Millisecond,true
-        b.bw.update(0,1e6)
+        b.bw.update(0,1e6,1)
         b.enterProbeBW(start)
         b.cycleIdx=3
         if i&1!=0 {b.Gap(3*time.Millisecond)}

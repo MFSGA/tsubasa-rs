@@ -6,7 +6,7 @@ mkdir -p target
 export GOMODCACHE="$PWD/target/go-mod"
 work=$(mktemp -d "$PWD/target/timing.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+git -C "${TSUBASA_REF:-../tsubasa}" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 cat >"$work/internal/cc/timing_trace_test.go" <<'GO'
 package cc
 import (
@@ -24,7 +24,7 @@ func TestTimingTrace(t *testing.T) {
         e.told=true
         e.srtt=time.Duration([]int{12,40,120,600}[i/8%4])*time.Millisecond
         b.filled=m>0
-        b.bw.update(0,[]float64{375000,1e6,1.25e6,3133333}[i/32%4])
+        b.bw.update(0,[]float64{375000,1e6,1.25e6,3133333}[i/32%4],1)
         switch m {
         case 1: b.mode,b.pacingGain=bbrDrain,1/bbrHighGain
         case 2: b.mode,b.pacingGain,b.drained=bbrDrain,0.75,true

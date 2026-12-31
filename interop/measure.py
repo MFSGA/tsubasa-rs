@@ -15,7 +15,7 @@ from pathlib import Path
 from matrix import address, stop, udp
 
 PAIRS = [('Go', 'Go'), ('Rust', 'Go'), ('Go', 'Rust'), ('Rust', 'Rust')]
-REF = "9d262116bb47a0c2b657286ba4baf90e4cadc79c"
+REF = Path(__file__).with_name("upstream.rev").read_text().strip()
 
 
 def traffic(app, echo, base, count, size, window):
@@ -63,6 +63,7 @@ def traffic(app, echo, base, count, size, window):
                 mbps=round(8000 * size * len(stamps) / elapsed, 3),
                 median_ms=round(statistics.median(latencies)/1e6, 4),
                 p95_ms=round(latencies[math.ceil(len(latencies)*0.95)-1]/1e6, 4),
+                p99_ms=round(latencies[math.ceil(len(latencies)*0.99)-1]/1e6, 4),
                 rtt_ns=[stamps.get(i) for i in range(count)] if window == 1 else None)
 
 

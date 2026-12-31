@@ -1,8 +1,8 @@
 # Tsubasa Wire v2 research (Rust)
 
 Independent, noncommercial research prototype for interoperability on owned or authorized networks.
-Reference: AFK-in-RL/tsubasa v314.03, Go release 9d26211, public PROTOCOL.md §§3–6:
-https://github.com/AFK-in-RL/tsubasa/blob/v314.03/PROTOCOL.md
+Reference: AFK-in-RL/tsubasa main at e06cc89 (after v314.67), public PROTOCOL.md §§3–6:
+https://github.com/AFK-in-RL/tsubasa/blob/e06cc89237427763668f77b8517386c28983a465/PROTOCOL.md
 
 The Rust `tsubasa-client` and `tsubasa-server` binaries implement a subset
 of ordinary authenticated Wire v2 UDP on explicitly configured IP sockets. They exchange DATA
@@ -11,7 +11,7 @@ keeps a separate upstream socket per session. The client retries handshakes
 and reconnects after silence. Append `-fec` to both commands for generation
 FEC with adaptive repair requests, and `-cc` for optional pacing. Append
 `-pq` to each Rust command to require the ML-KEM-768 key upgrade. Go
-v314.03 already advertises this capability. Use `-hybrid` instead of
+already advertises this capability. Use `-hybrid` instead of
 `-pq` to carry ML-KEM pieces in the handshake. Combine it with `-fec`
 for sliding repairs when negotiated. Add `-paths 2` on the client
 to open two UDP paths in one session. Short headers, compact feedback and
@@ -327,11 +327,12 @@ a rate trial on a replacement session, the sender retreats to half
 of its current bandwidth estimate.
 
 A replacement takes the largest delivery estimate from the previous
-session. It waits for a new RTT and more than 32 packets of queued data
-before trying half the remembered bandwidth. This is 46,464 bytes at
+session. It uses the handshake RTT until a report arrives. With more than
+32 packets queued it tries three quarters of the remembered bandwidth. This is 46,464 bytes at
 the default 1,452-byte ceiling or 30,336 at 948 bytes. A different RTT or an unhelpful
 lower bound skips the trial. The sender counts only bytes sent in the
-trial round when deciding to resume or retreat. Use `Session::paths` to
+trial round when deciding to resume or retreat. If queuing increases
+and the receiver clock shows a lower sustained rate, the trial ends early. Use `Session::paths` to
 inspect each path's `resume` status, delivery rate in bytes per second and
 congestion window in bytes. `PathMetrics::mss` is the UDP ceiling used
 by congestion control and stripe sizing. It follows the active paths and
@@ -470,8 +471,10 @@ For concurrent reliable streams, a stream sending less than half the
 recent maximum can have its replies protected separately on Cap312.
 The budget begins at one bandwidth-delay product. Incoming data resets
 it, and it replenishes gradually between replies. These groups use split
-repairs, close within two milliseconds or one eighth of the estimated
-round trip, and remain reliable even across a long pause. Inspect the
+repairs. They close after two milliseconds of quiet. While the same
+class of data is waiting on the send clock, they can span an eighth of
+a round trip or the time to pace 16 packets, whichever is longer.
+Data remains reliable across a long pause. Inspect the
 `interactive_sources`, `interactive_groups` and `interactive_repairs`
 fields of `Connection::coding_stats()`.
 
