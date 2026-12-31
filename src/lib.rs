@@ -370,3 +370,6 @@ pub mod streams;
 
 #[cfg(feature = "transport")]
 pub mod transport;
+
+#[cfg(feature = "profiles")]
+pub mod profiles;

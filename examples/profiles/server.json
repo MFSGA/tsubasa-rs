@@ -1,0 +1,14 @@
+{
+  "name": "tsubasa-in",
+  "type": "tsubasa",
+  "listen": "127.0.0.1",
+  "port": 15300,
+  "users": {
+    "local": "replace-this-local-example"
+  },
+  "idle": "120s",
+  "mtu": 1452,
+  "window": "auto",
+  "policy": "auto",
+  "cc": false
+}

@@ -10,6 +10,7 @@ routing and dialing.
 |---|---|
 | `tsubasa-client` and `tsubasa-server` | Forward datagrams to a fixed UDP endpoint |
 | [Tokio adapter](docs/tokio.md) | Open `AsyncRead` / `AsyncWrite` streams and UDP flows, or accept them with a user identity |
+| [Configuration profiles](docs/profiles.md) | Validate Mihomo-compatible proxy and listener objects with JSON Schema |
 | `session::StreamPeer` | Manage a peer, stream token, path changes and session replacement |
 | `streams::Connection` | Drive a socket loop with explicit queue, pacing and flow control |
 | [Interoperability suite](interop/README.md) | Compare both Rust endpoints against a pinned Go build |

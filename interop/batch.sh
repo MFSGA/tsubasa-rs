@@ -22,6 +22,8 @@ cargo clippy --locked --all-features --all-targets -- -D warnings
 cargo test --locked
 cargo test --release --locked --features transport --test transport
 cargo test --locked --features transport --doc
+cargo test --locked --features profiles --test profiles
+python3 -B interop/profiles_schema.py
 cargo build --release --locked --features transport --example async_streams
 cargo build --release --locked --bins --example streams --example migrate
 python3 interop/streams.py "$out/streams.csv"

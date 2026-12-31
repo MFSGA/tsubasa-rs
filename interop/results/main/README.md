@@ -158,3 +158,20 @@ The [adapter tests](../../../tests/transport.rs) include a 9 MiB plus
 17-byte transfer across two paths, independent half-close, 272 sequential
 opens on one session, wrong credentials, a rejected target and rebinding
 the listening port while an application still holds a closed stream.
+
+## Native configuration profiles
+
+Mihomo [b461ca1](profiles/mihomo.rev) accepted the [two example objects](../../../examples/profiles)
+in `-t` configuration checks. Against the same source, the generator
+accounted for 47 proxy and 27 listener fields declared on the two Go
+option structs. The Rust parser and schemas rejected all 35 unsupported
+outbound and 20 unsupported listener fields. This check covers parsing.
+The [four-pair transport run](profiles/summary.csv) uses Go and Rust.
+All pairs returned 3,456 UDP echoes each.
+
+| Client → server | UDP Mbit/s | UDP p95 ms | Tokio TCP Mbit/s | Migration with loss Mbit/s |
+|---|---:|---:|---:|---:|
+| Go → Go | 390.169 | 0.1101 | 170.113 | 254.639 |
+| Rust → Go | 407.709 | 0.0990 | 218.090 | 275.674 |
+| Go → Rust | 408.397 | 0.1005 | 196.473 | 349.578 |
+| Rust → Rust | 433.477 | 0.0850 | 222.415 | 320.826 |

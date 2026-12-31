@@ -31,7 +31,7 @@
           RUST_SRC_PATH = "${rust}/lib/rustlib/src/rust/library";
         };
         interop = pkgs.mkShell {
-          packages = [ rust go pkgs.git pkgs.python3 ];
+          packages = [ rust go pkgs.git (pkgs.python3.withPackages (p: [ p.jsonschema p.pyyaml ])) ];
           GOTOOLCHAIN = "local";
         };
       });
