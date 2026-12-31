@@ -44,6 +44,7 @@ impl Tag {
 pub(crate) struct Pacer {
     model: Controller,
     epoch: Option<Instant>,
+    last_payload: Option<Instant>,
     one_way: Low<i128>,
     baseline: Report,
     sent: u64,
@@ -217,7 +218,8 @@ impl Pacer {
     pub fn tag(&mut self, bytes: usize, srtt: Duration, now: Instant) -> Tag {
         let epoch = *self.epoch.get_or_insert(now);
         let idle = self.sent == self.confirmed;
-        let pushed = self.model.paused(now)
+        let paused = self.model.paused(now);
+        let pushed = paused
             || self.offered
                 && self.limited_until.is_none()
                 && !idle
@@ -225,7 +227,7 @@ impl Pacer {
         self.sent += bytes as u64;
         self.number += 1;
         let limited = bytes == 0
-            || self.model.paused(now)
+            || paused
             || self.model.probing_rtt()
             || if self.offered {
                 self.limited_until.is_some()
@@ -234,14 +236,32 @@ impl Pacer {
                     && self.held.is_none_or(|t| now.duration_since(t) >= srtt)
                     && self.sent - self.confirmed < self.model.window()
             };
-        let origin = if bytes == 0 {
-            Origin::default()
+        let mut origin = if bytes == 0 {
+            self.model.filler()
         } else {
             if self.model.trial_packet(bytes as u64) {
                 self.trial_bytes += bytes as u64;
             }
-            self.model.origin(limited)
+            let phase = self.model.origin(limited);
+            let previous = self.last_payload.replace(now);
+            // A short write can still burst at capacity. Do not treat
+            // losses inside that burst as evidence of random path loss.
+            if limited
+                && !idle
+                && phase.below_capacity()
+                && previous.is_some_and(|at| {
+                    now.saturating_duration_since(at).as_nanos() as f64 * self.model.rate(srtt)
+                        < 2. * bytes as f64 * 1e9
+                })
+            {
+                Origin::default()
+            } else {
+                phase
+            }
         };
+        if paused {
+            origin = Origin::default();
+        }
         // Reuse the send and delivery clocks for an unchanged run. A
         // different traffic classification starts from the most recent
         // delivery report, even before the first report comes back.
@@ -527,3 +547,6 @@ fn held_and_dry_have_distinct_delivery_tags() {
 
 #[cfg(test)]
 mod feedback;
+
+#[cfg(test)]
+mod timing;

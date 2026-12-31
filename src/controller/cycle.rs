@@ -15,6 +15,9 @@ pub(super) struct Fate {
     pub lost: f64,
 }
 impl Origin {
+    pub(crate) fn below_capacity(self) -> bool {
+        self.phase == Some(0)
+    }
     pub(super) fn cruised(self) -> bool {
         self.phase == Some(1)
     }
@@ -65,8 +68,22 @@ impl Controller {
         } else {
             h.current
         };
+        Origin {
+            cycle,
+            phase: self.measurement_phase(limited),
+        }
+    }
+    // Control-only packets can share an anchor with low-rate data. They
+    // have no delivery weight and leave the current probe intact.
+    pub(crate) fn filler(&self) -> Origin {
+        Origin {
+            cycle: 0,
+            phase: self.measurement_phase(true),
+        }
+    }
+    pub(super) fn measurement_phase(&self, limited: bool) -> Option<usize> {
         let gain = self.gain();
-        let phase = match self.mode {
+        match self.mode {
             Mode::Startup => None,
             _ if limited && gain <= 1. => Some(0),
             Mode::Drain if self.line.drained => Some(0),
@@ -78,8 +95,7 @@ impl Controller {
                 1
             }),
             _ => None,
-        };
-        Origin { cycle, phase }
+        }
     }
     pub(super) fn open_cycle(&mut self, full: bool) {
         let h = &mut self.history;
@@ -212,6 +228,36 @@ impl Controller {
         } else if room {
             self.fruitless = 0;
         }
+    }
+}
+
+#[cfg(test)]
+impl Controller {
+    pub(crate) fn send_case(k: usize, rate: f64) -> Self {
+        let mut c = Controller {
+            filled: k > 0,
+            ..Default::default()
+        };
+        c.resize(1452);
+        c.rates.push_back((0, rate));
+        match k {
+            0 => {}
+            1 | 2 => {
+                c.mode = Mode::Drain;
+                c.line.drained = k == 2;
+            }
+            3 => c.mode = Mode::ProbeRtt,
+            _ => {
+                c.mode = Mode::ProbeBw;
+                c.phase = k - 4;
+                c.gain_delta = 0.25;
+                c.open_cycle(true);
+            }
+        }
+        c
+    }
+    pub(crate) fn send_class(&self, o: Origin) -> (usize, bool, bool) {
+        (o.phase.unwrap_or(3), o.cycle != 0, self.full_cycle())
     }
 }
 

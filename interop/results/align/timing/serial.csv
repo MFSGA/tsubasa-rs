@@ -1,0 +1,13 @@
+run,client,server,mode,streams,sent_bytes,echoed_bytes,up_packets,down_packets,up_drops,down_drops,elapsed_us,echo_mbps
+1,Go,Go,serial,4,32768,32768,90,92,2,2,4919,53.292
+1,Rust,Go,serial,4,32768,32768,90,84,2,2,4252,61.652
+1,Go,Rust,serial,4,32768,32768,93,87,2,2,3931,66.686
+1,Rust,Rust,serial,4,32768,32768,119,101,2,2,2423,108.19
+2,Go,Go,serial,4,32768,32768,92,87,2,2,5010,52.324
+2,Rust,Go,serial,4,32768,32768,100,97,2,2,4096,64.0
+2,Go,Rust,serial,4,32768,32768,86,85,2,2,3280,79.922
+2,Rust,Rust,serial,4,32768,32768,119,101,2,2,3270,80.166
+3,Go,Go,serial,4,32768,32768,89,84,2,2,5771,45.424
+3,Rust,Go,serial,4,32768,32768,103,99,2,2,4375,59.919
+3,Go,Rust,serial,4,32768,32768,88,85,2,2,3756,69.793
+3,Rust,Rust,serial,4,32768,32768,123,103,2,2,2454,106.823

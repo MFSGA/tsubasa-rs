@@ -335,6 +335,12 @@ reports the current below-capacity estimate, including any seed from
 a successful handover. The loss allowance stops when steady traffic
 loses substantially more than that baseline.
 
+During a short write, consecutive packets less than two packet times
+apart at the current pacing rate can still fill the link. They do not
+contribute to the below-capacity estimate while bytes are in flight.
+A control packet between them leaves the payload clock untouched.
+A paused probe contributes no samples to the per-gain loss buckets.
+
 ### Bandwidth probes
 
 When a rate probe ends, the controller sets the drain gain and its

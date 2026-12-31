@@ -153,7 +153,7 @@ impl Controller {
     // Packets sent while probing for extra capacity cannot be used to
     // judge the underlying path against a lightly loaded alternative.
     pub fn probing_capacity(&self) -> bool {
-        !self.steady() || self.gain() > 1.
+        self.measurement_phase(false).is_none_or(|p| p > 1)
     }
     pub fn steady(&self) -> bool {
         self.mode == Mode::ProbeBw

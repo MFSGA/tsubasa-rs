@@ -568,6 +568,15 @@ finding stalls and regressions. They do not characterize a physical link.
   24.781 / 21.977 / 17.613 / 15.790 s. All four [MTU tests](hint/mtu.csv)
   settled at 1,273 bytes with ten distinct replies apiece. Reproduce
   the repeated test with `python3 -B interop/discovery.py out.csv dense --repeat 4`.
+- [Send classifications](timing/summary.csv) matched 16,384 classifications,
+  pacing rates and cycle eligibility checks. Earlier 6,027 results differed,
+  including 5,259 gain buckets and 864 path probe flags. All 7,835 delivery
+  samples in the existing feedback check still matched. The [36 transfers](timing/rate.csv)
+  delivered 288 MiB through 31,498 induced drops. Throughput medians
+  in Mbit/s were 56.481 / 57.209 / 57.035 / 57.676 on clear links,
+  37.086 / 36.188 / 34.299 / 31.247 with random loss, and
+  48.841 / 44.915 / 41.315 / 42.587 under FIFO overflow.
+  All [24 interactive transfers](timing/rpc.csv) passed.
 
 ## Migration fixture
 
