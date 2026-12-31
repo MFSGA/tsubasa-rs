@@ -532,6 +532,17 @@ finding stalls and regressions. They do not characterize a physical link.
   [UDP overload](line/load.csv) returned 4,500 of 4,500 payloads per
   pairing. Rust to Rust again timed out on the separate [dense size
   filter](line/dense.csv) at 90 s with 3,985 of 8,766 replies.
+- [Probe completion](probeclock/summary.csv) matched all 24,576 Go
+  decisions after fixing the drain interval, pausing, and the signal to
+  start trying an additional path. 9,074 states previously differed
+  before comparing the new completion time. During [direction swaps](probeclock/flip.csv),
+  the last 1,024 large uploads used the faster path 44.9 / 21.2 / 48.3 /
+  21.3% of the time. For replies this was 90.7 / 93.2 / 84.2 / 100.0%.
+  The [random loss](probeclock/rate.csv) medians were 37.778 / 36.725 /
+  35.699 / 29.870 Mbit/s. The single controller comparison does not
+  predict the multipath split or the resulting throughput.
+  All 12 [alternating outages](probeclock/swap.csv) completed. Median
+  longest gaps were 112.616 / 102.263 / 148.308 / 450.949 ms.
 
 ## Migration fixture
 

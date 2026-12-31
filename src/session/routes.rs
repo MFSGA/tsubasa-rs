@@ -281,6 +281,11 @@ pub struct PathMetrics {
     /// Loss estimate below capacity. None until the first measurement
     /// or an accepted estimate from the previous session.
     pub line_loss: Option<f64>,
+    /// Start of the most recently evaluated full probe that found no
+    /// extra capacity. Compared against the start of a bulk write.
+    pub sought: Option<Instant>,
+    /// Delivery rate ceiling inferred by comparing low and high rates.
+    pub bandwidth_ceiling: Option<f64>,
     /// Application supply is currently limiting delivery measurements.
     pub application_limited: bool,
     /// Estimated scheduling delay to keep in reserve while pacing Streams.
@@ -352,6 +357,8 @@ impl Session {
                 bandwidth: r.path.pacer.as_ref().map_or(0., |p| p.bandwidth()),
                 mss,
                 phase: r.path.pacer.as_ref().map(|p| p.phase()),
+                sought: r.path.pacer.as_ref().and_then(|p| p.sought()),
+                bandwidth_ceiling: r.path.pacer.as_ref().and_then(|p| p.knee()),
                 line_loss: r.path.pacer.as_ref().and_then(|p| p.random_loss()),
                 congestion_window: r.path.pacer.as_ref().map_or(0, |p| p.window()),
                 resume: r

@@ -327,6 +327,17 @@ reports the current below-capacity estimate, including any seed from
 a successful handover. The loss allowance stops when steady traffic
 loses substantially more than that baseline.
 
+### Bandwidth probes
+
+When a rate probe ends, the controller sets the drain gain and its
+duration together. Both stay fixed while delayed feedback determines
+the next gain. A pause for a multipath trial restarts the phase clock.
+`PathMetrics::sought` gives the start time of a full probe that failed
+to increase the delivery rate. A growing, suppressed or application-
+limited probe provides no such evidence. Before opening a trial for a
+long write, Streams waits for a result from that write or an established
+`bandwidth_ceiling` (bytes per second).
+
 ## Path selection
 
 Call `Session::add_path` with a connected socket per extra path. The

@@ -114,6 +114,8 @@ impl Pacer {
             own_loss: path.rates.arrival_loss(),
             filled: self.model.filled(),
             steady: self.model.steady(),
+            sought: self.sought(),
+            capped: self.knee().is_some(),
             min_rtt: self.model.min_rtt(),
             low: path.direction.limits().map_or(0, |v| v.0),
             out: path.direction.mean,
@@ -139,6 +141,12 @@ impl Pacer {
     }
     pub fn status(&self) -> ResumeStatus {
         self.model.resume_status()
+    }
+    pub fn sought(&self) -> Option<Instant> {
+        self.model.sought()
+    }
+    pub fn knee(&self) -> Option<f64> {
+        self.model.knee()
     }
     pub fn phase(&self) -> crate::controller::Mode {
         self.model.phase()

@@ -91,6 +91,10 @@ impl Controller {
             ..Default::default()
         };
     }
+    pub(super) fn full_cycle(&self) -> bool {
+        let h = &self.history;
+        h.slots[h.current as usize % 4].full
+    }
     pub(super) fn cruise(&mut self, elapsed: Duration) {
         let h = &mut self.history;
         h.slots[h.current as usize % 4].cruise += elapsed.as_secs_f64();

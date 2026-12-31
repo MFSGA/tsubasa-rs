@@ -9,7 +9,7 @@ pub(super) struct Trend {
     cut: Option<Instant>,
     mean: Duration,
     dev: Duration,
-    peak: Duration,
+    pub(super) peak: Duration,
     pub(super) queued: bool,
 }
 impl Controller {

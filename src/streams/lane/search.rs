@@ -195,7 +195,6 @@ pub(super) struct Search {
     tracks: [Track; PATHS],
     trial: Option<Trial>,
     long: Option<Instant>,
-    sought: Option<Instant>,
 }
 impl Search {
     pub fn retire(&mut self, id: usize) {
@@ -206,7 +205,6 @@ impl Search {
     }
     pub fn change(&mut self, old: Option<usize>, new: usize) {
         self.trial = None;
-        self.sought = None;
         let helped = std::mem::take(&mut self.tracks[new].helps);
         if let Some(id) = old {
             self.tracks[id].helps = helped;
@@ -260,7 +258,6 @@ impl Search {
         self.listen(views, main);
         if backlog == 0 && !clock.in_flight() {
             self.long = None;
-            self.sought = None;
             self.trial = None;
         }
         let primary = lane(clock, &main);
@@ -319,14 +316,12 @@ impl Search {
             return;
         }
         if self.trial.is_none() && stable {
-            if self.sought.is_none() {
-                self.sought = Some(now);
+            // Only a complete, unsuccessful probe since the long write
+            // began is evidence the main path needs help. A measured rate
+            // ceiling supplies that evidence without another probe.
+            if !main.capped && main.sought <= self.long {
                 self.tracks[main.id].action = Action::Seek;
-            } else if self
-                .sought
-                .is_some_and(|at| now.duration_since(at) > main.budget.trip() * 2)
-                && let Some(p) = choose(false)
-            {
+            } else if let Some(p) = choose(false) {
                 self.trial = Some(Trial::start(p.id, now));
             }
         }
@@ -435,4 +430,27 @@ fn separate_queues_and_shared_delays() {
         *x = -*x;
     }
     assert_eq!(a.correlation(&b, TRIP), (true, false));
+}
+
+#[test]
+fn start_trial_on_a_result_from_this_write_or_a_known_ceiling() {
+    let t = Instant::now();
+    let mut views = [example(0), example(1)];
+    for capped in [false, true] {
+        let mut search = Search::default();
+        let mut clock = Clock::default();
+        views[0].sought = Some(t);
+        views[0].capped = false;
+        search.refresh(&views, views[0], &mut clock, 2, 1_000_000, t);
+        assert_eq!(search.action(0), Action::Seek);
+        let later = t + Duration::from_secs(2);
+        search.refresh(&views, views[0], &mut clock, 2, 1_000_000, later);
+        assert_eq!(search.action(0), Action::Seek);
+        assert!(!search.uses(1));
+        views[0].capped = capped;
+        views[0].sought = (!capped).then_some(t + TRIP);
+        search.refresh(&views, views[0], &mut clock, 2, 1_000_000, later);
+        assert!(search.uses(1));
+        assert!(matches!(search.action(1), Action::Hold(_)));
+    }
 }

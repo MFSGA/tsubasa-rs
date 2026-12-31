@@ -1,6 +1,7 @@
 //! Per-path delivery model. Its clock is passed in by the report consumer.
 mod cycle;
 mod line;
+mod probe;
 mod queue;
 mod resume;
 pub(crate) use cycle::Origin;
@@ -90,6 +91,11 @@ pub(crate) struct Controller {
     probe_queue: Duration,
     gain_delta: f64,
     assess: Option<Instant>,
+    probe_start: Option<Instant>,
+    sought: Option<Instant>,
+    // The down phase keeps the gain and interval established at entry
+    // even when a delayed report changes the size of the next probe.
+    down: Option<(f64, Duration)>,
     probe_from: Option<u64>,
     probe_min: Option<Duration>,
     history: History,
@@ -155,28 +161,6 @@ impl Controller {
     pub fn stood(&self) -> Duration {
         self.last_queue
     }
-    pub fn pause_probe(&mut self, until: Option<Instant>) {
-        self.still = until;
-    }
-    pub fn paused(&self, now: Instant) -> bool {
-        self.still.is_some_and(|until| now < until)
-    }
-    pub fn seek(&mut self, now: Instant, grow: bool) {
-        if grow {
-            if self.bandwidth() == 0. || self.probing_rtt() || self.holding() {
-                return;
-            }
-            if !self.steady() {
-                self.filled = true;
-                self.enter_bw(now);
-            }
-            self.gain_delta = 1.;
-        } else if !self.steady() || self.phase < 2 || self.assess.is_some() {
-            return;
-        }
-        self.fruitless = 0;
-        self.begin_probe(now, self.last_queue);
-    }
     pub fn filled(&self) -> bool {
         self.filled
     }
@@ -219,7 +203,7 @@ impl Controller {
             Mode::Drain if self.line.drained => 0.75,
             Mode::Drain => 1. / START,
             Mode::ProbeBw if !self.skip && self.phase == 0 => 1. + self.gain_delta,
-            Mode::ProbeBw if !self.skip && self.phase == 1 => (1. - self.gain_delta).max(0.25),
+            Mode::ProbeBw if !self.skip && self.phase == 1 => self.down.map_or(0.75, |d| d.0),
             _ => 1.,
         }
     }
@@ -270,62 +254,6 @@ impl Controller {
             self.loss_factor()
         };
         (self.effective_gain() * self.bandwidth() * 0.988 * factor).max(floor)
-    }
-    fn enter_bw(&mut self, now: Instant) {
-        self.mode = Mode::ProbeBw;
-        self.phase = 2 + OsRng.next_u32() as usize % 6;
-        self.since = Some(now);
-        self.assess = None;
-        self.gain_delta = 0.25;
-        self.open_cycle(false);
-    }
-    fn begin_probe(&mut self, now: Instant, queue: Duration) {
-        self.phase = 0;
-        self.since = Some(now);
-        self.open_cycle(true);
-        self.probe_rate = self.bandwidth();
-        self.probe_queue = queue;
-    }
-    fn advance(&mut self, now: Instant, s: &Sample, queue: Duration) {
-        if self.assess.is_some_and(|time| s.sent > time) {
-            self.assess = None;
-            if !self.skip
-                && self.ceiling.is_none()
-                && self.bandwidth() > self.probe_rate * (1. + self.gain_delta / 2.)
-                && queue <= self.probe_queue
-            {
-                self.origin(true);
-                self.gain_delta = (self.gain_delta * 2.).min(START - 1.);
-                self.begin_probe(now, queue);
-                return;
-            }
-            self.gain_delta = 0.25;
-        }
-        let elapsed = now.duration_since(self.since.unwrap());
-        if self.gain() < 1. {
-            let drain = self.min_rtt.mul_f64(self.gain_delta / (1. - self.gain()));
-            if elapsed <= drain && s.inflight as f64 > self.bdp() * self.loss_factor() {
-                return;
-            }
-        } else if elapsed <= self.min_rtt {
-            return;
-        }
-        if self.gain() > 1. {
-            self.assess = Some(now)
-        }
-        if self.gain() == 1. {
-            self.cruise(elapsed);
-        }
-        self.phase = (self.phase + 1) % 8;
-        self.since = Some(now);
-        match self.phase {
-            0 => self.begin_probe(now, queue),
-            2 => {
-                self.drained();
-                self.judge_probe()
-            }
-            _ => {}
-        }
     }
     fn round_start(&mut self, now: Instant, s: &Sample) {
         self.round += 1;
@@ -476,7 +404,11 @@ impl Controller {
                     }
                 }
             }
-            Mode::ProbeBw if self.paused(now) => {}
+            Mode::ProbeBw if self.paused(now) => {
+                self.phase = self.phase.max(2);
+                self.since = Some(now);
+                self.assess = None;
+            }
             Mode::ProbeBw => self.advance(now, &s, self.last_queue),
             Mode::ProbeRtt => {
                 if let Some(round) = self.probe_from {
