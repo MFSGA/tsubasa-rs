@@ -253,12 +253,15 @@ taskset -c 0-3 python3 -B interop/compare_relays.py target/relay-run target/old-
 ```
 
 Adjust the CPU lists and target triple for the host. Each sample starts
-fresh processes, checks 16 warm-up replies, measures 128 serial requests
-and checks the specified bulk count at depth 16 against a separate echo
-process. Any missing or incorrect response fails the run. The two builds
+fresh processes, checks 16 warm-up replies and measures 128 serial
+requests by default. It checks the specified bulk count at depth 16
+against a separate echo process. Any missing or incorrect response
+fails the run. The two builds
 alternate order every round. Omit `--cc --fec --paths 2` to test a
 single path without CC or FEC. Both profiles keep
-authentication enabled and disable client calibration.
+authentication enabled and disable client calibration. Use `--latency-samples 2048`
+for a longer p99 measurement. This changes the number of serial requests
+only. The bulk timer still covers the same number of application bytes.
 
 ## Wire v2 key phases
 
@@ -539,7 +542,7 @@ The regular core suite runs one round of each Go and Rust combination.
   are made. `first_ms` includes a five-byte request after the listener
   opens. Lazy clients can include key derivation there. Preconnected
   clients do this work before the measurement.
-* The timed workload sends 128 serial requests of 128 bytes over each
+* The default workload sends 128 serial requests of 128 bytes over each
   transport. By default TCP bulk uses four simultaneous streams of 2 MiB
   each and UDP bulk uses 1,024 messages of 1,200 bytes at depth 16. Throughput
   counts one direction of checked application data divided by the
@@ -551,7 +554,9 @@ The regular core suite runs one round of each Go and Rust combination.
   overhead affect these measurements. These are loopback results.
 
 For longer runs, `--kib 8192 --udp-count 8192` sends 8 MiB per TCP
-stream and checks 8,192 bulk UDP echoes. Add `--separate-target` to run
+stream and checks 8,192 bulk UDP echoes. With `--latency-samples 2048`,
+each protocol gets 2,048 serial requests per round. The UDP echo count
+includes both serial and bulk responses. Add `--separate-target` to run
 the echo threads in their own interpreter so the load generator and
 echo service do not contend for the same Python interpreter lock. These
 options work with both scripts. Use the same options for all builds

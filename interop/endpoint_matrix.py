@@ -12,7 +12,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-from endpoint_traffic import COUNT, HOST, Traffic, bind_pair, destination, summary
+from endpoint_traffic import COUNT, HOST, SAMPLES, Traffic, bind_pair, destination, summary
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT = ("Go", "Rust", "Mihomo")
@@ -190,7 +190,7 @@ def check_oversize(server, options):
 def run(client, server, options, target):
     for i in range(options.rounds):
         with processes(client, server, options, target) as (app, peer, listener):
-            flow = Traffic(app, target, client not in ("Rust", "Go"))
+            flow = Traffic(app, target, client not in ("Rust", "Go"), options.latency_samples)
             # All processes complete a checked request before CPU and
             # steady-state samples. Some clients derive keys lazily.
             first = flow.prime()
@@ -211,19 +211,25 @@ def write(path, rows):
         output.writerows(rows)
 
 
-def udp_count(value):
+def sample_count(value):
     count = int(value)
     if not 1 <= count <= 65536:
-        raise argparse.ArgumentTypeError("expect 1..65536 UDP messages per round")
+        raise argparse.ArgumentTypeError("expect 1..65536 messages per round")
     return count
+
+
+def traffic_options(parser, udp_default):
+    parser.add_argument("--udp-count", type=sample_count, default=udp_default,
+                        help="checked bulk UDP messages per round (default %(default)s)")
+    parser.add_argument("--latency-samples", type=sample_count, default=SAMPLES,
+                        help="checked serial requests per protocol and round (default %(default)s)")
 
 
 def gateway_options(parser):
     parser.add_argument("--rust-gateway", type=Path, default=ROOT / "target/release/examples/gateway")
     parser.add_argument("--client-cpus", help="optional taskset CPU list for the client")
     parser.add_argument("--server-cpus", help="optional taskset CPU list for the server")
-    parser.add_argument("--udp-count", type=udp_count, default=COUNT,
-                        help="checked bulk UDP messages per round (default %(default)s)")
+    traffic_options(parser, COUNT)
     parser.add_argument("--separate-target", action="store_true",
                         help="run the echo service in a separate Python process")
 

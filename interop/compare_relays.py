@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from itertools import product
 from pathlib import Path
 
-from endpoint_matrix import ROOT, running, udp_count, write
+from endpoint_matrix import ROOT, running, traffic_options, write
 from endpoint_traffic import HOST, Traffic, destination, summary
 from matrix import address, udp
 
@@ -42,7 +42,8 @@ def measure(client, server, directory, target, options):
             port = sock.getsockname()[1]
             sock.close()
             stack.enter_context(running(kind, role, work, cmd, port, password, env, protocol="udp"))
-        return Traffic(app, target, False).udp(options.udp_count, warmup=16)
+        flow = Traffic(app, target, False, options.latency_samples)
+        return flow.udp(options.udp_count, warmup=16)
 
 
 def main():
@@ -51,7 +52,7 @@ def main():
     parser.add_argument("baseline", type=Path, help="directory containing the old relay binaries")
     parser.add_argument("--rust-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--rounds", type=int, default=6)
-    parser.add_argument("--udp-count", type=udp_count, default=16384)
+    traffic_options(parser, 16384)
     parser.add_argument("--client-cpus")
     parser.add_argument("--server-cpus")
     parser.add_argument("--cc", action="store_true")

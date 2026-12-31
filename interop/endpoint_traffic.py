@@ -148,9 +148,18 @@ def mbps(size, elapsed):
     return round(8e-6 * size / elapsed, 3)
 
 
+def serial_payloads(count):
+    # Preserve the original 128 samples. Longer runs need two bytes so
+    # a delayed reply cannot pass validation after a sequence wrap.
+    width = 1 if count <= 256 else 2
+    for index in range(count):
+        yield index.to_bytes(width, "big") * (128 // width)
+
+
 class Traffic:
-    def __init__(self, port, target, via_socks):
+    def __init__(self, port, target, via_socks, latency_samples=SAMPLES):
         self.port, self.target, self.via_socks = port, target, via_socks
+        self.latency_samples = latency_samples
 
     def connection(self):
         sock = socket.create_connection((HOST, self.port), timeout=TIMEOUT)
@@ -176,8 +185,7 @@ class Traffic:
         with ExitStack() as stack:
             sock = self.connect(stack)
             samples = []
-            for i in range(SAMPLES):
-                payload = bytes([i]) * 128
+            for payload in serial_payloads(self.latency_samples):
                 t = perf_counter()
                 sock.sendall(payload)
                 reply = exact(sock, 128)
@@ -219,8 +227,7 @@ class Traffic:
                 if sock.recv(65536) != header + payload.translate(FLIP):
                     raise ValueError(f"warm-up UDP response {i}")
             samples = []
-            for i in range(SAMPLES):
-                payload = bytes([i]) * 128
+            for i, payload in enumerate(serial_payloads(self.latency_samples)):
                 t = perf_counter()
                 sock.send(header + payload)
                 response = sock.recv(65536)
@@ -242,7 +249,7 @@ class Traffic:
                     raise ValueError(f"bulk UDP response {idx}")
                 pending.remove(idx)
             elapsed = perf_counter() - start
-        return {**percentiles("udp", samples), "udp_echoes": count + SAMPLES,
+        return {**percentiles("udp", samples), "udp_echoes": count + len(samples),
                 "udp_mbps": mbps(count * 1200, elapsed)}
 
 
