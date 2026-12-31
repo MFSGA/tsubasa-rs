@@ -133,6 +133,17 @@ finding stalls and regressions. They do not characterize a physical link.
   seconds, returning 3,970/8,738 and 3,975/8,740 search messages.
   All configured-profile and upper-bound-only cases passed. The same
   classifier can see different evidence when report timing differs.
+- [Report requests](reports/summary.csv) matched 120 Go retry times
+  and 441 report thresholds. The [same dense case](reports/dense.csv)
+  now took 18.023, 18.913, 17.600 and 15.790 seconds. All 204 subsequent
+  echoes passed. Ordinary and combined surveys passed as well. A change
+  to report timing alters the lengths and counts in each interval. This
+  does not guarantee detection on arbitrary traffic. Under permanent
+  interruption one Rust → Go trial took 68.335 ms to see a reply on
+  the surviving path. In [ten skewed trials](reports/skew-repeat.csv)
+  Rust → Go chose the lower-delay path for the majority of traffic in
+  five uploads and eight downloads. Rust → Rust did so in all ten. Go →
+  Rust clean short throughput was 115.794 Mbit/s vs 170.196 for Go → Go.
 
 ## Migration fixture
 

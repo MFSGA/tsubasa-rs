@@ -1,5 +1,6 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod brief;
+mod every;
 mod migration;
 mod stream;
 pub use migration::StreamPeer;
@@ -172,6 +173,7 @@ fn session(
         long_confirmed: false,
         started: Instant::now(),
         every: None,
+        reports: Default::default(),
         seen: Default::default(),
         chain,
         upgraded: false,
@@ -342,6 +344,7 @@ pub struct Session {
     caps: u64,
     started: Instant,
     every: Option<(u16, std::time::Duration)>,
+    reports: every::Request,
     seen: std::collections::BTreeMap<u8, u16>,
     brief: brief::Clock,
     highest_seq: u64,
@@ -379,6 +382,7 @@ impl Session {
             .entries
             .iter()
             .filter_map(|r| r.path.pacer.as_ref()?.pending())
+            .chain(self.reports.deadline())
             .chain(self.migration.deadline())
             .chain(self.link.deadline())
             .chain(self.reach_deadline())
@@ -386,6 +390,9 @@ impl Session {
             .min()
     }
     pub fn enable_cc(&mut self) {
+        // A Streams connection also solicits counters alongside its TALLY.
+        self.reports
+            .arm(true, !self.streams_available(), Instant::now());
         for r in &mut self.routes.entries {
             r.path.pacer.get_or_insert_with(Default::default);
         }
@@ -407,6 +414,7 @@ impl Session {
         }
         self.send_move(sock, peer)?;
         self.flush_link(sock, peer)?;
+        self.send_request(sock, peer)?;
         self.probe_paths(sock, peer)?;
         for id in 0..self.routes.entries.len() {
             while let Some((seq, data)) = self.routes.entries[id]
@@ -614,6 +622,7 @@ impl Session {
         for field in &packet.fields {
             let now = Instant::now();
             self.link.field(field, &mut self.seen);
+            self.reports.observe(field);
             self.migration.observe(field, &mut self.seen);
             if !self.initiator {
                 self.routes.carry_field(field, &mut self.seen);
@@ -679,10 +688,7 @@ impl Session {
                 && self.every.is_some_and(|(_, period)| {
                     !period.is_zero()
                         && s.told.is_none_or(|(at, bytes)| {
-                            let since = at.elapsed();
-                            since >= period
-                                && (s.bytes - bytes >= 3200
-                                    || since >= std::time::Duration::from_millis(250))
+                            every::Request::worth(at.elapsed(), period, s.bytes - bytes)
                         })
                 });
         s.closed |= matches!(

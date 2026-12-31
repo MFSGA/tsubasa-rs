@@ -195,3 +195,9 @@ In `flush_stream`, controls remain eligible for RTT reports, but only data
 and repairs use the path's byte window. An ACK received over another path
 can advance the stream without releasing that window. The session frees
 bytes from the tunnel delivery counters of the path that carried them.
+The sender negotiates a 20 ms reporting interval for measured packet
+traffic and 250 ms for path selection and Streams. Streams also attach
+delivery counters to their own reports. A declaration can use space in
+a data packet if the size profile allows it. Otherwise a standalone
+declaration is due after 5 ms. Hosts should call both `Session::answer`
+and `Session::flush` even when the application is waiting for a reply.

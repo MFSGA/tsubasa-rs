@@ -350,7 +350,9 @@ impl Session {
         Ok(())
     }
     pub fn add_path(&mut self, socket: &UdpSocket) -> R<()> {
-        self.routes.add(socket)
+        self.routes.add(socket)?;
+        self.reports.arm(true, false, Instant::now());
+        Ok(())
     }
     pub(super) fn probe_paths(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
         if self.routes.entries.len() == 1 {
@@ -393,8 +395,13 @@ impl Session {
         if matches!(frame[0], 8 | 22 | 24) {
             self.shape_repair(&mut frame);
         }
+        if carries {
+            self.ask_on_data(id, &mut frame, Instant::now());
+        }
         let r = &mut self.routes.entries[id];
-        r.path.mark(&mut frame);
+        if !self.reports.confirmed() || frame[0] & 0x40 != 0 {
+            r.path.mark(&mut frame);
+        }
         let (wire, ctr) = self.tx.seal_counted(id, &frame).map_err(|_| "seal")?;
         let size = wire.len() as u16;
         let send = if let Some(wire_path) = &r.socket {

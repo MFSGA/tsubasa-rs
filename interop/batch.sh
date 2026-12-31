@@ -28,4 +28,5 @@ for c,s in measure.PAIRS:
 python3 interop/profiles.py "$out/profiles.csv"
 python3 interop/link_checks.py mtu "$out/mtu.csv"
 python3 interop/discovery.py "$out/discovery.csv"
+python3 interop/discovery.py "$out/dense.csv" dense
 python3 interop/batch.py "$out"

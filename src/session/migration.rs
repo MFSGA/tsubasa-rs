@@ -302,6 +302,52 @@ mod tests {
     }
 
     #[test]
+    fn frequency_declaration_respects_profile_and_existing_fields() {
+        let (mut client, _) = pair();
+        client
+            .configure_profile(
+                Sizes {
+                    low: 393,
+                    high: 536,
+                    largest: 1273,
+                },
+                true,
+            )
+            .unwrap();
+        client.enable_cc();
+        let now = Instant::now();
+        // Appending ten bytes here would enter the forbidden interval.
+        let mut blocked = vec![20; 390 - client.overhead()];
+        client.ask_on_data(0, &mut blocked, now);
+        assert_eq!(blocked.len() + client.overhead(), 390);
+        let mut full = vec![20; 1273 - client.overhead()];
+        client.ask_on_data(0, &mut full, now);
+        assert_eq!(full.len() + client.overhead(), 1273);
+        let value = [17, 0, 1];
+        let mut old = encode(&Packet {
+            frame: Frame::Data {
+                seq: 12,
+                payload: b"sample",
+            },
+            fields: vec![crate::Field {
+                tag: 2,
+                value: &value,
+            }],
+            report_requested: false,
+        })
+        .unwrap();
+        client.ask_on_data(0, &mut old, now);
+        let parsed = decode(&old).unwrap();
+        assert_eq!(parsed.fields.len(), 2);
+        assert_eq!(parsed.fields[0].value, value);
+        assert_eq!(parsed.fields[1].tag, 0x17);
+        assert_eq!(&parsed.fields[1].value[2..], &250000_u32.to_be_bytes());
+        let before = old.clone();
+        client.ask_on_data(0, &mut old, now);
+        assert_eq!(before, old);
+    }
+
+    #[test]
     fn do_not_abandon_current_streams_on_incompatible_replacement() {
         let (a, b) = pair();
         let old = a.id();

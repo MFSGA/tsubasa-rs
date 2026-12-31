@@ -321,6 +321,7 @@ impl Session {
         }
         self.link.configured = max;
         let now = Instant::now();
+        self.reports.arm(self.initiator, false, now);
         self.link.enabled = calibrate;
         self.link.ready = None;
         self.link.retry = RETRY;

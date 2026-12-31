@@ -96,6 +96,20 @@ def summarize(root):
                       and min(int(a["padded_up"]), int(a["padded_down"])) >= 12
                       and int(a["max_down"]) == (1273 if case == "combined" else 1452), a)
                 row.append(float(a["detect_s"]))
+    if (root / "dense.csv").exists():
+        with (root / "dense.csv").open() as f:
+            dense = list(csv.DictReader(f))
+        check(len(dense) == 4, "missing dense survey")
+        for row in rows:
+            matches = [a for a in dense if [a["client"], a["server"]] == row[:2]]
+            check(len(matches) == 1 and matches[0]["case"] == "dense", matches)
+            a = matches[0]
+            if a["detect_s"]:
+                check(a["verified"] == "51" and a["verify_drops"] == "0", a)
+                row.append(float(a["detect_s"]))
+            else:
+                check(a["verified"] == "0", a)
+                row.append("timeout")
     with (root / "udp.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow("client server run ping_echoes bulk_echoes p50_ms p95_ms bulk_mbps".split())
@@ -109,6 +123,8 @@ def summarize(root):
             columns += " dual_mbps dual_skew_mbps dual_cut_mbps"
         if (root / "discovery.csv").exists():
             columns += " band_s combined_s"
+        if (root / "dense.csv").exists():
+            columns += " dense_s"
         w.writerow(columns.split())
         w.writerows(rows)
     for row in rows:

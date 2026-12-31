@@ -439,7 +439,13 @@ drop count includes probes. Each pair then checks 51 fresh echoes
 and checking the observed ceiling. The verification clock reports total
 elapsed seconds from launch. Cases run concurrently across pairings.
 
-The optional `dense` argument replaces the two 410-byte payloads per group
+The batch also runs `discovery.py` separately with the `dense` argument. This replaces the two 410-byte payloads per group
 with six. It is a separate diagnostic. An empty detection time with zero
 verified echoes means the app failed to receive eight such payloads in 90
 seconds. If the calibration completed, the same verification applies.
+
+`./interop/compare-every.sh` checks 120 retransmission delays for
+unconfirmed report requests and 441 combinations of elapsed time,
+requested interval and received bytes. An additional integration test
+checks coalescing with an existing field and a profile that makes a
+combined datagram too large or an unusable length.
