@@ -227,7 +227,11 @@ pub fn dial_with_policy(sock: &UdpSocket, psk: &[u8; 32], pq: bool) -> R<Session
                     for attempt in pending.iter().rev() {
                         if let Ok(mut session) = attempt.finish(&buf[..n], psk) {
                             if pq {
+                                let before = Instant::now();
                                 session.exchange_kem(sock)?;
+                                session
+                                    .routes
+                                    .seed(session.routes.handshake.min(before.elapsed()));
                             }
                             return Ok(session);
                         }
@@ -244,6 +248,7 @@ pub fn dial_with_policy(sock: &UdpSocket, psk: &[u8; 32], pq: bool) -> R<Session
 }
 
 struct Attempt {
+    sent: Instant,
     pq: bool,
     secret: StaticSecret,
     public: [u8; 32],
@@ -275,10 +280,17 @@ impl Attempt {
                 )
                 .map_err(|_| "hello")?,
         );
+        let sent = Instant::now();
         sock.send(&hello)?;
-        Ok(Self { secret, public, pq })
+        Ok(Self {
+            secret,
+            public,
+            pq,
+            sent,
+        })
     }
     fn finish(&self, buf: &[u8], psk: &[u8; 32]) -> R<Session> {
+        let trip = self.sent.elapsed();
         let n = buf.len();
         let public = self.public;
         let secret = &self.secret;
@@ -315,14 +327,22 @@ impl Attempt {
         if !shared.was_contributory() {
             return Err("invalid public key".into());
         }
-        session(
+        let mut s = session(
             psk,
             shared,
             transcript,
             sid,
             true,
             peer.capabilities & (COMMON | u64::from(self.pq)),
-        )
+        )?;
+        if self.pq {
+            // The second exchange may complete sooner. Seed the estimator
+            // once after both phases, with the shorter observed round trip.
+            s.routes.handshake = trip;
+        } else {
+            s.routes.seed(trip);
+        }
+        Ok(s)
     }
 }
 #[derive(Default)]
@@ -605,6 +625,9 @@ impl Session {
             return Ok(vec![]);
         }
         let (bytes, ctr) = self.rx.open_counted(wire).map_err(|_| "open")?;
+        if !self.initiator && self.routes.handshake.is_zero() {
+            self.routes.seed(self.started.elapsed());
+        }
         self.retry_keys = None;
         if self.chain.is_some() {
             self.respond_kem(&bytes)?;

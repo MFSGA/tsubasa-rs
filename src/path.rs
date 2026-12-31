@@ -21,6 +21,7 @@ pub(crate) struct Path {
     asked: Option<Instant>,
     long: VecDeque<u64>,
     pub srtt: Duration,
+    seeded: bool,
     pub variance: Duration,
     pub pacer: Option<crate::pacing::Pacer>,
     pub minimum: Duration,
@@ -36,6 +37,15 @@ pub(crate) struct Path {
     pub last_answer: Option<Instant>,
 }
 impl Path {
+    // A handshake is a starting clock only. Do not let it bias the
+    // propagation minimum or smooth the first delivery observation.
+    pub fn seed(&mut self, trip: Duration) {
+        if self.srtt.is_zero() && !trip.is_zero() {
+            self.srtt = trip;
+            self.variance = trip / 2;
+            self.seeded = true;
+        }
+    }
     pub fn mark(&mut self, frame: &mut [u8]) {
         if frame[0] & 0x40 != 0
             || matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 15 | 19..=24)
@@ -133,18 +143,12 @@ impl Path {
         let (_, at, tag, size) = self.sent[index];
         let receive = u64::from_be_bytes(v[25..33].try_into().unwrap());
         let difference = i128::from(receive) * 1000 - at.duration_since(epoch).as_nanos() as i128;
-        self.direction.sample(
-            now,
-            self.last_answer,
-            self.srtt,
-            difference.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-        );
-        self.last_answer = Some(now);
         let sample = now
             .duration_since(at)
             .saturating_sub(Duration::from_micros(hold.into()))
             .max(Duration::from_micros(1));
-        if self.srtt.is_zero() {
+        if self.srtt.is_zero() || self.seeded {
+            self.seeded = false;
             self.srtt = sample;
             self.minimum = sample;
             self.variance = sample / 2;
@@ -153,6 +157,13 @@ impl Path {
             self.variance = (self.variance * 3 + self.srtt.abs_diff(sample)) / 4;
             self.srtt = (self.srtt * 7 + sample) / 8;
         }
+        self.direction.sample(
+            now,
+            self.last_answer,
+            self.srtt,
+            difference.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+        );
+        self.last_answer = Some(now);
         let mut signal = Signal::default();
         let mut share = None;
         let mark = Report {
@@ -275,4 +286,46 @@ fn known_oversize_loss_and_extra_deliveries_are_not_congestion() {
     send(&mut p, 7, 1000, 0, 0);
     send(&mut p, 8, 1000, 1, 1000);
     assert!(p.stream_loss.share > 0.);
+}
+
+#[test]
+fn rtt_trace() {
+    for delay in [0, 50, 500, 1000, 5000, 25000, 300000, 1500000] {
+        let start = Instant::now();
+        let mut p = Path::default();
+        p.seed(Duration::from_micros(delay));
+        let rate = crate::controller::Controller::default().rate(p.srtt);
+        println!(
+            "seed {delay} {} {} {} {rate:.3}",
+            p.srtt.as_nanos(),
+            p.variance.as_nanos(),
+            p.minimum.as_nanos()
+        );
+        let mut now = start + Duration::from_secs(1);
+        for n in 1_u64..=128 {
+            if n % 31 == 0 {
+                now += Duration::from_secs(3)
+            }
+            now += Duration::from_micros(1300 + n * 5);
+            let tx = now - Duration::from_micros(40000 + n * 47 % 10300);
+            let recv = tx.duration_since(start).as_micros() as u64 + n * 331 % 12000 - 5000;
+            p.sent.push_back((n, tx, Default::default(), 1200));
+            let mut v = [0; 37];
+            for (i, x) in [n, n, 1200 * n, recv].into_iter().enumerate() {
+                v[i * 8 + 1..i * 8 + 9].copy_from_slice(&x.to_be_bytes());
+            }
+            v[33..].copy_from_slice(&((n * 199 % 32000) as u32).to_be_bytes());
+            p.report(&v, now, start);
+            if n % 13 == 0 {
+                p.seed(Duration::from_millis(350));
+            }
+            println!(
+                "measured {delay} {n} {} {} {} {}",
+                p.srtt.as_nanos(),
+                p.variance.as_nanos(),
+                p.direction.mean,
+                p.direction.limits().unwrap().0
+            );
+        }
+    }
 }

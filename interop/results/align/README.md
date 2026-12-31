@@ -176,6 +176,15 @@ finding stalls and regressions. They do not characterize a physical link.
   27.695, 27.725, 26.638 and 26.538 ms. All 12 Rust-client measurements
   had 15 completed short-write samples by EOF. The hard cut still had a
   median maximum read gap of 189.744 ms for Rust → Rust.
+- [Initial RTT](initial/summary.csv) matched 8 handshake seeds and
+  1,024 updates of SRTT, variation and one-way timing, including idle
+  gaps. In [80 extra trials](initial/requests-repeat.csv), clean first
+  requests took 12.594, 12.4365, 12.189 and 12.0275 ms (median of ten).
+  All 40 Rust-client trials learned 16 samples by EOF. Each direction
+  delivered 3,456 UDP echoes. [Hard cuts](initial/pressure.csv) still
+  produced median maximum read gaps of 26.837, 128.883, 28.671 and
+  158.441 ms. In the [asymmetric rerun](initial/skew-repeat.csv),
+  Rust → Go favored the fast path in 7/10 uploads and 8/10 downloads.
 
 ## Migration fixture
 

@@ -305,6 +305,38 @@ mod tests {
     }
 
     #[test]
+    fn first_round_trip_is_a_hint_until_delivery_is_measured() {
+        let (mut c, mut s) = pair();
+        let trip = c.handshake_rtt().unwrap();
+        assert!(trip > Duration::ZERO);
+        assert_eq!(c.paths().next().unwrap().srtt, trip);
+        assert_eq!(c.paths().next().unwrap().rtt_variance, trip / 2);
+        assert!(c.routes.entries[0].path.minimum.is_zero());
+        let spare = UdpSocket::bind("127.0.0.1:0").unwrap();
+        spare.connect("127.0.0.1:4567").unwrap();
+        c.add_path(&spare).unwrap();
+        assert!(c.paths().all(|p| p.srtt == trip));
+        assert!(s.handshake_rtt().is_none());
+        let frame = encode(&Packet {
+            frame: Frame::Data {
+                seq: 1,
+                payload: b"one",
+            },
+            fields: vec![],
+            report_requested: false,
+        })
+        .unwrap();
+        let first = c.tx.seal(&frame).unwrap();
+        s.receive(&first).unwrap();
+        let responder = s.handshake_rtt().unwrap();
+        assert!(!responder.is_zero());
+        assert_eq!(s.paths().next().unwrap().srtt, responder);
+        let second = c.tx.seal(&frame).unwrap();
+        s.receive(&second).unwrap();
+        assert_eq!(s.handshake_rtt(), Some(responder));
+    }
+
+    #[test]
     fn frequency_declaration_respects_profile_and_existing_fields() {
         let (mut client, _) = pair();
         client

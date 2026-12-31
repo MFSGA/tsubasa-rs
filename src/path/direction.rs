@@ -31,8 +31,8 @@ impl Direction {
         };
         let window = (srtt * 8).max(Duration::from_secs(1));
         let (at, range) = self.current.get_or_insert((now, sample));
-        if now.duration_since(*at) >= window {
-            self.prior = (now.duration_since(*at) < 2 * window).then_some(*range);
+        if now.duration_since(*at) > window {
+            self.prior = Some(*range);
             *range = sample;
             *at = now;
         }
@@ -40,7 +40,9 @@ impl Direction {
         let weight = previous.filter(|_| !srtt.is_zero()).map_or(1., |t| {
             (8. * now.duration_since(t).as_secs_f64() / srtt.as_secs_f64()).clamp(0.25, 1.)
         });
-        self.mean = (self.mean as f64 + weight * (value as f64 - self.mean as f64)) as i64;
+        let change = i128::from(value) - i128::from(self.mean);
+        self.mean = (i128::from(self.mean) + (weight * change as f64) as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
     }
     pub fn limits(&self) -> Option<(i64, i64)> {
         let current = self.current?.1;
@@ -57,8 +59,10 @@ fn signed_offsets_move_with_the_path() {
         d.sample(start + Duration::from_millis(ms), None, trip, sample);
     }
     assert_eq!(d.limits(), Some((-50000, -20000)));
-    d.sample(start + Duration::from_millis(2050), None, trip, -20000);
+    d.sample(start + Duration::from_millis(2051), None, trip, -20000);
     assert_eq!(d.limits(), Some((-20000, -20000)));
     d.sample(start + Duration::from_secs(5), None, trip, 60000);
+    assert_eq!(d.limits(), Some((-20000, 60000)));
+    d.sample(start + Duration::from_secs(7), None, trip, 60000);
     assert_eq!(d.limits(), Some((60000, 60000)));
 }

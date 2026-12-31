@@ -86,6 +86,7 @@ pub(super) struct Routes {
     turn: usize,
     steady: usize,
     epoch: Instant,
+    pub(super) handshake: Duration,
     evaluated: Option<Instant>,
     carry: usize,
     peer_limit: Option<(u16, usize)>,
@@ -106,6 +107,7 @@ impl Default for Routes {
             turn: 0,
             steady: 0,
             epoch: Instant::now(),
+            handshake: Duration::ZERO,
             evaluated: None,
             carry: 0,
             peer_limit: None,
@@ -118,6 +120,12 @@ impl Default for Routes {
     }
 }
 impl Routes {
+    pub(super) fn seed(&mut self, trip: Duration) {
+        self.handshake = trip.min(Duration::from_secs(60));
+        for route in &mut self.entries {
+            route.path.seed(self.handshake)
+        }
+    }
     // The client repeats CARRY behind data until it is acknowledged.
     // A single-port server uses its limit only with the Few bit set.
     pub(super) fn carry_field(
@@ -202,6 +210,7 @@ impl Routes {
         if self.entries[0].path.pacer.is_some() {
             route.path.pacer = Some(Default::default());
         }
+        route.path.seed(self.handshake);
         self.entries.push(route);
         Ok(())
     }
@@ -228,6 +237,9 @@ impl Routes {
                 }
                 if cc {
                     r.path.pacer.get_or_insert_with(Default::default);
+                }
+                if r.peer.is_none() {
+                    r.path.seed(self.handshake);
                 }
                 r.peer = Some(addr);
                 r.open = true;
@@ -307,6 +319,11 @@ pub struct PathMetrics {
     pub received_bytes: u64,
 }
 impl Session {
+    /// Initial pacing hint, distinct from the measured delivery RTT.
+    /// Responders need to hear the first authenticated packet.
+    pub fn handshake_rtt(&self) -> Option<Duration> {
+        (!self.routes.handshake.is_zero()).then_some(self.routes.handshake)
+    }
     /// Snapshot for the embedding application's own diagnostics.
     pub fn paths(&self) -> impl Iterator<Item = PathMetrics> + '_ {
         let now = Instant::now();
@@ -495,14 +512,20 @@ mod tests {
         let a = "127.0.0.1:4001".parse().unwrap();
         let b = "127.0.0.1:4002".parse().unwrap();
         let mut routes = Routes::default();
+        let trip = Duration::from_millis(43);
+        routes.seed(trip);
         routes.learn(2, Some(a), 4).unwrap();
+        assert_eq!(routes.entries[2].path.srtt, trip);
+        routes.entries[2].path.srtt = trip * 2;
         assert!(!routes.entries[1].open);
         routes.entries[2].stats.packets = 1;
         routes.entries[2].stats.highest = 4;
         routes.learn(2, Some(b), 3).unwrap();
         assert_eq!(routes.entries[2].peer, Some(a));
+        assert_eq!(routes.entries[2].path.srtt, trip * 2);
         routes.learn(2, Some(b), 5).unwrap();
         assert_eq!(routes.entries[2].peer, Some(b));
+        assert_eq!(routes.entries[2].path.srtt, trip);
     }
 }
 

@@ -151,6 +151,12 @@ samples on each path. Growth, losses and extra forward queueing affect
 the next burst. Use `Connection::burst_estimate(path)` to inspect the
 rate and probe interval. Sustained transfers follow congestion control.
 
+A measured handshake supplies an initial round trip for pacing and
+recovery. Inspect it with `Session::handshake_rtt`. The first delivery
+report replaces the estimate and starts the minimum. Later reports
+smooth RTT and variation and update relative one-way delay on the
+same clock as the path selector.
+
 A host that owns its own delivery estimator can call `set_send_budget`.
 Without an estimator, standalone connections use immediate reports, a
 32-packet flight limit and timer-based packet retries.

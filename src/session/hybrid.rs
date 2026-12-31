@@ -445,6 +445,7 @@ fn flight(sock: &UdpSocket, psk: &[u8; 32], extra: u64, n: usize, end: Instant) 
     let mut identity = None;
     let mut wire = [0; 601];
     let mut index = 0;
+    let sent = Instant::now();
     while Instant::now() < end && index < 256 {
         let until = end.min(Instant::now() + Duration::from_millis(250));
         let count = if index == 0 { 2 * n + 3 } else { n };
@@ -485,6 +486,7 @@ fn flight(sock: &UdpSocket, psk: &[u8; 32], extra: u64, n: usize, end: Instant) 
             let Some(bytes) = incoming.assemble(p, CT)? else {
                 continue;
             };
+            let trip = sent.elapsed();
             let ct = Ciphertext::try_from(bytes.as_slice()).map_err(|_| "ciphertext length")?;
             let shared = dk.decapsulate(&ct);
             let dh = secret.diffie_hellman(&PublicKey::from(server));
@@ -493,6 +495,7 @@ fn flight(sock: &UdpSocket, psk: &[u8; 32], extra: u64, n: usize, end: Instant) 
             }
             let mut s = session(psk, dh, transcript, sid, true, caps)?;
             s.upgrade(&shared, &public, &ct, true, true)?;
+            s.routes.seed(trip);
             return Ok(s);
         }
     }
