@@ -85,6 +85,11 @@ delivers targets to the embedding application's routing policy. No target
 is dialed automatically. A target received over the network needs the same
 authorization checks as any other proxy request.
 
+Use `Connection::open_last` for background transfers. A peer with CapLast
+also schedules that stream behind ordinary traffic on the return path.
+When driving a raw connection, call `Session::update_stream` first.
+`StreamPeer` applies negotiated capabilities during setup and migration.
+
 For negotiated LINE reports, `Session::peer_line()` returns the last
 downlink estimate, including aggregate capacity when present. Call
 `HybridCache::observe` before replacing a client session. A cache belongs

@@ -173,7 +173,11 @@ func main() {
 				}
 				return
 			}
-			st, e := c.OpenStream("echo.test:7")
+			open := c.OpenStream
+			if j == 3 && os.Getenv("TSUBASA_TEST_LAST") != "" {
+				open = c.Last().(interface{ OpenStream(string) (net.Conn, error) }).OpenStream
+			}
+			st, e := open("echo.test:7")
 			check(e)
 			defer st.Close()
 			data := make([]byte, 65536)

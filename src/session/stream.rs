@@ -116,6 +116,7 @@ impl Session {
     /// Refresh delivery estimates on the steady path. Use flush_stream for
     /// path-aware scheduling when multiple sockets are available.
     pub fn update_stream(&mut self, conn: &mut crate::streams::Connection) -> R<()> {
+        conn.negotiated_last(self.caps & LAST != 0);
         let overhead = self.stream_overhead(conn.token());
         conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
         let id = self.routes.steady();
@@ -154,6 +155,7 @@ impl Session {
         peer: SocketAddr,
         conn: &mut crate::streams::Connection,
     ) -> R<usize> {
+        conn.negotiated_last(self.caps & LAST != 0);
         let mut count = 0;
         if self.routes.entries[0].path.pacer.is_none() {
             self.update_stream(conn)?;

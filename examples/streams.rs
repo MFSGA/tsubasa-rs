@@ -79,11 +79,16 @@ fn main() -> R<()> {
         assert_eq!(session.separate_datagrams(), packets);
     }
     let mut contents = BTreeMap::<u64, Vec<u8>>::new();
+    let test_last = std::env::var_os("TSUBASA_TEST_LAST").is_some();
+    let mut backgrounds = 0;
     let mut conn = None;
     let mut done = 0;
     let start = Instant::now();
     if client {
         let mut c = Connection::new(0x13572468, true);
+        if test_last {
+            session.update_stream(&mut c)?;
+        }
         for j in 0..if mixed { 8 } else { 4 } {
             if mode.is_some() && (!mixed || j >= 4) {
                 let j = j % 4;
@@ -95,7 +100,11 @@ fn main() -> R<()> {
                 }
                 continue;
             }
-            let id = c.open("echo.test:7")?;
+            let id = if test_last && j == 3 {
+                c.open_last("echo.test:7")?
+            } else {
+                c.open("echo.test:7")?
+            };
             contents.insert(id, vec![]);
             assert_eq!(c.write(id, &pattern(j))?, SIZE);
             c.finish(id)?;
@@ -139,7 +148,11 @@ fn main() -> R<()> {
                         }
                     }
                     Event::Opened { id, target } if !client && target == "echo.test:7" => {
+                        backgrounds += usize::from(c.is_last(id));
                         contents.insert(id, vec![]);
+                        if test_last && contents.len() + done == 4 {
+                            assert_eq!(backgrounds, 1);
+                        }
                     }
                     Event::Data { id, bytes } => {
                         contents.get_mut(&id).ok_or("unopened")?.extend(bytes)

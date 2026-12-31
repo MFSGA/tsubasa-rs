@@ -208,6 +208,7 @@ impl<K: Eq> StreamPeer<K> {
         if lost {
             self.connection.transport_lost();
         }
+        self.connection.negotiated_last(next.caps & LAST != 0);
         self.connection.moved(now);
         let retired = std::mem::replace(&mut self.live, next);
         self.retired.push_back((now + GRACE, retired));

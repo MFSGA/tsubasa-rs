@@ -14,7 +14,7 @@ use std::{
 
 const KEY: usize = 1184;
 const CT: usize = 1088;
-const STREAM_FEATURES: u64 = STREAM | carried::CAP;
+const STREAM_FEATURES: u64 = STREAM | carried::CAP | LAST;
 const ALONG: u64 = 1 << 17;
 
 // §5.11 generation zero, followed by the §3.7 coefficient stream.

@@ -97,3 +97,24 @@ Run `python3 -B interop/lanes.py out.csv 3 clear line downlink` and
 1,024 Go encodings. Unit tests check IP binding, expiry, confirmation and
 version wrap. The throughput trials use fresh clients and do not measure
 warm starts.
+
+## Background streams
+
+In addition to the [usual matrix](last/summary.csv),
+`TSUBASA_TEST_LAST=1 python3 -B interop/streams.py out.csv` uses one
+background transfer and three ordinary transfers. All 24 trials returned
+every byte and reached EOF. The Rust receiver checked that exactly one
+stream carried the priority flag. Both servers checked the target. Unit
+tests also exercise the fallback for peers without CapLast, the 15-packet
+budget and preemption by an interactive stream.
+
+| Client → server | Clean Mbit/s | With loss Mbit/s |
+|---|---:|---:|
+| Go → Go | 244.794 | 129.390 |
+| Rust → Go | 307.140 | 191.486 |
+| Go → Rust | 260.128 | 192.735 |
+| Rust → Rust | 362.453 | 349.700 |
+
+These [samples](last/priority.csv) measure aggregate throughput. They do
+not measure per-flow fairness. Rust → Rust UDP returned to 432.280 Mbit/s.
+Short Go → Rust transfers in the ordinary matrix still show high variance.

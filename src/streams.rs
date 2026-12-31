@@ -44,7 +44,9 @@ pub enum Event {
     Reset { id: u64, code: u8 },
     Closed,
 }
+const LAST_PREFIX: &str = "last/";
 struct Stream {
+    last: bool,
     opened: bool,
     sending: u64,
     lately: u64,
@@ -63,6 +65,7 @@ impl Stream {
     fn new(opened: bool, limit: u64) -> Self {
         Self {
             opened,
+            last: false,
             sending: 0,
             lately: 0,
             answered: 0,
@@ -175,6 +178,8 @@ struct Sent {
 
 /// A transport-independent stream connection. The initiator selects the token.
 pub struct Connection {
+    peer_last: bool,
+    since_last: usize,
     token: u32,
     next_id: u64,
     streams: BTreeMap<u64, Stream>,
@@ -222,6 +227,8 @@ impl Connection {
     pub fn new(token: u32, initiator: bool) -> Self {
         Self {
             token,
+            peer_last: false,
+            since_last: 0,
             next_id: if initiator { 1 } else { 2 },
             streams: BTreeMap::new(),
             events: VecDeque::new(),
@@ -391,21 +398,47 @@ impl Connection {
         }
         self.rto = (rtt.saturating_mul(3)).clamp(Duration::from_millis(40), Duration::from_secs(3));
     }
+    pub(crate) fn negotiated_last(&mut self, enabled: bool) {
+        self.peer_last = enabled;
+    }
     pub fn open(&mut self, target: &str) -> R<u64> {
+        self.open_stream(target, false)
+    }
+    /// Queue a background stream. A peer advertising CapLast will also
+    /// give replies lower priority. Call Session::update_stream before
+    /// opening it when driving a Connection without StreamPeer.
+    pub fn open_last(&mut self, target: &str) -> R<u64> {
+        self.open_stream(target, true)
+    }
+    /// Whether outgoing data on this stream yields to ordinary streams.
+    pub fn is_last(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|s| s.last)
+    }
+    fn open_stream(&mut self, target: &str, last: bool) -> R<u64> {
         if self.closed
             || self.frames >= MAX_PACKETS
             || target.is_empty()
             || target.len() > 255
+            || (last && target.len() > 255 - LAST_PREFIX.len())
             || self.streams.len() >= MAX_STREAMS
         {
             return Err("invalid target or stream limit".into());
         }
         let id = self.next_id;
         self.next_id += 2;
-        self.streams.insert(id, Stream::new(true, self.initial));
-        let mut frame = vec![5];
+        let mut s = Stream::new(true, self.initial);
+        s.last = last;
+        self.streams.insert(id, s);
+        let prefix = if last && self.peer_last {
+            LAST_PREFIX
+        } else {
+            ""
+        };
+        let mut frame = Vec::with_capacity(12 + prefix.len() + target.len());
+        frame.push(5);
         put(&mut frame, id);
-        frame.push(target.len() as u8);
+        frame.push((prefix.len() + target.len()) as u8);
+        frame.extend_from_slice(prefix.as_bytes());
         frame.extend(target.as_bytes());
         self.enqueue(id, frame);
         Ok(id)
@@ -810,6 +843,12 @@ impl Connection {
                 Item::Open(id, target) => {
                     let s = self.remote(id)?;
                     if !s.opened {
+                        let plain = target.strip_prefix(LAST_PREFIX);
+                        let target = plain.unwrap_or(target);
+                        if target.is_empty() {
+                            return Err("missing stream target".into());
+                        }
+                        s.last = plain.is_some();
                         s.opened = true;
                         self.events.push_back(Event::Opened {
                             id,

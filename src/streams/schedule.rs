@@ -287,7 +287,7 @@ pub(super) struct Packing {
 
 impl super::Stream {
     fn class(&self, busiest: u64, worth: u64) -> Class {
-        if self.lately.saturating_mul(2) >= busiest {
+        if self.last || self.lately.saturating_mul(2) >= busiest {
             Class::Bulk
         } else if self.answered < worth {
             Class::Interactive
@@ -380,20 +380,40 @@ impl Connection {
 
     fn priority(&self, id: u64) -> (u8, u64) {
         let frame = &self.pending[&id][0];
+        let stream = self.streams.get(&id);
         let priority = match frame.tag() {
             3 | 4 => 0,
             10 => 1,
+            _ if stream.is_some_and(|s| s.last) => 3,
             _ => 2,
         };
-        (priority, self.streams.get(&id).map_or(0, |s| s.lately))
+        (priority, stream.map_or(0, |s| s.lately))
     }
 
     pub(super) fn choose(&self) -> Option<usize> {
-        self.scheduled
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, id)| self.priority(*id))
-            .map(|(i, _)| i)
+        let mut first = None;
+        let mut background = None;
+        for (i, id) in self.scheduled.iter().enumerate() {
+            let (rank, bytes) = self.priority(*id);
+            let key = (rank, bytes, i);
+            if rank == 3 {
+                background = Some(background.map_or(key, |old| key.min(old)));
+            } else {
+                first = Some(first.map_or(key, |old| key.min(old)));
+            }
+        }
+        // Once every fifteen payloads let a backlogged low-priority
+        // stream make progress. Short replies still take precedence.
+        if let (Some((2, recent, _)), Some((_, _, i))) = (first, background)
+            && self.since_last >= 15 * self.mtu
+            && !self
+                .streams
+                .values()
+                .any(|s| s.lately > recent.saturating_mul(2))
+        {
+            return Some(i);
+        }
+        first.or(background).map(|(_, _, i)| i)
     }
     // A helper has room while the preferred path is pacing. Keep the
     // short reply, control frames and feedback on the preferred path.
@@ -461,8 +481,11 @@ impl Connection {
         }
         self.streams
             .get(&id)
-            .is_some_and(|s| s.waiting_bytes <= 4 * self.mtu)
-            && self.streams.values().any(|s| s.lately > 2 * recent)
+            .is_some_and(|s| !s.last && s.waiting_bytes <= 4 * self.mtu)
+            && self
+                .streams
+                .values()
+                .any(|s| s.lately > recent.saturating_mul(2))
     }
     fn debit(&mut self, id: u64, index: usize, n: usize, done: bool) {
         self.scheduled.remove(index);
@@ -560,6 +583,11 @@ impl Connection {
                     *offset += n as u64;
                     if let Some(s) = self.streams.get_mut(&id) {
                         if n > 0 {
+                            self.since_last = if s.last {
+                                0
+                            } else {
+                                self.since_last.saturating_add(n)
+                            };
                             self.lull.asks(id);
                         }
                         s.lately = s.lately.saturating_add(n as u64);
@@ -653,6 +681,56 @@ impl Connection {
 mod tests {
     use super::*;
 
+    #[test]
+    fn background_prefix_requires_peer_support_and_never_leaks_to_the_target() {
+        for support in [false, true] {
+            let mut c = Connection::new(1, true);
+            let mut peer = Connection::new(1, false);
+            c.negotiated_last(support);
+            assert!(c.open_last(&"a".repeat(251)).is_err());
+            let target = "z".repeat(250);
+            let id = c.open_last(&target).unwrap();
+            assert!(c.is_last(id));
+            peer.receive(&c.poll_transmit(Instant::now()).unwrap())
+                .unwrap();
+            assert_eq!(peer.poll_event(), Some(Event::Opened { id, target }));
+            assert_eq!(peer.is_last(id), support);
+        }
+    }
+    #[test]
+    fn background_yields_to_interactive_but_gets_a_turn_among_bulk() {
+        let mut c = Connection::new(1, true);
+        let late = c.open_last("late").unwrap();
+        let heavy = c.open("heavy").unwrap();
+        c.streams.get_mut(&heavy).unwrap().lately = 10000;
+        let pick = |c: &Connection| c.scheduled[c.choose().unwrap()];
+        assert_eq!(pick(&c), heavy);
+        c.since_last = c.mtu * 15;
+        assert_eq!(pick(&c), late);
+        assert!(!c.waiting());
+        let fast = c.open("fast").unwrap();
+        assert_eq!(pick(&c), fast);
+        assert!(c.waiting());
+    }
+    #[test]
+    fn background_budget_counts_payload_and_resets_after_sending() {
+        let mut c = Connection::new(1, true);
+        let slow = c.open_last("slow").unwrap();
+        let bulk = c.open("bulk").unwrap();
+        let size = c.mtu;
+        c.write(bulk, &vec![0; size * 40]).unwrap();
+        c.write(slow, &vec![1; size * 10]).unwrap();
+        for _ in 0..20 {
+            c.take_frames(&mut Vec::new(), size, false).unwrap();
+            if c.streams[&slow].lately > 0 {
+                break;
+            }
+        }
+        assert!((15 * size as u64..16 * size as u64).contains(&c.streams[&bulk].lately));
+        assert!(c.streams[&slow].lately > 0);
+        assert_eq!(c.since_last, 0);
+        assert_eq!(c.scheduled[c.choose().unwrap()], bulk);
+    }
     fn example() -> SendBudget {
         SendBudget {
             window: 4800,
