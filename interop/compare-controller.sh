@@ -23,6 +23,16 @@ func TestWireTrace(t *testing.T) {
         fmt.Printf("sample %d %s %.3f %d\n",i,c.mode,c.pacingGain,c.cwnd())
         if i==5 { c.cycleIdx=7 } // align the randomized cruise offset
     }
+    for i,q:=range [][3]time.Duration{{1,3,7},{8,5,1},{1,12,1},{1,6,7}} {
+        b:=NewRate(1452)
+        b.mode,b.cycleIdx=bbrProbeBW,4
+        b.sentFrom,b.sentFor=time.UnixMilli(1000),60*time.Millisecond
+        b.bw.update(1,1e6)
+        for j,d:=range q{ b.seen[j]=true;b.thirds[j]=d*time.Millisecond }
+        if i==3 {b.Gap(4*time.Millisecond)}
+        b.giveWay(time.UnixMilli(1070))
+        fmt.Printf("trend %d %d %.0f\n",i,b.cycleIdx,b.bw.get())
+    }
     for scenario:=0; scenario<4; scenario++ {
         c:=NewRate(1452)
         for i:=0; i<24; i++ {
@@ -41,9 +51,10 @@ func TestWireTrace(t *testing.T) {
     }
 }
 GO
-(cd "$work"; go test -count=1 -v ./internal/cc -run '^TestWireTrace$') | grep '^sample ' >"$work/go.trace"
+(cd "$work"; go test -count=1 -v ./internal/cc -run '^TestWireTrace$') | grep -E '^(sample|trend) ' >"$work/go.trace"
 cargo test --locked --lib controller::tests::full_cycle -- --nocapture | grep '^sample ' >"$work/rust.trace"
+cargo test --locked --lib controller::queue::trends -- --nocapture | grep '^trend ' >>"$work/rust.trace"
 cargo test --locked --lib controller::tests::feedback_trace -- --nocapture | grep '^sample ' >>"$work/rust.trace"
-test "$(wc -l <"$work/go.trace")" -eq 113
+test "$(wc -l <"$work/go.trace")" -eq 117
 diff -u "$work/go.trace" "$work/rust.trace"
 cat "$work/rust.trace"

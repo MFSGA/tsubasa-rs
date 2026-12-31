@@ -303,6 +303,9 @@ impl Session {
             let overhead = self.overhead();
             let max = self.link.limit();
             for id in 0..self.routes.entries.len() {
+                if self.routes.entries[id].silent(Instant::now()) {
+                    continue;
+                }
                 let pending = self.routes.entries[id]
                     .reach
                     .due(Instant::now(), max, overhead);

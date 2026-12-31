@@ -12,6 +12,11 @@ pub(super) struct Fate {
     pub sent: f64,
     pub lost: f64,
 }
+impl Origin {
+    pub(super) fn cruised(self) -> bool {
+        self.phase == Some(1)
+    }
+}
 impl Fate {
     pub fn loss(self) -> f64 {
         self.lost / self.sent.max(1.)

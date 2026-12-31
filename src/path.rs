@@ -14,6 +14,7 @@ pub(crate) struct Path {
     pub pacer: Option<crate::pacing::Pacer>,
     pub minimum: Duration,
     pub loss: f64,
+    pub samples: f64,
     previous: Option<(u64, u64)>,
     pub last_answer: Option<Instant>,
 }
@@ -79,6 +80,7 @@ impl Path {
         {
             let span = counter - prior;
             let missing = span.saturating_sub(packets - got);
+            self.samples = (self.samples + span as f64).min(512.);
             let weight = 1. - (-((span as f64) / 128.)).exp();
             self.loss += (missing as f64 / span as f64 - self.loss) * weight;
         }

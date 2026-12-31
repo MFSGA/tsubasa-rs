@@ -210,7 +210,7 @@ above 50 ms of wait or 256 queued entries.
 
 `nix develop .#interop -c ./interop/compare-controller.sh` compares mode,
 pacing gain and window against the pinned Go rate controller for 113
-synthetic ACKs. Both enter the cycle at the same cruise offset. The
+synthetic ACKs and four queue-trend decisions. Both enter the cycle at the same cruise offset. The
 first 17 cover a steady rate, a drain and an expired minimum RTT. Four
 24-ACK traces also compare the bandwidth estimate under forward queueing,
 return-path delay, rate growth and application-limited traffic. The clock

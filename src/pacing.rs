@@ -131,7 +131,11 @@ impl Pacer {
         if self.queue.front()?.0 > now {
             return None;
         }
-        self.queue.pop_front().map(|(_, seq, data)| (seq, data))
+        let (at, seq, data) = self.queue.pop_front()?;
+        if !self.queue.is_empty() && now > at {
+            self.model.gap(now - at);
+        }
+        Some((seq, data))
     }
 }
 #[test]

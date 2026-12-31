@@ -248,9 +248,9 @@ impl Server {
         } else {
             idle
         };
-        use std::{collections::HashMap, net::IpAddr, time::Instant};
+        use std::{collections::HashMap, time::Instant};
         dont_fragment(&wire)?;
-        let mut peers = HashMap::<(IpAddr, u32), Peer>::new();
+        let mut peers = HashMap::<u32, Peer>::new();
         let mut hybrid = HybridResponder::with_fec(fec);
         let mut seen = HashMap::<[u8; 32], Instant>::new();
         wire.set_nonblocking(true)?;
@@ -265,7 +265,9 @@ impl Server {
                         continue;
                     }
                     let packet = &buf[..n];
-                    let key = (addr.ip(), u32::from_be_bytes(packet[..4].try_into()?));
+                    // An authenticated path can arrive from a different IP. The id
+                    // selects the candidate only. receive_from authenticates before learning.
+                    let key = u32::from_be_bytes(packet[..4].try_into()?);
                     if packet.starts_with(&[0; 4]) && (128..=600).contains(&n) {
                         if mode != Handshake::Hybrid
                             && let Some((_, peer)) = peers
@@ -291,7 +293,7 @@ impl Server {
                         };
                         let Ok((replies, new)) = result else { continue };
                         if let Some(mut session) = new {
-                            if peers.contains_key(&(addr.ip(), session.id())) {
+                            if peers.contains_key(&session.id()) {
                                 continue;
                             }
                             session.configure_link(mtu, calibrate)?;
@@ -306,7 +308,7 @@ impl Server {
 
                             seen.insert(public, Instant::now());
                             peers.insert(
-                                (addr.ip(), session.id()),
+                                session.id(),
                                 Peer {
                                     session,
                                     initial: addr,

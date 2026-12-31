@@ -1,5 +1,6 @@
 //! Per-path delivery model. Its clock is passed in by the report consumer.
 mod cycle;
+mod queue;
 pub(crate) use cycle::Origin;
 use cycle::{Fate, History};
 use rand_core::{OsRng, RngCore};
@@ -60,6 +61,7 @@ pub(crate) struct Sample {
 #[derive(Default)]
 pub(crate) struct Controller {
     mode: Mode,
+    trend: queue::Trend,
     min_rtt: Duration,
     min_at: Option<Instant>,
     round: u64,
@@ -158,7 +160,7 @@ impl Controller {
         } else {
             srtt.as_secs_f64()
         };
-        let initial = self.gain() * FIRST / rtt;
+        let initial = self.effective_gain() * FIRST / rtt;
         let mut floor = FLOOR / rtt;
         if !self.filled || self.bandwidth() == 0. {
             floor = floor.max(initial)
@@ -168,7 +170,7 @@ impl Controller {
         } else {
             self.loss_factor()
         };
-        (self.gain() * self.bandwidth() * 0.988 * factor).max(floor)
+        (self.effective_gain() * self.bandwidth() * 0.988 * factor).max(floor)
     }
     fn enter_bw(&mut self, now: Instant) {
         self.mode = Mode::ProbeBw;
@@ -219,7 +221,10 @@ impl Controller {
         self.since = Some(now);
         match self.phase {
             0 => self.begin_probe(now, queue),
-            2 => self.judge_probe(),
+            2 => {
+                self.drained();
+                self.judge_probe()
+            }
             _ => {}
         }
     }
@@ -227,8 +232,9 @@ impl Controller {
         self.round += 1;
         self.boundary = s.delivered;
         let queue = self.queue_min.take();
+        self.judge_queue(now);
         if self.fed {
-            self.bw_round += if queue.is_some_and(|q| !q.is_zero()) {
+            self.bw_round += if queue.is_some_and(|q| q > self.keep()) {
                 3
             } else {
                 1
@@ -306,7 +312,7 @@ impl Controller {
         self.probe_min = None;
     }
     fn held(&self, rtt: Duration) -> bool {
-        self.mode == Mode::ProbeBw && rtt > self.min_rtt + self.own
+        self.mode == Mode::ProbeBw && rtt > self.min_rtt + self.own + self.keep()
     }
     pub fn observe(&mut self, now: Instant, mut s: Sample) {
         s.inflight = s.inflight.saturating_sub(self.unheard());
@@ -321,6 +327,7 @@ impl Controller {
         let (trip, ret) = self.delay.get_or_insert((s.rtt, back));
         *trip = (*trip).min(s.rtt);
         *ret = (*ret).min(back);
+        self.sample_queue(&s);
         self.count(s.origin, s.bytes as f64, s.missing as f64);
         if s.prior >= self.boundary {
             self.round_start(now, &s);

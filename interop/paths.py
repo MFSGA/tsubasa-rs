@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import select
+import socket
 import subprocess
 import time
 from contextlib import ExitStack
@@ -15,7 +16,7 @@ from matrix import address, stop, udp
 STAGES = [('before', 300), ('outage', 400), ('after', 600)]
 
 
-def run(client, server):
+def run(client, server, split_ip=False):
     env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
     with ExitStack() as stack:
         app, echo, front, back, relay = [stack.enter_context(udp()) for _ in range(5)]
@@ -69,7 +70,11 @@ def run(client, server):
                     else:
                         port = addr
                         if port not in to_server:
-                            upstream = stack.enter_context(udp())
+                            if split_ip and to_server:
+                                upstream = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                                upstream.bind(("127.0.0.2",0))
+                            else:
+                                upstream = stack.enter_context(udp())
                             to_server[port], to_client[upstream] = upstream, port
                         if sid is None and data[:4] != bytes(4):
                             sid = data[:4]
@@ -113,10 +118,11 @@ def run(client, server):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--output')
+    parser.add_argument('--split-ip', action='store_true')
     args = parser.parse_args()
     results = []
     for pair in [('Go', 'Go'), ('Rust', 'Go'), ('Go', 'Rust'), ('Rust', 'Rust')]:
-        results.append(run(*pair))
+        results.append(run(*pair,split_ip=args.split_ip))
         if args.output:
             with open(args.output, 'w') as f:
                 json.dump(results, f, indent=2)

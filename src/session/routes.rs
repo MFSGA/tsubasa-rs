@@ -15,13 +15,38 @@ pub(super) struct Route {
     last_question: Option<Instant>,
     waiting: Option<Instant>,
     questions: u32,
+    need: u32,
     retries: u32,
 }
 
 impl Route {
-    fn silent(&self, now: Instant) -> bool {
-        let wait = Duration::from_millis(300).max(self.path.srtt * 3);
-        self.questions >= 2 && self.waiting.is_some_and(|t| now.duration_since(t) >= wait)
+    pub(super) fn silent(&self, now: Instant) -> bool {
+        let wait = if self.path.srtt.is_zero() {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_millis(20).max(self.path.srtt + 4 * self.path.variance)
+        };
+        self.questions >= self.need.max(2)
+            && self.waiting.is_some_and(|t| now.duration_since(t) >= wait)
+    }
+    fn optimistic_loss(&self) -> f64 {
+        let p = self.path.loss;
+        if self.path.samples <= 0. {
+            p
+        } else {
+            p - 1.5 * (p * (1. - p) / self.path.samples).sqrt()
+        }
+    }
+    fn counts(&self) -> [(f64, f64); 2] {
+        let span = if self.stats.packets == 0 {
+            0
+        } else {
+            (self.stats.highest & ((1u64 << 56) - 1)) + 1
+        };
+        [
+            (self.path.loss * self.path.samples, self.path.samples),
+            (span.saturating_sub(self.stats.packets) as f64, span as f64),
+        ]
     }
     fn probe_due(&self, now: Instant, busy: bool) -> bool {
         if !self.open {
@@ -132,6 +157,26 @@ impl Routes {
             r.report(v, now);
         }
     }
+    fn thresholds(&mut self) {
+        // Add two observations at the other paths' loss rate before
+        // estimating how many unanswered questions are evidence of a cut.
+        let mut total = [(0., 0.); 2];
+        for r in self.entries.iter().filter(|r| r.open) {
+            for (sum, (lost, n)) in total.iter_mut().zip(r.counts()) {
+                sum.0 += lost;
+                sum.1 += n;
+            }
+        }
+        for r in &mut self.entries {
+            let mut answer = 1.;
+            for ((all, count), (lost, n)) in total.into_iter().zip(r.counts()) {
+                let prior = (all - lost + 1.) / (count - n + 2.);
+                let loss = ((lost + 2. * prior) / (n + 2.)).max(1. / (count + 2.));
+                answer *= 1. - loss;
+            }
+            r.need = (1e-6f64.ln() / (1. - answer).min(0.75).ln()).ceil() as u32;
+        }
+    }
     pub(super) fn pick(&mut self, now: Instant) -> usize {
         if self.entries.len() == 1 {
             return 0;
@@ -157,7 +202,7 @@ impl Routes {
             r.active = r.open
                 && r.path.last_answer.is_some()
                 && !r.silent(now)
-                && r.path.loss <= loss + tolerance
+                && r.optimistic_loss() <= loss + tolerance
                 && r.path.minimum <= rtt + delay;
         }
         for _ in 0..self.entries.len() {
@@ -171,7 +216,37 @@ impl Routes {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PathMetrics {
+    pub id: u8,
+    pub active: bool,
+    pub silent: bool,
+    pub srtt: Duration,
+    pub rtt_variance: Duration,
+    pub loss: f64,
+    pub received_packets: u64,
+    pub received_bytes: u64,
+}
 impl Session {
+    /// Snapshot for the embedding application's own diagnostics.
+    pub fn paths(&self) -> impl Iterator<Item = PathMetrics> + '_ {
+        let now = Instant::now();
+        self.routes
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.open)
+            .map(move |(id, r)| PathMetrics {
+                id: id as u8,
+                active: r.active,
+                silent: r.silent(now),
+                srtt: r.path.srtt,
+                rtt_variance: r.path.variance,
+                loss: r.path.loss,
+                received_packets: r.stats.packets,
+                received_bytes: r.stats.bytes,
+            })
+    }
     pub fn add_path(&mut self, socket: &UdpSocket) -> R<()> {
         self.routes.add(socket)
     }
@@ -179,6 +254,7 @@ impl Session {
         if self.routes.entries.len() == 1 {
             return Ok(());
         }
+        self.routes.thresholds();
         let now = Instant::now();
         let busy = self
             .routes
@@ -205,11 +281,11 @@ impl Session {
         r.path.mark(&mut frame);
         let (wire, ctr) = self.tx.seal_counted(id, &frame).map_err(|_| "seal")?;
         let size = wire.len() as u16;
-        let send = r
-            .socket
-            .as_ref()
-            .unwrap_or(sock)
-            .send_to(&wire, r.peer.unwrap_or(peer));
+        let send = if let Some(wire_path) = &r.socket {
+            wire_path.send(&wire)
+        } else {
+            sock.send_to(&wire, r.peer.unwrap_or(peer))
+        };
         if let Err(e) = send {
             if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) {
                 if frame[0] & 63 != 5 {
@@ -224,7 +300,7 @@ impl Session {
         }
         if frame[0] & 0x40 != 0 {
             let now = Instant::now();
-            if r.silent(now) {
+            if frame[0] & 63 == 3 && r.silent(now) {
                 r.retries = r.retries.saturating_add(1);
             }
             r.waiting.get_or_insert(now);
@@ -265,6 +341,27 @@ mod tests {
         assert_eq!(routes.pick(later), 1);
         routes.entries[0].path.loss = 0.;
         assert_eq!(routes.pick(later), 0);
+    }
+    #[test]
+    fn confidence_and_response_deadline() {
+        let t = Instant::now();
+        let mut routes = Routes::default();
+        let r = &mut routes.entries[0];
+        r.path.samples = 200.;
+        r.stats.packets = 201;
+        r.stats.highest = 200;
+        r.path.srtt = Duration::from_millis(40);
+        r.path.variance = Duration::from_millis(10);
+        routes.thresholds();
+        let r = &mut routes.entries[0];
+        assert_eq!(r.need, 3);
+        r.questions = 3;
+        r.waiting = Some(t);
+        assert!(!r.silent(t + Duration::from_millis(79)));
+        assert!(r.silent(t + Duration::from_millis(80)));
+        r.path.loss = 0.25;
+        routes.thresholds();
+        assert!(routes.entries[0].need > 3);
     }
     #[test]
     fn newer_counter_required_to_move_path() {

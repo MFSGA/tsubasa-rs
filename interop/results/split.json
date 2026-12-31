@@ -1,0 +1,254 @@
+[
+  {
+    "client": "Go",
+    "server": "Go",
+    "stages": [
+      {
+        "stage": "before",
+        "sent": 300,
+        "received": 300,
+        "echoed": 300,
+        "last_100": 100,
+        "request_wires": [
+          228,
+          72
+        ],
+        "reply_wires": [
+          228,
+          72
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      },
+      {
+        "stage": "outage",
+        "sent": 400,
+        "received": 368,
+        "echoed": 358,
+        "last_100": 100,
+        "request_wires": [
+          32,
+          368
+        ],
+        "reply_wires": [
+          10,
+          358
+        ],
+        "dropped_wires": [
+          38,
+          16
+        ]
+      },
+      {
+        "stage": "after",
+        "sent": 600,
+        "received": 600,
+        "echoed": 600,
+        "last_100": 100,
+        "request_wires": [
+          274,
+          326
+        ],
+        "reply_wires": [
+          272,
+          328
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "client": "Rust",
+    "server": "Go",
+    "stages": [
+      {
+        "stage": "before",
+        "sent": 300,
+        "received": 300,
+        "echoed": 300,
+        "last_100": 100,
+        "request_wires": [
+          150,
+          150
+        ],
+        "reply_wires": [
+          214,
+          86
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      },
+      {
+        "stage": "outage",
+        "sent": 400,
+        "received": 393,
+        "echoed": 366,
+        "last_100": 100,
+        "request_wires": [
+          7,
+          393
+        ],
+        "reply_wires": [
+          27,
+          366
+        ],
+        "dropped_wires": [
+          9,
+          33
+        ]
+      },
+      {
+        "stage": "after",
+        "sent": 600,
+        "received": 600,
+        "echoed": 600,
+        "last_100": 100,
+        "request_wires": [
+          287,
+          321
+        ],
+        "reply_wires": [
+          277,
+          323
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "client": "Go",
+    "server": "Rust",
+    "stages": [
+      {
+        "stage": "before",
+        "sent": 300,
+        "received": 300,
+        "echoed": 300,
+        "last_100": 100,
+        "request_wires": [
+          201,
+          99
+        ],
+        "reply_wires": [
+          150,
+          150
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      },
+      {
+        "stage": "outage",
+        "sent": 400,
+        "received": 369,
+        "echoed": 364,
+        "last_100": 100,
+        "request_wires": [
+          31,
+          369
+        ],
+        "reply_wires": [
+          5,
+          364
+        ],
+        "dropped_wires": [
+          37,
+          7
+        ]
+      },
+      {
+        "stage": "after",
+        "sent": 600,
+        "received": 600,
+        "echoed": 600,
+        "last_100": 100,
+        "request_wires": [
+          276,
+          324
+        ],
+        "reply_wires": [
+          289,
+          319
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "client": "Rust",
+    "server": "Rust",
+    "stages": [
+      {
+        "stage": "before",
+        "sent": 300,
+        "received": 300,
+        "echoed": 300,
+        "last_100": 100,
+        "request_wires": [
+          150,
+          150
+        ],
+        "reply_wires": [
+          150,
+          150
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      },
+      {
+        "stage": "outage",
+        "sent": 400,
+        "received": 393,
+        "echoed": 388,
+        "last_100": 100,
+        "request_wires": [
+          7,
+          393
+        ],
+        "reply_wires": [
+          5,
+          388
+        ],
+        "dropped_wires": [
+          9,
+          7
+        ]
+      },
+      {
+        "stage": "after",
+        "sent": 600,
+        "received": 600,
+        "echoed": 600,
+        "last_100": 100,
+        "request_wires": [
+          152,
+          456
+        ],
+        "reply_wires": [
+          150,
+          458
+        ],
+        "dropped_wires": [
+          0,
+          0
+        ]
+      }
+    ]
+  }
+]

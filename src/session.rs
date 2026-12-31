@@ -8,6 +8,7 @@ const BRIEF: u64 = 1 << 25;
 const COMMON: u64 = SHORT | BRIEF | calibration::PROBED;
 const THIRDS: u64 = 1 << 24;
 mod routes;
+pub use routes::PathMetrics;
 mod upgrade;
 use crate::{
     Frame, Packet,
