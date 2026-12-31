@@ -12,110 +12,50 @@ pub struct Sizes {
     pub high: u16,
     pub largest: u16,
 }
-impl Sizes {
-    fn cap(self) -> u16 {
-        if self.low >= 128 && self.high >= self.low {
-            self.largest.min(self.low - 1)
-        } else {
-            self.largest
-        }
-    }
-}
+mod shape;
+mod survey;
+use survey::Survey;
 
-// Probe the coarse grid in one round. Bisect every observed pass/fail
-// transition, retaining a known-good control size on each retry.
-struct Survey {
-    round: u32,
-    marks: BTreeMap<u16, bool>,
-    asked: BTreeMap<u16, bool>,
-    due: Instant,
-    retries: u8,
-}
-impl Survey {
-    fn start(max: u16, now: Instant) -> Self {
-        let mut s = Self {
-            round: 1,
-            marks: BTreeMap::new(),
-            asked: BTreeMap::new(),
-            due: now,
-            retries: 0,
-        };
-        for n in [
-            64, 128, 256, 320, 384, 448, 508, 512, 576, 704, 896, 1152, 1400, max,
-        ] {
-            if n <= max {
-                s.asked.insert(n, false);
-            }
-        }
-        s
-    }
-    fn request(&mut self, now: Instant) -> Vec<u8> {
-        self.round = self.round.wrapping_add(1);
-        self.due = now + WAIT;
-        let mut request = vec![4];
-        request.extend(self.round.to_be_bytes());
-        request.push(self.asked.len() as u8);
-        for &n in self.asked.keys() {
-            request.extend(n.to_be_bytes());
-            request.push(3);
-        }
-        request
-    }
-    fn advance(&mut self) -> Option<Sizes> {
-        if !self.asked.values().any(|&x| x) {
-            self.retries += 1;
-            return None;
-        }
-        self.retries = 0;
-        for (size, passed) in std::mem::take(&mut self.asked) {
-            self.marks
-                .entry(size)
-                .and_modify(|p| *p |= passed)
-                .or_insert(passed);
-        }
-        let mut prev = None;
-        let mut largest = 0;
-        for (&n, &pass) in &self.marks {
-            if let Some((p, ok)) = prev
-                && ok != pass
-                && n > p + 1
-            {
-                self.asked.insert((n + p) / 2, false);
-            }
-            prev = Some((n, pass));
-            if pass {
-                largest = n;
-            }
-        }
-        if !self.asked.is_empty() {
-            self.asked.insert(largest, false);
-            return None;
-        }
-        let mut failures = self
-            .marks
-            .iter()
-            .filter_map(|(&n, &ok)| (!ok && n < largest).then_some(n));
-        let low = failures.next().unwrap_or(0);
-        Some(Sizes {
-            low,
-            high: failures.next_back().unwrap_or(low),
-            largest,
-        })
-    }
+const RETRY: Duration = Duration::from_secs(15);
+const PERIOD: Duration = Duration::from_secs(300);
+
+fn interval() -> Duration {
+    // Rechecks are spread across four to six minutes.
+    Duration::from_millis(240_000 + u64::from(OsRng.next_u32() % 120_000))
 }
 
 #[derive(Default)]
 pub(super) struct Link {
     configured: u16,
     local: Sizes,
+    active: Sizes,
     remote: Option<(u16, Sizes)>,
     declaration: Option<(Instant, Duration)>,
     version: u16,
     next: Option<Instant>,
+    enabled: bool,
+    ready: Option<Instant>,
+    retry: Duration,
+    quiet: Duration,
     survey: Option<Survey>,
     replies: Vec<(usize, Vec<u8>)>,
 }
 impl Link {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        if !self.replies.is_empty() {
+            return Some(Instant::now());
+        }
+        self.declaration
+            .map(|d| d.0)
+            .into_iter()
+            .chain(self.survey.as_ref().map(|s| s.due).or(self.next))
+            .min()
+    }
+    fn look(&mut self, now: Instant) {
+        if self.enabled && self.survey.is_none() {
+            self.next = Some(self.ready.unwrap_or(now).max(now));
+        }
+    }
     fn max(&self) -> u16 {
         if self.configured == 0 {
             DEFAULT
@@ -124,11 +64,19 @@ impl Link {
         }
     }
     pub(super) fn limit(&self) -> u16 {
-        self.remote
-            .map_or(self.max(), |(_, s)| self.max().min(s.cap()))
+        let size = self.active.largest;
+        if size == 0 {
+            self.max()
+        } else {
+            size.min(self.max())
+        }
     }
     fn declare(&mut self, s: Sizes, now: Instant) {
-        if s.largest < FLOOR || s == self.local {
+        if s.largest < FLOOR || s.high >= s.largest && s.low <= 64 {
+            return;
+        }
+        self.active = s;
+        if s == self.local {
             return;
         }
         self.local = s;
@@ -148,21 +96,24 @@ impl Link {
         } else if field.tag == 17 && v.len() == 8 {
             let read = |i: usize| u16::from_be_bytes([v[i], v[i + 1]]);
             let (ver, low, high, largest) = (read(0), read(2), read(4), read(6));
-            if largest != 0 && largest < FLOOR || low > high {
+            let top = if largest == 0 {
+                self.max()
+            } else {
+                self.max().min(largest)
+            };
+            if largest != 0 && largest < FLOOR || low > high || high >= top && low <= 64 {
                 return;
             }
             if self
                 .remote
                 .is_none_or(|(old, _)| ver.wrapping_sub(old) as i16 > 0)
             {
-                self.remote = Some((
-                    ver,
-                    Sizes {
-                        low,
-                        high,
-                        largest: if largest == 0 { self.max() } else { largest },
-                    },
-                ));
+                self.active = Sizes {
+                    low,
+                    high,
+                    largest: if largest == 0 { self.max() } else { largest },
+                };
+                self.remote = Some((ver, self.active));
             }
             seen.insert(17, self.remote.unwrap().0);
         }
@@ -186,14 +137,10 @@ impl Link {
             if body.len() < 6 || u16::from_be_bytes([body[4], body[5]]) as usize != size {
                 return;
             }
-            if round == 0 && self.next.is_some() {
-                self.next = Some(Instant::now());
-            }
-            if let Some(s) = &mut self.survey
-                && s.round == round
-                && let Some(pass) = s.asked.get_mut(&(size as u16))
-            {
-                *pass = true;
+            if round == 0 {
+                self.look(Instant::now());
+            } else if let Some(survey) = &mut self.survey {
+                survey.record(round, size as u16);
             }
             return;
         }
@@ -220,23 +167,35 @@ impl Link {
     fn due(&mut self, now: Instant) -> R<Vec<(usize, Vec<u8>)>> {
         let mut out = std::mem::take(&mut self.replies);
         if self.next.is_some_and(|at| at <= now) && self.survey.is_none() {
-            let mut s = Survey::start(self.max(), now);
-            s.round = OsRng.next_u32() & 0x7fff_ffff;
-            out.push((0, s.request(now)));
-            self.survey = Some(s);
+            self.next = None;
+            let mut survey = Survey::start(self.max(), now);
+            out.push((0, survey.request(now)));
+            self.survey = Some(survey);
         }
         if let Some(s) = &mut self.survey
             && s.due <= now
         {
-            if let Some(sizes) = s.advance() {
-                self.declare(sizes, now);
-                self.survey = None;
-                self.next = Some(now + Duration::from_secs(300));
-            } else if s.retries >= 8 {
-                self.survey = None;
-                self.next = Some(now + Duration::from_secs(15));
-            } else {
-                out.push((0, s.request(now)));
+            match s.advance() {
+                Ok(None) => out.push((0, s.request(now))),
+                Ok(Some(sizes)) => {
+                    self.survey = None;
+                    self.declare(sizes, now);
+                    self.retry = RETRY;
+                    let found = sizes.high > 0 || sizes.largest < self.max();
+                    if found {
+                        self.quiet = RETRY;
+                    }
+                    self.ready = Some(now + self.quiet);
+                    if !found {
+                        self.quiet = (2 * self.quiet).min(PERIOD);
+                    }
+                    self.next = Some(now + interval());
+                }
+                Err(_) => {
+                    self.survey = None;
+                    self.next = Some(now + self.retry.min(interval()));
+                    self.retry = (2 * self.retry).min(Duration::from_secs(600));
+                }
             }
         }
         if let Some((at, delay)) = self.declaration
@@ -264,36 +223,71 @@ impl Link {
 }
 impl Session {
     pub fn wire_limit(&self) -> usize {
-        self.routes
+        let max = self
+            .routes
             .entries
             .iter()
-            .fold(self.link.limit(), |n, r| n.min(r.reach.limit())) as usize
+            .fold(self.link.limit(), |n, r| n.min(r.reach.limit()));
+        self.link.shape(usize::from(max), self.overhead()).limit
     }
+    /// Last size profile requested by the peer for data sent to it.
+    pub fn requested_sizes(&self) -> Option<Sizes> {
+        self.link.remote.map(|(_, sizes)| sizes)
+    }
+    /// Most recent profile declared to the peer, including an explicit ceiling.
     pub fn measured_sizes(&self) -> Option<Sizes> {
-        (self.link.version != 0).then_some(self.link.local)
+        (self.link.local.largest != 0).then_some(self.link.local)
     }
     /// Maximum UDP payload, excluding IP and UDP headers. Zero selects the default.
     pub fn configure_link(&mut self, max: u16, calibrate: bool) -> R<()> {
+        self.configure_profile(
+            Sizes {
+                largest: max,
+                ..Sizes::default()
+            },
+            calibrate,
+        )
+    }
+    /// Start with an inclusive UDP payload interval and ceiling locally.
+    /// Successful surveys apply the result locally and ask the peer to
+    /// use it as well. A zero ceiling selects 1452.
+    pub fn configure_profile(&mut self, mut sizes: Sizes, calibrate: bool) -> R<()> {
+        let max = sizes.largest;
         if max != 0 && !(FLOOR..=2048).contains(&max) {
             return Err("wire size must be 508..=2048".into());
         }
+        if max == 0 {
+            sizes.largest = DEFAULT;
+        }
+        if sizes.low > sizes.high || sizes.high >= sizes.largest && sizes.low <= 64 {
+            return Err("invalid wire size window".into());
+        }
         self.link.configured = max;
         let now = Instant::now();
+        self.link.enabled = calibrate;
+        self.link.ready = None;
+        self.link.retry = RETRY;
+        self.link.quiet = RETRY;
         self.link.next = calibrate.then_some(now);
         self.link.survey = None;
         if calibrate && self.caps & PROBED != 0 {
             self.routes.entries[0].reach.begin(self.link.max(), now);
         }
-        if max != 0 {
-            self.link.declare(
-                Sizes {
-                    largest: max,
-                    ..Default::default()
-                },
-                now,
-            );
+        // A manual window is an egress setting. Keep the explicit
+        // MTU-only declaration used by configure_link.
+        self.link.active = sizes;
+        if sizes.high == 0 && (max != 0 || self.link.local.largest != 0) {
+            self.link.declare(sizes, now);
+        } else {
+            self.link.declaration = None;
+            self.link.local = Sizes::default();
         }
         Ok(())
+    }
+    /// Request a new reverse survey when calibration is enabled. An
+    /// in-progress survey continues and the cooldown after success applies.
+    pub fn request_calibration(&mut self) {
+        self.link.look(Instant::now());
     }
     pub(super) fn overhead(&self) -> usize {
         if self.tx.short { 24 } else { 28 }
@@ -303,7 +297,9 @@ impl Session {
             let overhead = self.overhead();
             let max = self.link.limit();
             for id in 0..self.routes.entries.len() {
-                if self.routes.entries[id].silent(Instant::now()) {
+                // The sole path has no alternate liveness timer. When a
+                // long report request is lost it needs the short probe most.
+                if self.routes.entries.len() > 1 && self.routes.entries[id].silent(Instant::now()) {
                     continue;
                 }
                 let pending = self.routes.entries[id]
@@ -320,28 +316,6 @@ impl Session {
         Ok(())
     }
 }
-#[test]
-fn grid_and_bisection() {
-    let mut s = Survey::start(DEFAULT, Instant::now());
-    for _ in 0..16 {
-        for (&size, pass) in &mut s.asked {
-            *pass = size <= 1273 && !(393..=536).contains(&size);
-        }
-        if let Some(result) = s.advance() {
-            assert_eq!(
-                result,
-                Sizes {
-                    low: 393,
-                    high: 536,
-                    largest: 1273
-                }
-            );
-            return;
-        }
-    }
-    panic!("survey failed to converge");
-}
-
 // Outgoing discovery is independent of the reverse survey. Probe a range,
 // ending on a short packet so an ACK can still get back across a smaller link.
 #[derive(Default)]
@@ -504,4 +478,59 @@ fn bitmap_discovers_outbound_ceiling() {
         }
     }
     assert_eq!(r.limit(), 1273);
+}
+
+#[test]
+fn declarations_retry_until_seen_and_ignore_old_sizes() {
+    let mut sender = Link::default();
+    let mut receiver = Link::default();
+    let mut seen = BTreeMap::new();
+    let t = Instant::now();
+    let first = Sizes {
+        low: 393,
+        high: 536,
+        largest: 1273,
+    };
+    sender.declare(first, t);
+    let old = sender.due(t).unwrap().pop().unwrap().1;
+    assert_eq!(sender.deadline(), Some(t + Duration::from_millis(100)));
+    let copy = sender
+        .due(t + Duration::from_millis(100))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    assert_eq!(copy, old);
+    receiver.field(&decode(&copy).unwrap().fields[0], &mut seen);
+    assert_eq!(receiver.limit(), 1273);
+    assert_eq!(receiver.shape(1273, 24).padded(380), 513);
+    assert_eq!(receiver.shape(508, 24).limit, 392);
+    sender.declare(
+        Sizes {
+            largest: 1452,
+            ..Default::default()
+        },
+        t,
+    );
+    let new = sender.due(t).unwrap().pop().unwrap().1;
+    receiver.field(&decode(&new).unwrap().fields[0], &mut seen);
+    receiver.field(&decode(&copy).unwrap().fields[0], &mut seen);
+    assert_eq!(receiver.limit(), 1452);
+    assert_eq!(seen[&17], 2);
+    sender.field(
+        &crate::Field {
+            tag: 2,
+            value: &[17, 0, 1],
+        },
+        &mut seen,
+    );
+    assert!(sender.deadline().is_some());
+    sender.field(
+        &crate::Field {
+            tag: 2,
+            value: &[17, 0, 2],
+        },
+        &mut seen,
+    );
+    assert!(sender.deadline().is_none());
 }

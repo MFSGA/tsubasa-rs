@@ -380,6 +380,7 @@ impl Session {
             .iter()
             .filter_map(|r| r.path.pacer.as_ref()?.pending())
             .chain(self.migration.deadline())
+            .chain(self.link.deadline())
             .chain(self.routes.next_probe(Instant::now()))
             .min()
     }
@@ -504,22 +505,29 @@ impl Session {
         data: &[u8],
         id: usize,
     ) -> R<()> {
-        // Reserve for a FRAG and the longest repair it may produce.
-        let repair = if self.fec.is_some() {
-            15
-        } else if self.along.is_some() {
-            7
-        } else {
-            0
-        };
-        let chunk = self.wire_limit() - self.overhead() - 13 - repair;
+        let mut shape = self.sources();
+        let mut header = shape.header(data.len(), self.tx.short.then_some(4));
         let total = u16::try_from(data.len())?;
+        let parts = if header.is_some() {
+            1
+        } else {
+            data.len().div_ceil(shape.chunk()?)
+        };
         let protect = self
             .fec
             .as_mut()
-            .is_some_and(|c| c.begin_message(data.len(), data.len().max(1).div_ceil(chunk)));
+            .is_some_and(|c| c.begin_message(data.len(), parts));
+        if self.fec.is_some() && !protect {
+            shape = self.shape();
+            header = shape.header(data.len(), self.tx.short.then_some(4));
+        }
+        let chunk = if header.is_some() {
+            data.len().max(1)
+        } else {
+            shape.chunk()?
+        };
         for offset in (0..data.len().max(1)).step_by(chunk) {
-            let frame = if data.len() <= chunk {
+            let frame = if header.is_some() {
                 Frame::Data { seq, payload: data }
             } else {
                 Frame::Fragment {
@@ -530,7 +538,7 @@ impl Session {
                     payload: &data[offset..(offset + chunk).min(data.len())],
                 }
             };
-            let bytes = if self.tx.short && matches!(frame, Frame::Data { .. }) {
+            let mut bytes = if header == Some(4) {
                 let mut b = vec![20];
                 b.extend(&seq.to_be_bytes()[1..]);
                 b.extend(data);
@@ -542,6 +550,7 @@ impl Session {
                     fields: vec![],
                 })?
             };
+            bytes.resize(shape.padded(bytes.len()), 0);
             let frames = if let Some(along) = &mut self.along {
                 along.push(bytes, Instant::now())?
             } else if protect && let Some(codec) = &mut self.fec {
@@ -605,6 +614,9 @@ impl Session {
             let now = Instant::now();
             self.link.field(field, &mut self.seen);
             self.migration.observe(field, &mut self.seen);
+            if !self.initiator {
+                self.routes.carry_field(field, &mut self.seen);
+            }
             if field.tag == 0x17 && field.value.len() == 6 {
                 let v = u16::from_be_bytes(field.value[..2].try_into()?);
                 if self

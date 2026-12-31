@@ -88,6 +88,21 @@ finding stalls and regressions. They do not characterize a physical link.
   247.420 and 257.005 Mbit/s. The p95 gaps to the first surviving large
   reply were 9.297, 8.168, 0.562 and 13.556 ms (nearest rank). Small
   samples vary markedly with the timing of the interruption.
+- [Receiver calibration](calibration/summary.csv) matched Go's 60
+  surveys and 45,090 sizing plans. The [configured profile](calibration/profiles.csv)
+  returned all 2,680 payloads and the relay dropped no packets.
+  A previously unanswered CARRY declaration had added seven bytes to
+  Go → Rust datagrams. After acknowledging it, each pair sent 145
+  packets at 537 bytes in each direction without FEC and 147 with FEC.
+  The [downstream MTU trial](calibration/mtu.csv) reached 1273 bytes for
+  all pairs, returning ten distinct replies in 3.104, 2.797, 2.780 and
+  2.785 seconds. The single-path sender now continues sending short
+  probes even when its long requests receive no reply.
+  In the skew trial Go → Rust delivered 70.755 Mbit/s. In a
+  [ten-run repeat](calibration/skew-repeat.csv), medians were 259.997,
+  157.171, 155.180 and 229.427. In ten Rust → Rust trials, every upload
+  went predominantly by the lower-delay path, but no download did.
+  This is a remaining difference from Go → Go (10/10 in each direction).
 
 ## Migration fixture
 

@@ -25,4 +25,6 @@ python3 interop/measure.py --handshake hybrid --cc --fec --paths 2 --output "$ou
 python3 -c 'import measure,matrix
 for c,s in measure.PAIRS:
     matrix.run(c,s,cc=True,hybrid=True,fec=True,paths=2)'
+python3 interop/profiles.py "$out/profiles.csv"
+python3 interop/link_checks.py mtu "$out/mtu.csv"
 python3 interop/batch.py "$out"

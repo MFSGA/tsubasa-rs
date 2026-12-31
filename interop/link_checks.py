@@ -81,8 +81,8 @@ def run(client, server, test):
 
 
 def mtu(client,server,app,echo,relay,remote):
-    # Only downstream is constrained. The calibrator must declare the new size
-    # to its peer for that peer to fragment the return traffic correctly.
+    # The server may discover this directly from the return bitmap or the
+    # client may send a declaration. Both routes are valid for this test.
     peer = None
     start = time.monotonic()
     send = start+0.8
@@ -104,8 +104,9 @@ def mtu(client,server,app,echo,relay,remote):
                 valid.add(int.from_bytes(data[:4],"big"))
                 replies+=1
                 if len(valid)>=10 and drops and largest == 1273:
-                    print("mtu",client,server,largest,drops,replies,round(now-start,3),flush=True)
-                    return
+                    row = [client,server,largest,drops,len(valid),round(time.monotonic()-start,3)]
+                    print("mtu", *row, flush=True)
+                    return row
             elif addr==remote:
                 if len(data)>1273:
                     drops+=1
@@ -120,12 +121,17 @@ def mtu(client,server,app,echo,relay,remote):
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:]==["mtu"]:
+    if sys.argv[1:2]==["mtu"]:
+        import csv
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(4) as pool:
-            jobs=[pool.submit(run,c,s,"mtu") for c,s in PAIRS]
-            for job in jobs:
-                job.result()
+            jobs = [pool.submit(run,c,s,"mtu") for c,s in PAIRS]
+            rows = [job.result() for job in jobs]
+        if len(sys.argv) == 3:
+            with open(sys.argv[2], "w") as output:
+                w = csv.writer(output, lineterminator="\n")
+                w.writerow("client server max_down dropped_down unique_echoes elapsed_s".split())
+                w.writerows(rows)
         sys.exit()
 
     for pair in PAIRS:

@@ -1,7 +1,7 @@
 //! Blocking UDP adapters for embedding. Call on dedicated worker threads.
 //! The caller owns configuration, password derivation, binding and shutdown.
 use crate::session::{
-    HybridCache, HybridResponder, R, Session, dial_with_policy, respond_with_policy,
+    HybridCache, HybridResponder, R, Session, Sizes, dial_with_policy, respond_with_policy,
 };
 use std::{
     io::ErrorKind,
@@ -90,6 +90,17 @@ impl Client {
     /// Forward one application endpoint until stopped. An in-progress handshake
     /// can delay shutdown until its deadline. Reconnects retain the application socket.
     pub fn run(self, local: UdpSocket, psk: &[u8; 32], stop: &AtomicBool) -> R<()> {
+        self.run_with_window(local, psk, stop, (0, 0))
+    }
+    /// As run, with an initial inclusive interval of unavailable UDP
+    /// payload lengths. (0, 0) disables the initial interval.
+    pub fn run_with_window(
+        self,
+        local: UdpSocket,
+        psk: &[u8; 32],
+        stop: &AtomicBool,
+        (low, high): (u16, u16),
+    ) -> R<()> {
         let Self {
             server: dest,
             paths,
@@ -119,7 +130,14 @@ impl Client {
                 dial_with_policy(&wire, psk, mode == Handshake::Upgrade)
             };
             if let Ok(mut session) = result {
-                session.configure_link(mtu, calibrate)?;
+                session.configure_profile(
+                    Sizes {
+                        low,
+                        high,
+                        largest: mtu,
+                    },
+                    calibrate,
+                )?;
                 if cc {
                     session.enable_cc()
                 }
@@ -230,6 +248,17 @@ struct Peer {
 impl Server {
     /// Serve authenticated sessions with a separate connected upstream per session.
     pub fn run(self, wire: UdpSocket, psk: &[u8; 32], stop: &AtomicBool) -> R<()> {
+        self.run_with_window(wire, psk, stop, (0, 0))
+    }
+    /// As run, with an initial inclusive interval of unavailable UDP
+    /// payload lengths. An authenticated peer can update the interval.
+    pub fn run_with_window(
+        self,
+        wire: UdpSocket,
+        psk: &[u8; 32],
+        stop: &AtomicBool,
+        (low, high): (u16, u16),
+    ) -> R<()> {
         let Self {
             upstream: dest,
             idle,
@@ -296,7 +325,14 @@ impl Server {
                             if peers.contains_key(&session.id()) {
                                 continue;
                             }
-                            session.configure_link(mtu, calibrate)?;
+                            session.configure_profile(
+                                Sizes {
+                                    low,
+                                    high,
+                                    largest: mtu,
+                                },
+                                calibrate,
+                            )?;
                             if cc {
                                 session.enable_cc()
                             }

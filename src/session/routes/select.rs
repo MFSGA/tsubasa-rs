@@ -214,7 +214,7 @@ impl Routes {
                 }
             })
             .collect();
-        let ids = choose(&paths, self.carry, load);
+        let ids = choose(&paths, self.limit(), load);
         self.steady = steady(&paths, &ids, self.steady, load);
         for c in &paths {
             let r = &mut self.entries[c.id];

@@ -182,13 +182,14 @@ impl Session {
         token: u32,
         data: &[u8],
     ) -> R<()> {
-        if !self.streams_available() || data.is_empty() || data.len() > self.stream_payload_limit()
-        {
+        let shape = self.shape();
+        let short = self.tx.short
+            && self.streams.heard.iter().find(|&&n| n as u8 == token as u8) == Some(&token);
+        let header = shape.header(data.len(), short.then_some(2));
+        if !self.streams_available() || data.is_empty() || header.is_none() {
             return Err("stream not negotiated or exceeds wire limit".into());
         }
-        let mut frame = if self.tx.short
-            && self.streams.heard.iter().find(|&&n| n as u8 == token as u8) == Some(&token)
-        {
+        let mut frame = if header == Some(2) {
             vec![19, token as u8]
         } else {
             let mut h = vec![15];
@@ -197,11 +198,13 @@ impl Session {
             h
         };
         frame.extend(data);
+        frame.resize(shape.padded(frame.len()), 0);
         // The upstream stream sender paces from tunnel reports. Include
         // the delivery sample in the same datagram as the stream TALLY.
         if data[0] == 0 && self.routes.entries[id].stats.packets > 0 {
             let (tag, value) = self.report_value(id);
-            if frame.len() + value.len() + 4 + self.overhead() <= self.wire_limit() {
+            let full = frame.len() + value.len() + 4;
+            if shape.fits(full) && shape.padded(full) == full {
                 frame[0] |= 128;
                 frame.extend([tag, value.len() as u8]);
                 frame.extend(&value);

@@ -87,6 +87,7 @@ pub(super) struct Routes {
     epoch: Instant,
     evaluated: Option<Instant>,
     carry: usize,
+    peer_limit: Option<(u16, usize)>,
     load: f64,
     load_rate: f64,
     rate: f64,
@@ -106,6 +107,7 @@ impl Default for Routes {
             epoch: Instant::now(),
             evaluated: None,
             carry: 0,
+            peer_limit: None,
             load: 0.,
             load_rate: 0.,
             rate: 0.,
@@ -115,6 +117,38 @@ impl Default for Routes {
     }
 }
 impl Routes {
+    // The client repeats CARRY behind data until it is acknowledged.
+    // A single-port server uses its limit only with the Few bit set.
+    pub(super) fn carry_field(
+        &mut self,
+        field: &crate::Field<'_>,
+        seen: &mut std::collections::BTreeMap<u8, u16>,
+    ) {
+        if field.tag != 0x12 || field.value.len() != 3 {
+            return;
+        }
+        let v = u16::from_be_bytes([field.value[0], field.value[1]]);
+        if self
+            .peer_limit
+            .is_none_or(|(old, _)| v.wrapping_sub(old) as i16 > 0)
+        {
+            let mode = field.value[2];
+            let count = if mode & 0x40 != 0 {
+                usize::from(mode & 0x3f).min(PATHS)
+            } else {
+                0
+            };
+            self.peer_limit = Some((v, count));
+            self.evaluated = None;
+        }
+        seen.insert(field.tag, self.peer_limit.unwrap().0);
+    }
+    fn limit(&self) -> usize {
+        match (self.carry, self.peer_limit.map_or(0, |v| v.1)) {
+            (n, 0) | (0, n) => n,
+            (n, m) => n.min(m),
+        }
+    }
     pub(super) fn stream_paths(&mut self, now: Instant, busy: bool) -> (Vec<usize>, usize) {
         if busy {
             self.busy = Some(now);
@@ -135,7 +169,7 @@ impl Routes {
                 .unwrap_or(self.steady);
             ids.push(fallback);
         }
-        (ids, self.carry)
+        (ids, self.limit())
     }
     pub(super) fn steady(&self) -> usize {
         self.steady
@@ -151,7 +185,7 @@ impl Routes {
         let busy = self.busy_at(now);
         self.entries
             .iter()
-            .filter_map(|r| r.probe_at(now, busy, self.carry > 0))
+            .filter_map(|r| r.probe_at(now, busy, self.limit() > 0))
             .min()
     }
     pub(super) fn add(&mut self, socket: &UdpSocket) -> R<()> {
@@ -321,7 +355,7 @@ impl Session {
         let busy = self.routes.busy_at(now);
         for id in 0..self.routes.entries.len() {
             if self.routes.entries[id]
-                .probe_at(now, busy, self.routes.carry > 0)
+                .probe_at(now, busy, self.routes.limit() > 0)
                 .is_some_and(|at| now >= at)
             {
                 self.send_on(id, sock, peer, vec![0x43])?;
@@ -338,6 +372,9 @@ impl Session {
     ) -> R<()> {
         if self.chain.is_some() {
             return Err("upgrade pending".into());
+        }
+        if matches!(frame[0], 8 | 22 | 24) {
+            self.shape_repair(&mut frame);
         }
         let r = &mut self.routes.entries[id];
         r.path.mark(&mut frame);
@@ -442,5 +479,32 @@ mod tests {
         assert_eq!(routes.entries[2].peer, Some(a));
         routes.learn(2, Some(b), 5).unwrap();
         assert_eq!(routes.entries[2].peer, Some(b));
+    }
+}
+
+#[test]
+fn carry_ack_does_not_relax_local_limit() {
+    let mut routes = Routes {
+        carry: 3,
+        ..Default::default()
+    };
+    let mut seen = std::collections::BTreeMap::new();
+    for (v, flags, effective, ack) in [
+        (65535u16, 1, 3, 65535u16),
+        (0, 0x42, 2, 0),
+        (65535, 0, 2, 0),
+        (1, 0x48, 3, 1),
+        (2, 0x41, 1, 2),
+    ] {
+        let [a, b] = v.to_be_bytes();
+        routes.carry_field(
+            &crate::Field {
+                tag: 0x12,
+                value: &[a, b, flags],
+            },
+            &mut seen,
+        );
+        assert_eq!(routes.limit(), effective);
+        assert_eq!(seen[&0x12], ack);
     }
 }

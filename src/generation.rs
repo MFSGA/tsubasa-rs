@@ -136,6 +136,19 @@ impl Codec {
     pub fn arrived(&mut self, counter: u64) {
         self.adapt.arrived(counter, Instant::now());
     }
+    // Short repairs carry a truncated generation and an implicit symbol
+    // length. Use the full form when an interior drop band requires padding.
+    pub(crate) fn expand_repair(&self, frame: &mut Vec<u8>) {
+        let low = u16::from_be_bytes([frame[1], frame[2]]);
+        let id = crate::nearest(self.id.into(), low.into(), 16) as u32;
+        let mut full = vec![8];
+        full.extend(id.to_be_bytes());
+        full.extend((u16::from(frame[3]) + 1).to_be_bytes());
+        full.extend(((frame.len() - 5) as u16).to_be_bytes());
+        full.extend(crate::fec::seed(id, frame[4].into()).to_be_bytes());
+        full.extend(&frame[5..]);
+        *frame = full;
+    }
     pub fn begin_message(&mut self, bytes: usize, parts: usize) -> bool {
         self.grouping.begin(
             bytes,

@@ -22,6 +22,7 @@ pub fn run(role: &str) -> R<()> {
     let mut paths = 1usize;
     let mut mtu = 0u16;
     let mut calibrate = client;
+    let mut window = (0, 0);
     let mut mode = Handshake::Ordinary;
     let mut cc = false;
     let mut fec = false;
@@ -44,6 +45,24 @@ pub fn run(role: &str) -> R<()> {
             if !(508..=2048).contains(&mtu) {
                 return Err("MTU must be 508..=2048".into());
             }
+            continue;
+        }
+        if flag == "-window" {
+            let value = options.next().ok_or("missing window")?.trim();
+            window = match value {
+                "auto" | "0" | "none" | "" => (0, 0),
+                _ => {
+                    let (low, high) = value
+                        .split_once('-')
+                        .ok_or("window expects LO-HI (IPv4 total lengths)")?;
+                    let low = low.trim().parse::<u16>()?;
+                    let high = high.trim().parse::<u16>()?;
+                    if low > high {
+                        return Err("inverted window".into());
+                    }
+                    (low.saturating_sub(28), high.saturating_sub(28))
+                }
+            };
             continue;
         }
         if client && let Some(on) = flag.strip_prefix("-calibrate=") {
@@ -97,13 +116,13 @@ pub fn run(role: &str) -> R<()> {
             paths,
             transport,
         }
-        .run(local, &psk, &stop)
+        .run_with_window(local, &psk, &stop, window)
     } else {
         Server {
             upstream: dest,
             idle: interval,
             transport,
         }
-        .run(local, &psk, &stop)
+        .run_with_window(local, &psk, &stop, window)
     }
 }

@@ -28,9 +28,11 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   Congestion control with `-cc` implements delivery estimation and pacing.
   StreamPeer also tests a retained bandwidth estimate on a new connection.
   The recovery state machine has a synthetic comparison against the Go code.
-  Loss heuristics and path selection still differ. Link sizing covers probes, declared limits and a coarse search with
-  bisection. A detected loss band can reduce fragment capacity below the
-  band. The Go calibrator uses a different statistical confidence test.
+  Some loss heuristics and path selection still differ. The receiver's
+  size survey uses control probes, confirmation based on observed losses,
+  distinct band and MTU searches and retries after silence. It matched 60
+  synthetic reference surveys. Packet sizing matched 45,090 plans. The
+  outgoing bitmap search and triggers still differ from Go.
 - Hybrid Streams support byte delivery, half-close, reset, credit updates,
   stripe repairs, gap feedback and retry timers. UDP flows support in-band
   and separate packets. The Rust sender uses groups of 64 to 256
@@ -40,8 +42,7 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   for up to eight previous sessions. Replacement with a smaller packet
   limit is rejected. Multipath Streams have independent repair groups,
   pacing and reorder feedback. Learned burst speeds and long-running tests
-  on physically distinct networks
-  still need work.
+  on physically distinct networks still need work.
   The embedding application must implement target policy and connections.
   Chimera Client and Server have not been linked or deployed.
 - The commands accept explicit IP endpoints. Full

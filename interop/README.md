@@ -397,3 +397,26 @@ in the pinned Go tree and checks its output byte for byte.
 Use `python3 -B interop/lanes.py target/stress.csv 30 cut` for thirty
 interruption trials per pair. To exercise all three scenarios, omit
 the last argument.
+
+### Size surveys and packet sizing
+
+`./interop/compare-calibration.sh` runs the Go calibrator on five ceilings
+and twelve synthetic delivery patterns, including disjoint ranges, partial
+controls, missing requests, a lower bound and silence. Rust receives the
+same jittered grid. The script compares the two edges, ceiling, number of
+requests and probe and reply counts. It also compares header choice, fragment
+count and first and last wire lengths with Go's planner for 45,090 inputs.
+
+`python3 -B interop/profiles.py target/profiles.csv` configures both commands
+with IPv4 window 421–564 and MTU 1273. The relay discards UDP lengths
+393–536 and those over 1273 after a warm-up exchange. All 335 echoes per
+pair and FEC mode must match, including an interior-band final fragment and
+a 65,507-byte message. The 537 columns count packets of exactly that size,
+including data already that long. The test requires zero drops.
+
+`python3 -B interop/link_checks.py mtu target/mtu.csv` runs four isolated
+relays concurrently. Only the reply direction is limited to 1273 bytes.
+A success requires an observed packet of exactly 1273 bytes, an observed
+oversize drop, and at least ten distinct 4,132-byte replies. Elapsed time
+starts after process launch, including the initial 800 ms wait. The server
+can learn the ceiling from ACK bitmaps before the reverse survey finishes.

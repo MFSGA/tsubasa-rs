@@ -19,7 +19,16 @@ compact data frames are negotiated. The hybrid client remembers paths where
 thirds can be used for a later handshake. The client calibrates by default.
 Use `-calibrate=false` to disable the periodic survey or `-mtu N` on either
 end for a UDP payload ceiling of 508–2048 bytes (default 1452). Reactive
-size probes can still run after apparent loss of large packets. See the [test matrix](interop/README.md)
+size probes can still run after apparent loss of large packets.
+For a manual interval use `-window 421-564` on both commands with
+`-calibrate=false` on the client. This option takes IPv4 total lengths.
+The library takes UDP payload lengths, here 393–536. `Session::configure_profile`
+and the blocking adapters' `run_with_window` apply this setting. When a size
+in that interval would be sent, a length-bearing frame can be padded to
+537 bytes. A window extending through the ceiling lowers the usable limit.
+`Session::next_send` includes pending reverse probes and declarations.
+
+See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
 
 The [incremental comparison](interop/results/wire.md) includes Go→Go,
