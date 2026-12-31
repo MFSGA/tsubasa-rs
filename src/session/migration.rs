@@ -9,31 +9,34 @@ const PLACE: u8 = 0x16;
 const GRACE: Duration = Duration::from_secs(2);
 const MAX_OLD: usize = 8;
 
-struct Pending {
-    proof: Vec<u8>,
-    created: Instant,
-    due: Instant,
-    attempt: usize,
-    seen: bool,
-}
+// In addition to the declaration's ordinary retries, the relay sends
+// a fresh proof on the replacement transport at both grace-period offsets.
+const REMIND: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(150),
+    Duration::from_millis(600),
+];
 
 #[derive(Default)]
 pub(super) struct Notice {
-    pending: Option<Pending>,
+    pub(super) declaration: declaration::Declaration,
+    reminders: Option<(Instant, usize)>,
     received: Option<(u16, Vec<u8>)>,
 }
 
 impl Notice {
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.pending.as_ref().map(|v| v.due)
+        self.declaration
+            .deadline()
+            .into_iter()
+            .chain(self.reminders.map(|(start, i)| start + REMIND[i]))
+            .min()
+    }
+    fn stop(&mut self) {
+        self.reminders = None;
+        self.declaration.clear();
     }
     pub(super) fn observe(&mut self, f: &crate::Field<'_>, seen: &mut BTreeMap<u8, u16>) {
-        if f.tag == 2
-            && f.value.as_chunks::<3>().0.contains(&[PLACE, 0, 1])
-            && let Some(p) = &mut self.pending
-        {
-            p.seen = true;
-        }
         if f.tag != PLACE || f.value.len() < 2 + 24 + 6 {
             return;
         }
@@ -57,16 +60,17 @@ impl Session {
         Some(u32::from_be_bytes(p.get(..4)?.try_into().ok()?))
     }
     fn start_move(&mut self, old: &mut Session, now: Instant) -> R<()> {
+        self.prove_move(old, now)?;
+        self.migration.reminders = Some((now, 0));
+        Ok(())
+    }
+    fn prove_move(&mut self, old: &mut Session, now: Instant) -> R<()> {
         let mut frame = vec![3, 1];
         frame.extend(self.id.to_be_bytes());
         let proof = old.tx.seal(&frame).map_err(|_| "cannot seal move")?;
-        self.migration.pending = Some(Pending {
-            proof,
-            created: now,
-            due: now,
-            attempt: 0,
-            seen: false,
-        });
+        if !self.migration.declaration.publish(PLACE, &proof, now) {
+            return Err("cannot declare session move".into());
+        }
         Ok(())
     }
     fn verify_move(&self, old: &mut Session) -> R<()> {
@@ -83,36 +87,6 @@ impl Session {
             } if [*a, *b, *c, *d] == self.id.to_be_bytes() => Ok(()),
             _ => Err("move does not name this session".into()),
         }
-    }
-    pub(super) fn send_move(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
-        let now = Instant::now();
-        let Some(p) = self.migration.pending.as_mut() else {
-            return Ok(());
-        };
-        if now < p.due {
-            return Ok(());
-        }
-        if now.saturating_duration_since(p.created) > GRACE {
-            self.migration.pending = None;
-            return Ok(());
-        }
-        let mut value = 1_u16.to_be_bytes().to_vec();
-        value.extend_from_slice(&p.proof);
-        let frame = encode(&Packet {
-            frame: Frame::Other { kind: 3, body: &[] },
-            report_requested: true,
-            fields: vec![crate::Field {
-                tag: PLACE,
-                value: &value,
-            }],
-        })?;
-        p.attempt += 1;
-        if p.seen || p.attempt == 6 {
-            self.migration.pending = None;
-        } else {
-            p.due = p.created + Duration::from_millis([20, 60, 150, 600, 1240][p.attempt - 1]);
-        }
-        self.transmit(sock, peer, frame)
     }
 }
 
@@ -189,8 +163,10 @@ impl<K: Eq> StreamPeer<K> {
             return Err("incompatible stream replacement".into());
         }
         next.inherit_reach(old, now);
-        self.connection
-            .check_move(next.stream_payload_limit_for(self.connection.token()))?;
+        self.connection.check_move(
+            next.stream_payload_limit_for(self.connection.token()),
+            next.repair_limit(),
+        )?;
         if next.initiator {
             next.start_move(old, now)?;
         } else {
@@ -231,6 +207,35 @@ impl<K: Eq> StreamPeer<K> {
         {
             self.retired.pop_front();
         }
+        if self.retired.is_empty() {
+            self.live.migration.stop();
+        }
+    }
+
+    fn announce_move(&mut self, sock: &UdpSocket, peer: SocketAddr, now: Instant) -> R<()> {
+        let Some((started, index)) = self.live.migration.reminders else {
+            return Ok(());
+        };
+        if now < started + REMIND[index] {
+            return Ok(());
+        }
+        // Only the immediate predecessor authorizes this handover. Older
+        // sockets can still deliver in-flight data but never supersede it.
+        let Some((until, old)) = self.retired.back_mut() else {
+            self.live.migration.stop();
+            return Ok(());
+        };
+        if now >= *until {
+            self.live.migration.stop();
+            return Ok(());
+        }
+        let next = REMIND.partition_point(|&delay| started + delay <= now);
+        if index > 0 {
+            self.live.prove_move(old, now)?;
+        }
+        self.live.transmit(sock, peer, vec![0x43])?;
+        self.live.migration.reminders = (next < REMIND.len()).then_some((started, next));
+        Ok(())
     }
 
     /// Consume packets queued during negotiation or a switch.
@@ -278,7 +283,9 @@ impl<K: Eq> StreamPeer<K> {
     /// Write only through the active session. Limit each turn so a busy
     /// stream cannot indefinitely delay servicing other sockets.
     pub fn flush(&mut self, socket: &UdpSocket, peer: SocketAddr) -> R<usize> {
-        self.retire(Instant::now());
+        let now = Instant::now();
+        self.retire(now);
+        self.announce_move(socket, peer, now)?;
         self.live.flush(socket, peer)?;
         self.live.answer(socket, peer)?;
         self.live.flush_stream(socket, peer, &mut self.connection)
@@ -486,6 +493,26 @@ mod tests {
     }
 
     #[test]
+    fn temporary_sweep_does_not_prevent_replacing_a_lost_path() {
+        let (a, _) = pair();
+        let mut c = StreamPeer::new(1, a, 7).unwrap();
+        let id = c.connection().open("wide").unwrap();
+        c.connection().write(id, &[1; 3000]).unwrap();
+        let t = Instant::now();
+        while c.connection().poll_transmit(t).is_some() {}
+        // No report has yet confirmed this provisional ceiling.
+        c.live.routes.entries[0].reach.too_big(850);
+        let (next, _) = pair();
+        let before = next.stream_payload_limit();
+        c.replace(&1, next, Instant::now()).unwrap();
+        let current = c.live.stream_payload_limit();
+        assert!(current < 508 && current < before);
+        assert!(c.connection.check_move(current, current).is_err());
+        assert_eq!(c.connection.packet_limit(), current);
+        assert_eq!(c.live.repair_limit(), before);
+    }
+
+    #[test]
     fn idle_peer_can_follow_a_smaller_usable_profile() {
         let (a, _) = pair();
         let mut c = StreamPeer::new((), a, 7).unwrap();
@@ -532,11 +559,12 @@ mod tests {
         let new = next.id();
         let t = Instant::now();
         c.replace(&1, next, t).unwrap();
-        c.live.send_move(&outgoing, addr).unwrap();
+        c.announce_move(&outgoing, addr, t).unwrap();
         let mut buf = [0; 1500];
         incoming.recv(&mut buf).unwrap(); // discard first notice
-        c.live.migration.pending.as_mut().unwrap().due = Instant::now();
-        c.live.send_move(&outgoing, addr).unwrap();
+        // The next ordinary packet carries the outstanding declaration,
+        // even before the standalone timer comes due.
+        c.live.transmit(&outgoing, addr, vec![3]).unwrap();
         let len = incoming.recv(&mut buf).unwrap();
         candidate.receive(&buf[..len]).unwrap();
         assert_eq!(candidate.replaces(), Some(old));
@@ -561,5 +589,79 @@ mod tests {
         assert_eq!(s.session().id(), new);
         assert!(s.accepts(old, t + GRACE - Duration::from_millis(1)));
         assert!(!s.accepts(old, t + GRACE));
+    }
+
+    #[test]
+    fn a_confirmed_move_still_gets_fresh_proofs_on_the_grace_clock() {
+        let (a, mut old) = pair();
+        let (next, mut candidate) = pair();
+        let mut c = StreamPeer::new("one", a, 5).unwrap();
+        let outgoing = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let incoming = UdpSocket::bind("127.0.0.1:0").unwrap();
+        incoming
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let addr = incoming.local_addr().unwrap();
+        let t = Instant::now();
+        c.replace(&"one", next, t).unwrap();
+        let ms = Duration::from_millis;
+        let mut buf = [0; 1452];
+        for (i, offset) in [0, 150, 600].into_iter().enumerate() {
+            assert_eq!(c.live.migration.deadline(), Some(t + ms(offset)));
+            let version = i as u8 + 1;
+            c.announce_move(&outgoing, addr, t + ms(offset)).unwrap();
+            let len = incoming.recv(&mut buf).unwrap();
+            candidate.receive(&buf[..len]).unwrap();
+            assert_eq!(
+                candidate.migration.received.as_ref().unwrap().0,
+                u16::from(version)
+            );
+            // Opening a proof on each reminder checks it was freshly
+            // sealed and still refers to the same predecessor.
+            candidate.verify_move(&mut old).unwrap();
+            c.live.confirm(&[PLACE, 0, version - 1], t + ms(offset + 1));
+            assert!(c.live.migration.declaration.deadline().is_some());
+            if i < 2 {
+                c.live.confirm(&[PLACE, 0, version], t + ms(offset + 2));
+                assert_eq!(c.live.migration.declaration.deadline(), None);
+            }
+        }
+        c.retire(t + GRACE);
+        assert_eq!(c.live.migration.deadline(), None);
+        assert!(!c.accepts(old.id(), t + GRACE));
+    }
+
+    #[test]
+    fn a_full_stream_flight_can_identify_the_replaced_session() {
+        let (a, mut old) = pair();
+        let mut c = StreamPeer::new(1, a, 7).unwrap();
+        let id = c.connection().open("stream").unwrap();
+        c.connection().write(id, &[7; 32768]).unwrap();
+        let (next, mut candidate) = pair();
+        let outgoing = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let incoming = UdpSocket::bind("127.0.0.1:0").unwrap();
+        incoming
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let addr = incoming.local_addr().unwrap();
+        let now = Instant::now();
+        c.replace(&1, next, now).unwrap();
+        assert!(c.live.move_room() >= 36);
+        c.flush(&outgoing, addr).unwrap();
+        let mut buf = [0; 2048];
+        loop {
+            let n = incoming.recv(&mut buf).unwrap();
+            if n < 800 {
+                continue;
+            }
+            assert!(n <= c.live.wire_limit());
+            candidate.receive(&buf[..n]).unwrap();
+            break;
+        }
+        assert_eq!(candidate.replaces(), Some(old.id()));
+        candidate.verify_move(&mut old).unwrap();
+        assert_eq!(candidate.take_stream_packet().unwrap().0, 7);
+        c.live.confirm(&[PLACE, 0, 1], Instant::now());
+        assert_eq!(c.live.move_room(), 0);
     }
 }

@@ -436,6 +436,22 @@ finding stalls and regressions. They do not characterize a physical link.
   Go→Rust startup. See the four lanes CSVs ending in `incomplete`.
   The same strict lane checks passed on the rerun. A second timeout
   probe can take another current path in Rust.
+- [Moving under load](place/summary.csv) matched 5,120 declaration
+  transitions including PLACE. The first [notice loss](place/unversioned.csv)
+  and [proof loss](place/proof-before.csv) runs stopped during Rust→Rust
+  replacement when a provisional size limit excluded outstanding repairs.
+  With the permanent repair limit and versioned reminders,
+  [40 transfers](place/reminders.csv) finished. Reserving space on data for
+  an unconfirmed proof reduced the Rust→Rust median first reply from
+  [18.411](place/proof-none.csv) to [8.750 ms](place/proof-after.csv)
+  and peak waiting packets from 34 to 1 in the proof case.
+  The [six-session runs](place/series.csv) completed 72 transfers and 360
+  handovers with 12,027 opening losses. Rust server queues peaked at
+  65 packets and 91,703 bytes with zero drops. When uploads of 58 bytes
+  or more were blocked for 160 ms, median first replies were 181.972,
+  182.543, 176.258 and 173.970 ms. Blocking only 58–599 byte uploads
+  for 100 ms still caused median maximum read gaps of 115.541 and
+  131.188 ms on the two Rust server combinations.
 
 ## Migration fixture
 
@@ -510,6 +526,17 @@ least 58 bytes on each replacement, then 58–599 byte uploads for up to
 columns show maxima across the five replacement sessions for Rust servers.
 Each session must deliver at least 16 large packets in both directions
 and server-side queue drops must remain zero when measured.
+
+For longer interruptions, run
+`python3 -B interop/pressure.py out.csv 3 series opening proof deaf notices smaller cutover`.
+After the first discarded packet on a replacement port, proof continues
+to discard uploads of 58–599 bytes until a large reply is forwarded
+or 250 ms elapse. Notices discards the same sizes for 100 ms even
+when a reply arrives. Deaf discards every upload of at least 58 bytes
+for 160 ms. The proxy classifies by size and direction only. Each
+`resumeN_ms` measures from the first discard on port N to its first
+forwarded reply of 600 bytes or more. Intervals include propagation
+delay after the first large upload and may overlap old-session traffic.
 
 ## A long pause with one path disconnected
 

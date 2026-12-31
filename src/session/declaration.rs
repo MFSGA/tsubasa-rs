@@ -33,6 +33,13 @@ impl Declaration {
         self.next = None;
         self.wire.clear();
     }
+    fn pending_bytes(&self) -> usize {
+        if self.next.is_some() {
+            self.wire.len()
+        } else {
+            0
+        }
+    }
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.next
     }
@@ -81,8 +88,27 @@ impl Session {
     pub fn declaration_rtt(&self) -> Option<Duration> {
         (!self.round.is_zero()).then_some(self.round)
     }
-    pub(super) fn declarations(&mut self) -> [&mut Declaration; 2] {
-        [&mut self.link.declaration, &mut self.reports.declaration]
+    // During migration the receiver needs the proof before it can
+    // dispatch buffered Streams packets. Reserve its place after the
+    // version confirmations and any size declaration that go first.
+    pub(super) fn move_room(&self) -> usize {
+        let place = self.migration.declaration.pending_bytes();
+        if place == 0 {
+            return 0;
+        }
+        let seen = if self.seen.is_empty() {
+            0
+        } else {
+            2 + 3 * self.seen.len()
+        };
+        2 + seen + self.link.declaration.pending_bytes() + place
+    }
+    pub(super) fn declarations(&mut self) -> [&mut Declaration; 3] {
+        [
+            &mut self.link.declaration,
+            &mut self.migration.declaration,
+            &mut self.reports.declaration,
+        ]
     }
     pub(super) fn confirm(&mut self, entries: &[u8], now: Instant) {
         let mut round = self.round;
@@ -170,8 +196,9 @@ impl Session {
 fn declaration_trace() {
     let zero = Instant::now();
     let ms = Duration::from_millis;
-    for case in 0..64 {
-        let mut ds: [Declaration; 2] = Default::default();
+    for case in 0..128 {
+        let tags: &[u8] = if case < 64 { &[17, 23] } else { &[17, 22, 23] };
+        let mut ds = Vec::from_iter(tags.iter().map(|_| Declaration::default()));
         let mut round = Duration::ZERO;
         let handshake = ms((case * 7 % 140) as u64);
         let mut at = zero;
@@ -180,19 +207,27 @@ fn declaration_trace() {
             if step == 0 || step == 13 || step == 25 {
                 ds[0].publish(17, &[1, 137, 2, 24, 3, 180 + (step / 25) as u8], at);
             }
+            if case >= 64 && matches!(step, 0 | 5 | 18) {
+                ds[1].publish(22, &[step as u8; 30], at);
+            }
             if step == 0 || step == 9 || step == 21 || step == 34 {
-                ds[1].publish(23, &[0, 0, 78, 32 + step as u8], at);
+                ds[tags.len() - 1].publish(23, &[0, 0, 78, 32 + step as u8], at);
             }
             if step % 4 == 2 {
-                let k = (step / 4 + case) % 2;
+                let k = (step / 4 + case) % tags.len();
                 let [a, b] = ds[k]
                     .version
                     .wrapping_sub(u16::from((case + step) % 5 == 0))
                     .to_be_bytes();
-                ds[k].seen(&[[17, 23][k], a, b], at, &mut round);
+                ds[k].seen(&[tags[k], a, b], at, &mut round);
             }
             let mut bytes = Vec::new();
-            let room = [0, 7, 8, 9, 10, 11, 17, 18, 19, 48][(case * 7 + step * 3) % 10];
+            let i = (case * 7 + step * 3) % 10;
+            let room = if case < 64 {
+                [0, 7, 8, 9, 10, 11, 17, 18, 19, 48][i]
+            } else {
+                [0, 8, 10, 33, 34, 35, 42, 44, 51, 52][i]
+            };
             let rtt = if round.is_zero() { handshake } else { round };
             for d in &mut ds {
                 let left = room - bytes.len();

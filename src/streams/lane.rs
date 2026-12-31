@@ -485,6 +485,7 @@ impl Connection {
         now: Instant,
         remaining: usize,
         reports: usize,
+        declaration: usize,
     ) -> R<Option<Transmission>> {
         let mut demand = self.demand();
         let probing = self.clock.forced != 0
@@ -531,9 +532,13 @@ impl Connection {
             && view.policy.compact
             && !self.encoder.owed()
             && (self.waiting() || self.queued > 0 && self.queued <= 4 * self.mtu);
-        let Some(data) =
-            self.poll_reserved(now, if duplicate { copy::ROOM } else { 0 }, reports, avoid)
-        else {
+        // Never split an existing symbol or an application datagram for
+        // control fields. Constrain only the packing of new stream bytes.
+        let mut room = if duplicate { copy::ROOM } else { 0 };
+        if self.mtu >= MIN_PACKET + room + declaration {
+            room += declaration;
+        }
+        let Some(data) = self.poll_reserved(now, room, reports, avoid) else {
             if self.queued > 0 {
                 for other in views {
                     if self.picker.search.uses(other.id) || self.picker.main == Some(other.id) {
@@ -724,7 +729,7 @@ fn path_reports_share_the_packet_but_are_charged_outside_the_stream() {
         let views = [example(0)];
         c.prepare_paths(&views, 1, t);
         c.feedback.received(t, true, true);
-        let tx = c.poll_on(&views, t, 2, reserved).unwrap().unwrap();
+        let tx = c.poll_on(&views, t, 2, reserved, 0).unwrap().unwrap();
         assert_eq!(tx.data[0], 0);
         assert!(tx.data.len() + reserved <= 1120);
         assert!(wire::carries(&tx.data));
@@ -797,7 +802,7 @@ fn helper_takes_bulk_bytes_and_leaves_control_and_short_work_for_first() {
     c.clock.ticks[0].next = Some(t + Duration::from_millis(8));
     c.feedback.received(t, true, true);
     let before = c.streams[&short].waiting_bytes;
-    let tx = c.poll_on(&views, t, 2, 21).unwrap().unwrap();
+    let tx = c.poll_on(&views, t, 2, 21, 0).unwrap().unwrap();
     assert_eq!(tx.id, 1);
     assert!(tx.copies.is_empty());
     assert_eq!(c.feedback.due, Some(t));
@@ -861,13 +866,13 @@ fn probe_pair_uses_distinct_current_paths_without_waiting_for_window_space() {
             c.tunnel_flight(path.id, 0, path.budget.window, Some(now));
         }
         c.prepare_paths(&[a, b], 0, due);
-        assert_eq!(c.poll_on(&[a, b], due, 2, 0).unwrap().unwrap().id, 0);
+        assert_eq!(c.poll_on(&[a, b], due, 2, 0, 0).unwrap().unwrap().id, 0);
         assert_eq!(c.clock.forced, 1);
         // A pure report in between does not change the first probe.
         c.clock.lane = 1;
         c.clock.charge(0, 32, 0, 0, due, schedule::Kind::Other);
         assert_eq!(
-            c.poll_on(&[a, b], due, 1, 0).unwrap().unwrap().id,
+            c.poll_on(&[a, b], due, 1, 0, 0).unwrap().unwrap().id,
             usize::from(!stale)
         );
         assert_eq!(c.clock.forced, 0);

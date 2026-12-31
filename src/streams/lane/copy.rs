@@ -136,7 +136,7 @@ fn duplicate_is_coded_once_and_can_arrive_in_either_order() {
             p.policy.compact = true;
         }
         c.prepare_paths(&v, 2, now);
-        let tx = c.poll_on(&v, now, 2, 0).unwrap().unwrap();
+        let tx = c.poll_on(&v, now, 2, 0, 0).unwrap().unwrap();
         assert_eq!(tx.copies.len(), 1);
         let (other, copy) = &tx.copies[0];
         assert_ne!(tx.id, *other);

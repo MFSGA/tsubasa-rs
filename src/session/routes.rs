@@ -386,7 +386,7 @@ impl Session {
         if matches!(frame[0], 8 | 22 | 24) {
             self.shape_repair(&mut frame);
         }
-        if carries || frame[0] & 63 == 3 {
+        if carries || matches!(frame[0] & 63, 3 | 15 | 19) {
             self.ask_on_data(&mut frame, Instant::now());
         }
         if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 20..=24) {

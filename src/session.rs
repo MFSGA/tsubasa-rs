@@ -455,7 +455,6 @@ impl Session {
         {
             self.answer(sock, peer)?;
         }
-        self.send_move(sock, peer)?;
         self.flush_link(sock, peer)?;
         self.send_request(sock, peer)?;
         self.probe_paths(sock, peer)?;

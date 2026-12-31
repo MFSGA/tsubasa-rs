@@ -256,11 +256,18 @@ any explicit `set_packet_limit` cap. `packet_limit()` reports the current
 budget. A narrower path splits queued bytes without charging flow credit
 again. Already numbered packets keep their stripe membership and can be
 recovered with two shorter symbols. Replacement fails before switching
-if the new path cannot carry even those repairs. An oversized queued
+if the negotiated ceiling and configured window cannot carry even those
+repairs. A provisional path limit after a switch restricts new data without
+invalidating repairs for the predecessor's packets. An oversized queued
 in-band datagram is dropped and counted by `coding_stats()`.
 
 A replacement may receive data while the host waits for the move
-notification. Use `Session::set_stream_queue_limit` to bound pending
+notification. The initiator sends a versioned PLACE proof immediately.
+While awaiting confirmation it reserves space alongside new stream data
+and retries on the declaration timer. Further reminders at 150 and 600 ms
+use the immediate predecessor, even when several retired sessions can
+still deliver data. The host must drive `flush` on the new socket throughout
+the transition. Use `Session::set_stream_queue_limit` to bound pending
 Streams payloads per session (2,048 bytes to 32 MiB, default 32 MiB).
 There is also a 262,144-packet cap. Lowering the limit preserves existing
 entries. Excess arrivals count as dropped and reliable data can be

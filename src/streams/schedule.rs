@@ -710,7 +710,7 @@ mod tests {
             while c.poll_transmit(start).unwrap().len() < 800 {}
             assert!(c.queued > 0 && !c.sent.is_empty());
             let written = c.written;
-            c.check_move(700).unwrap();
+            c.check_move(700, 700).unwrap();
             c.follow_limit(700).unwrap();
             c.moved(start);
             if budget {

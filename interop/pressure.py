@@ -25,7 +25,7 @@ def trial(client, server, mode, run=1, series=False):
     ceilings = (1452, 948, 1273, 1024, 1452, 948) if series else (1452, 948, 948)
     milestones = [i * 16 * 80 * 1024 for i in range(1, 6)] if series else [SIZE // 4, SIZE * 2 // 3]
     n = len(delays)
-    if HOST != "127.0.0.1" or mode not in ("late", "cutover", "smaller", "outage", "opening"):
+    if HOST != "127.0.0.1" or mode not in ("late", "cutover", "smaller", "outage", "opening", "notices", "deaf", "proof"):
         raise ValueError("unexpected migration fixture")
     with ExitStack() as stack:
         def bind():
@@ -50,7 +50,7 @@ def trial(client, server, mode, run=1, series=False):
         c = launch(client, "client", address(front))
         by_client, by_back, sessions, paths = {}, {}, {}, {}
         live = -1
-        muted = {}
+        muted, interrupted = {}, {}
         refused = 0
         first, last = [None] * n, [None] * n
         total = [[0] * n, [0] * n]
@@ -60,7 +60,9 @@ def trial(client, server, mode, run=1, series=False):
         start = time.monotonic()
         while c.poll() is None:
             now = time.monotonic()
-            if s.poll() is not None or now - start > 55:
+            if s.poll() is not None:
+                raise RuntimeError(("server exited", s.returncode, client, server, mode, live, total))
+            if now - start > 55:
                 raise TimeoutError((client, server, mode, total, lost, late, retired, large))
             while pending and pending[0][0] <= now:
                 _, _, path, down, tx, data, dst = heapq.heappop(pending)
@@ -94,13 +96,24 @@ def trial(client, server, mode, run=1, series=False):
                     tx, dst = by_client[src], remote
                     port = src
                 sid = data[:4]
-                if (mode == "opening" and not down and live >= 0 and sid != bytes(4)
-                        and port not in paths and len(data) >= 58):
-                    # The switch declaration may already share a packet
-                    # with the first data. Lose that first flight and short
-                    # follow-ups for 4 ms. Let subsequent bulk packets pass.
-                    if port not in muted or (now < muted[port] and len(data) < 600):
-                        muted.setdefault(port, now + .004)
+                if (mode in ("opening", "notices", "deaf", "proof") and not down and live >= 0
+                        and sid != bytes(4) and len(data) >= 58):
+                    # Lose the first packet carrying the new SID, potentially
+                    # already combined with data. Opening applies to short
+                    # packets until the first bulk flight. Notices continues
+                    # dropping short packets even when that flight has passed.
+                    # Deaf also drops the bulk flight. Tiny liveness packets
+                    # which cannot carry the declaration may still pass.
+                    if port not in paths and port not in muted:
+                        span = {"opening": .004, "notices": .10, "deaf": .16, "proof": .25}[mode]
+                        interrupted[port] = now
+                        muted[port] = now + span
+                        refused += 1
+                        continue
+                    if mode == "proof" and port in muted and port in paths and first[paths[port]] is not None:
+                        muted[port] = 0.
+                    if (now < muted.get(port, 0.) and (mode != "opening" or port not in paths)
+                            and (mode == "deaf" or len(data) < 600)):
                         refused += 1
                         continue
                 if sid == bytes(4) or (port not in paths and (down or len(data) < 600)):
@@ -146,7 +159,7 @@ def trial(client, server, mode, run=1, series=False):
         if mode == "outage" and client == "Rust" and int(row[-2]) != 2:
             raise ValueError(("expected both retired transports", row))
         if series:
-            if mode == "opening" and len(set(paths).intersection(muted)) != n - 1:
+            if mode in ("opening", "notices", "deaf", "proof") and len(set(paths).intersection(muted)) != n - 1:
                 raise ValueError(("missing initial loss", len(muted), paths))
             row.append(refused)
             if server == "Rust":
@@ -158,6 +171,9 @@ def trial(client, server, mode, run=1, series=False):
                 row += [max(v) for v in zip(*queue, strict=True)]
             else:
                 row += [""] * 3
+            ports = sorted(paths, key=paths.get)
+            row += [round(1000 * (first[i] - interrupted[port]), 3) if port in interrupted else ""
+                    for i, port in enumerate(ports[1:], start=1)]
         print(*row, flush=True)
         return row
 
@@ -166,7 +182,7 @@ if __name__ == "__main__":
     with open(sys.argv[1], "w") as output:
         w = csv.writer(output, lineterminator="\n")
         series = sys.argv[3:4] == ["series"]
-        w.writerow(columns(6) + "opening_drops queue_peak_packets queue_peak_bytes queue_drops".split() if series else columns(3))
+        w.writerow(columns(6) + "opening_drops queue_peak_packets queue_peak_bytes queue_drops".split() + [f"resume{i}_ms" for i in range(1,6)] if series else columns(3))
         modes = sys.argv[4:] if series else sys.argv[3:]
         for i in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for case in modes or ["late", "cutover", "smaller"]:

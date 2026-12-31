@@ -260,12 +260,15 @@ impl Connection {
     pub fn token(&self) -> u32 {
         self.token
     }
-    pub(crate) fn check_move(&self, limit: usize) -> R<()> {
-        let n = self.packet_cap.min(limit);
-        if self.closed || n < MIN_PACKET || !self.encoder.repairable(n) {
-            return Err(
-                "closed stream connection or replacement cannot carry outstanding repairs".into(),
-            );
+    pub(crate) fn check_move(&self, limit: usize, repair_limit: usize) -> R<()> {
+        if self.closed {
+            return Err("cannot migrate closed streams".into());
+        }
+        if self.packet_cap.min(limit) < MIN_PACKET {
+            return Err("replacement has no room for a stream packet".into());
+        }
+        if !self.encoder.repairable(self.packet_cap.min(repair_limit)) {
+            return Err("replacement cannot carry outstanding repairs".into());
         }
         Ok(())
     }

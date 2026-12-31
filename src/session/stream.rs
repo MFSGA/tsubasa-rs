@@ -199,6 +199,7 @@ impl Session {
                 Instant::now(),
                 64 - count,
                 self.feedback_room(again),
+                self.move_room(),
             )?
             else {
                 break;
@@ -294,6 +295,15 @@ impl Session {
     pub fn stream_payload_limit_for(&self, token: u32) -> usize {
         self.wire_limit()
             .saturating_sub(self.stream_overhead(token))
+    }
+    // A trial size learned on the previous link may be smaller than
+    // a half of a packet already coded. Only that backlog can use the
+    // permanent envelope while the new path rechecks its reach.
+    pub(super) fn repair_limit(&self) -> usize {
+        self.link
+            .shape(self.link.limit().into(), self.overhead())
+            .limit
+            .saturating_sub(self.overhead() + 7)
     }
     /// Payload limit with the full token and an explicit length.
     pub fn stream_payload_limit(&self) -> usize {
@@ -498,9 +508,17 @@ fn padded_stream_packet_can_report_two_paths_without_padding_inside_the_token() 
         .unwrap();
     let mut buf = [0u8; 1200];
     let n = dst.recv(&mut buf).unwrap();
-    assert_eq!(n, 531);
+    // Pad the envelope through the forbidden range. The outstanding
+    // report interval then rides with the two path delivery fields.
+    assert_eq!(n, 531 + 8);
     let plain = b.rx.open(&buf[..n]).unwrap();
     let packet = decode(&plain).unwrap();
+    assert!(
+        packet
+            .fields
+            .iter()
+            .any(|f| f.tag == 0x17 && f.value.len() == 6)
+    );
     assert_eq!(a.feedback_room(false), 0);
     let Frame::Other { kind: 15, body } = packet.frame else {
         panic!("expected length-bearing frame")
