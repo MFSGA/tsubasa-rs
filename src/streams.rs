@@ -106,6 +106,8 @@ pub struct CodingStats {
     pub watermark_pings: u64,
     pub sources: u64,
     pub groups: u64,
+    /// Open groups closed early by a selective report proving a gap.
+    pub gap_groups: u64,
     pub largest_group: usize,
     pub repairs: u64,
     /// Extra symbols scheduled when a lane or an old transport disappears.

@@ -481,6 +481,17 @@ finding stalls and regressions. They do not characterize a physical link.
   the first upload was lost. All [12 swaps](opening/swap.csv) finished.
   Their median maximum read gaps were 266.767, 274.399, 612.669 and
   458.972 ms. Fast contact alone offers no bound on outage recovery.
+- [Reviewing stripe gaps](review/summary.csv) matched 8,192 decisions
+  about unreported members of interleaved groups and 4,096 reactive repair
+  counts. The previous rules differed in 4,082 and 1,329 cases respectively.
+  [Earlier code](review/before.csv), [group changes](review/gaps-dev.csv)
+  and [both changes](review/gaps-both.csv) isolate the two steps. Median
+  repair counts for Rust clients went from 508 and 427.5 to 415.5 and 397
+  in those runs. In [40 final trials](review/gaps.csv) with 8,281 lost
+  and 4,099 delayed packets, all 320 MiB were returned correctly. Median
+  throughput was 256.797, 288.356, 314.594 and 317.048 Mbit/s and median
+  maximum read gaps were 2.466, 2.673, 2.762 and 2.244 ms.
+  [All 360 additional handovers](review/series.csv) completed.
 
 ## Migration fixture
 
@@ -789,6 +800,17 @@ a report interval in this fixture, adding eight bytes. Each client
 verifies 12 replies of 4,132 bytes, each triggered by 128 bytes. Reject
 a reply above the ceiling or fewer than 12 packets exactly at the cap.
 The four low-volume trials in a round run on separate ports concurrently.
+
+## Selective gaps across paths
+
+Run `python3 -B interop/lanes.py out.csv 10 gaps`. Each path adds 1.5 ms
+per direction. In both directions the relay counts packets of at least
+800 bytes separately on each port. Every 137 packets it discards numbers
+37 and 38 and delays number 82 by another 8 ms. It verifies all 8 MiB
+of inverted replies and EOF across sixteen streams on one session.
+`up0` through `down1` count packets before these losses. `held_up` and
+`held_down` count delayed packets. `rust_gap_groups` counts groups
+closed early by a selective report at the Rust client.
 
 ## Opening a secondary path
 

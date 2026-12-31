@@ -187,6 +187,14 @@ and `Connection::retained_fec()` for the effect on the receiver. The
 latter walks the live stripes and sums stored source and repair bytes.
 It excludes allocation overhead and application queues.
 
+A single TALLY can close several open groups early. Each group compares
+its confirmed source count with the members beyond the reorder window
+of its sending path. A truncated report leaves unmentioned later groups
+alone. Repairs already in flight delay further work when they still have
+a reasonable chance of covering the gap. Once enough symbols arrive,
+the sender waits for outstanding sources and repairs before sending one
+extra equation. `CodingStats::gap_groups` counts early closures.
+
 A pacing delay keeps the current FEC group open. A full congestion
 window starts a separate timer for the affected path, normally 2 ms.
 If the application runs out of work, the sender protects all unconfirmed

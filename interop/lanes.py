@@ -34,7 +34,7 @@ def trial(client, server, mode, run=1):
 
         def launch(lang, role, addr):
             exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
-            name = "flip" if mode == "flip" and lang == "Rust" and role == "client" else "lanes"
+            name = mode if mode in ("flip", "gaps") and lang == "Rust" and role == "client" else "lanes"
             p = subprocess.Popen([exe, role, addr, name], stdout=subprocess.PIPE, text=True)
             resources.callback(stop, p)
             return p
@@ -49,6 +49,8 @@ def trial(client, server, mode, run=1):
         large, lost, after = [[0, 0], [0, 0]], [0, 0], [0, 0]
         sid, cut, cut_at, gap = None, None, None, None
         pending, serial = [], 0
+        skipped = [[0, 0], [0, 0]]
+        held = [0, 0]
         opened = mode in ("start", "start_loss")
         began = None
         contact = [None, None]
@@ -130,10 +132,21 @@ def trial(client, server, mode, run=1):
                     continue
                 half = int(sum(large[1]) >= 2800)
                 faster = path == (int(down) ^ half)
+                extra = 0
                 if len(data) >= 800:
                     if mode == "flip":
                         coverage[half][down].append(faster)
                     large[down][path] += 1
+                    if mode == "gaps":
+                        # Independent per-path loss and reordering clocks.
+                        n = large[down][path]
+                        if n % 137 in (37, 38):
+                            skipped[down][path] += 1
+                            lost[down] += 1
+                            continue
+                        if n % 137 == 82:
+                            held[down] += 1
+                            extra = .008
                     if cut is not None:
                         after[down] += 1
                         if down and gap is None:
@@ -145,6 +158,9 @@ def trial(client, server, mode, run=1):
                     # Keep FIFO order within a path as the delays change.
                     arrived[down][path] = max(arrived[down][path], due)
                     heapq.heappush(pending, (arrived[down][path], serial, tx, data, dst))
+                elif mode == "gaps":
+                    serial += 1
+                    heapq.heappush(pending, (time.monotonic()+.0015+extra, serial, tx, data, dst))
                 elif opened:
                     serial += 1
                     heapq.heappush(pending, (time.monotonic()+.0025, serial, tx, data, dst))
@@ -172,10 +188,16 @@ def trial(client, server, mode, run=1):
         if mode == "flip" and client == "Rust":
             helper = list(map(int, line[3:5]))
             del line[3:5]
+        if mode == "gaps":
+            if min(lost) < 40 or min(held) < 20:
+                raise ValueError(("missing gaps", lost, held))
+            closed = int(line.pop(3)) if client == "Rust" else ""
         us = int(line[3])
         result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
                   *large[0], *large[1], cut, *lost, *after, gap, int(line[4]) / 1000, *counters(client, line[5:])]
         result.extend(first_stats)
+        if mode == "gaps":
+            result.extend([*skipped[0], *skipped[1], *held, closed])
         if opened:
             # Contact is bidirectional on both sockets. The scheduler can
             # keep the secondary for reports alone after the opening loss.
@@ -202,11 +224,16 @@ def trial(client, server, mode, run=1):
 if __name__ == "__main__":
     scenarios = sys.argv[3:] or ["clean", "skew", "cut"]
     joining = set(scenarios) <= {"start", "start_loss"}
-    if scenarios not in (["swap"], ["flip"]) and not joining and not set(scenarios) <= {"clean", "skew", "cut", "cut0", "cut1"}:
+    if scenarios not in (["swap"], ["flip"], ["gaps"]) and not joining and not set(scenarios) <= {"clean", "skew", "cut", "cut0", "cut1"}:
         raise ValueError(scenarios)
     with open(sys.argv[1], "w") as out:
         w = csv.writer(out, lineterminator="\n")
-        w.writerow(FIELDS + (START if joining else SWAP if scenarios == ["swap"] else FLIP + ["helper_sources", "helper_repairs"] if scenarios == ["flip"] else []))
+        columns = {
+            "flip": FLIP + ["helper_sources", "helper_repairs"],
+            "swap": SWAP,
+            "gaps": "lost_up0 lost_up1 lost_down0 lost_down1 held_up held_down rust_gap_groups".split(),
+        }
+        w.writerow(FIELDS + (START if joining else columns.get(scenarios[0], [])))
         for it in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for case in scenarios:
                 for pair in PAIRS:

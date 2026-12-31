@@ -3,42 +3,6 @@
 //! and the packet numbers of the original stripe stay unchanged.
 use super::*;
 
-impl Block {
-    fn demand(&self, missing: usize) -> Demand {
-        Demand {
-            k: self.members.len(),
-            cut: self.cut,
-            flying: 0,
-            need: (missing * self.cut).saturating_sub(self.received_repairs),
-            tail: false,
-            small: self.size <= 512,
-            critical: self.critical(),
-        }
-    }
-
-    pub(super) fn replace_missing(&mut self, missing: usize, again: f64, retired: bool) {
-        if missing > 0
-            && (retired || missing != self.last_missing || self.repairs.is_empty() && self.due == 0)
-        {
-            let work = self.demand(missing);
-            if work.need > 0 {
-                let goal = if self.brief.is_some() {
-                    self.policy.brief_retry(&work, again)
-                } else {
-                    self.policy.budget(&work)
-                };
-                self.due = goal.saturating_sub(self.repairs.len());
-            } else if self.repairs.is_empty()
-                && self.due == 0
-                && self.sent < (4 * work.k + 8) as u32
-            {
-                self.due = 1;
-            }
-        }
-        self.last_missing = missing;
-    }
-}
-
 impl Encoder {
     pub(in crate::streams) fn depart(&mut self, mask: u16, next: u64) {
         if mask == 0 {

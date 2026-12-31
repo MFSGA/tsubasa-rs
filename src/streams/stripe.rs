@@ -5,6 +5,7 @@ mod depart;
 #[cfg(test)]
 mod interactive;
 mod quiet;
+mod review;
 use super::*;
 use crate::fec::{add_scaled, mixed_seed, recover_stripe, symbol, unpack_symbol};
 
@@ -434,94 +435,6 @@ impl Encoder {
                 self.close(self.lane, mtu, boundary, true);
             }
         }
-    }
-
-    // A closed stripe reported whole can be retired even with a hole in
-    // front of it. A truncated report makes no statement about later stripes.
-    pub fn reported(&mut self, t: &Tally, sent: &mut BTreeMap<u64, Sent>, mtu: usize) -> bool {
-        if t.high < self.far.0 || t.settled < self.far.1 || t.next < self.far.2 {
-            return false;
-        }
-        self.far = (t.high, t.settled, t.next);
-        if let Some(n) = t.again {
-            self.again = n as f64 / 1000.;
-        }
-        for (old, new) in self.ways.iter_mut().zip(t.ways) {
-            *old = (*old).max(new);
-        }
-        let ways = self.ways;
-        let limit = |lane: usize| t.settled.max(ways[lane]);
-        sent.retain(|&pn, _| pn >= t.next);
-        let named = t.stripes.keys().next_back().copied().unwrap_or(0);
-        if t.high >= t.next + 3 && sent.contains_key(&t.next) {
-            if let Some((first, _, _)) = self.interactive {
-                let b = &self.blocks[&first];
-                if t.next < limit(b.lane)
-                    && b.members.binary_search_by_key(&t.next, |m| m.0).is_ok()
-                {
-                    self.close_interactive(mtu, false);
-                }
-            }
-            for lane in 0..self.open.len() {
-                if let Some(first) = self.open[lane]
-                    && t.next < limit(lane)
-                    && self.blocks[&first]
-                        .members
-                        .binary_search_by_key(&t.next, |m| m.0)
-                        .is_ok()
-                {
-                    self.close(lane, mtu, false, false);
-                    break;
-                }
-            }
-        }
-        self.blocks.retain(|&first, b| {
-            let k = b.members.len();
-            let below = b.members.partition_point(|(n, _)| *n < t.next);
-            let (got, reps) = match t.stripes.get(&first) {
-                Some(Held::Whole) if b.cut != 0 => (k, 0),
-                Some(Held::Partial { packets, repairs }) => {
-                    ((*packets).min(k).max(below), *repairs)
-                }
-                _ if below == k => (k, 0),
-                _ if first < limit(b.lane) && (!t.more || first < named) => (below, 0),
-                _ => return true,
-            };
-            if let Some(d) = &mut b.brief {
-                d.settle(got == k, limit);
-            }
-            b.received = got;
-            b.received_repairs = reps;
-            if got == k {
-                for (pn, _) in &b.members {
-                    sent.remove(pn);
-                }
-                if b.cut != 0 && b.brief.is_some() {
-                    self.briefs -= 1;
-                }
-                // The next member may extend a fully received open stripe.
-                return b.cut == 0;
-            }
-            let passed = b.members.partition_point(|(pn, _)| *pn < limit(b.lane));
-            let missing = passed.saturating_sub(got);
-            if b.cut == 0 {
-                if b.brief.is_none() || missing == 0 {
-                    return true;
-                }
-                // The sender temporarily counts a datagram as required
-                // when it enters a brief stripe. End a group early when a
-                // gap is confirmed and protect it with split symbols.
-                self.schedule.open = None;
-                b.cut = 2;
-                self.stats.groups += 1;
-                self.stats.datagram_groups += 1;
-                self.stats.largest_group = self.stats.largest_group.max(k);
-            }
-            b.repairs.retain(|&(pn, lane)| pn >= limit(lane));
-            b.replace_missing(missing, self.again, false);
-            true
-        });
-        true
     }
 }
 
