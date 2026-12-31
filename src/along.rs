@@ -44,17 +44,7 @@ fn terms(last: u64, how: u16) -> R<Vec<(u64, u8)>> {
         .collect())
 }
 
-fn nearest(reference: u64, end: u32, bits: u32) -> u64 {
-    let width = 1u64 << bits;
-    let base = (reference & !(width - 1)) | u64::from(end);
-    if base + width / 2 < reference {
-        base + width
-    } else if base > reference + width / 2 && base >= width {
-        base - width
-    } else {
-        base
-    }
-}
+use crate::nearest;
 
 // Number of extra transmissions before k successes at the requested tail.
 fn enough(p: f64, clump: f64, k: f64, miss: f64) -> f64 {

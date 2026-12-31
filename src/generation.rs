@@ -1,4 +1,4 @@
-//! Full-header generation FEC (Wire v2 §5.5). Only authenticated frames enter here.
+//! Generation FEC (Wire v2 §5.5). Only authenticated frames enter here.
 use crate::{
     Frame,
     adapt::{HARQ, KEEP, REST, WIDE},
@@ -17,6 +17,7 @@ const WINDOW: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct Codec {
+    pub short: bool,
     id: u32,
     grouping: Grouping,
     held: VecDeque<(Instant, Vec<u8>)>,
@@ -57,7 +58,12 @@ fn inner(data: &[u8]) -> R<()> {
     if data.len() + 2 > MAX_WIDTH
         || !matches!(
             decode(data)?.frame,
-            Frame::Data { .. } | Frame::Fragment { .. }
+            Frame::Data { .. }
+                | Frame::Fragment { .. }
+                | Frame::Other {
+                    kind: 20,
+                    body: [_, _, _, ..]
+                }
         )
     {
         return Err("invalid FEC source".into());
@@ -156,9 +162,17 @@ impl Codec {
 
     pub fn push(&mut self, data: Vec<u8>) -> R<Vec<Vec<u8>>> {
         self.started.get_or_insert_with(Instant::now);
-        let mut frame = vec![7];
-        frame.extend(self.id.to_be_bytes());
-        frame.extend((self.pending.len() as u16).to_be_bytes());
+        let mut frame = if self.short {
+            let mut f = vec![21];
+            f.extend((self.id as u16).to_be_bytes());
+            f.push(self.pending.len() as u8);
+            f
+        } else {
+            let mut f = vec![7];
+            f.extend(self.id.to_be_bytes());
+            f.extend((self.pending.len() as u16).to_be_bytes());
+            f
+        };
         frame.extend_from_slice(&data);
         self.pending.push(data);
         let mut output = vec![frame];
@@ -205,6 +219,7 @@ impl Codec {
             at: Instant::now(),
             symbols,
             next_seed: seed,
+            which: self.short.then_some(0),
             answered: 0,
         };
         let frames = (0..self
@@ -224,6 +239,24 @@ impl Codec {
     }
 
     pub fn receive(&mut self, kind: u8, body: &[u8]) -> R<Vec<Vec<u8>>> {
+        if matches!(kind, 21 | 22) {
+            if body.len() < 4 {
+                return Err("short compact FEC".into());
+            }
+            let low = u16::from_be_bytes([body[0], body[1]]);
+            let id = crate::nearest(self.newest.unwrap_or_default().into(), low.into(), 16) as u32;
+            let mut full = id.to_be_bytes().to_vec();
+            if kind == 21 {
+                full.extend([0, body[2]]);
+                full.extend(&body[3..]);
+                return self.receive(7, &full);
+            }
+            full.extend((1 + u16::from(body[2])).to_be_bytes());
+            full.extend(u16::try_from(body.len() - 4)?.to_be_bytes());
+            full.extend(crate::fec::seed(id, body[3].into()).to_be_bytes());
+            full.extend(&body[4..]);
+            return self.receive(8, &full);
+        }
         if body.len() < 6 {
             return Err("short FEC header".into());
         }
@@ -376,10 +409,22 @@ struct Sent {
     at: Instant,
     symbols: Vec<Vec<u8>>,
     next_seed: u32,
+    which: Option<u8>,
     answered: u8,
 }
 impl Sent {
     fn frame(&mut self) -> R<Vec<u8>> {
+        if let Some(which) = self.which {
+            self.which = which.checked_add(1);
+            let mut f = vec![22];
+            f.extend((self.id as u16).to_be_bytes());
+            f.extend([(self.symbols.len() - 1) as u8, which]);
+            f.extend(
+                repair(&self.symbols, crate::fec::seed(self.id, which.into()))
+                    .map_err(|_| "FEC repair")?,
+            );
+            return Ok(f);
+        }
         let seed = self.next_seed;
         self.next_seed = seed.wrapping_add(1);
         let mut frame = vec![8];

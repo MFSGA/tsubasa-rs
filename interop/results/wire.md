@@ -24,3 +24,4 @@ for c,s in measure.PAIRS:
 - **bind** passed on a non-loopback IPv4 address of the same machine
   (set TSUBASA_TEST_HOST to a local address before both commands). This tests
   non-loopback routing and binding on the host. No WAN or physical link was traversed.
+- **compact** passed the loopback matrix above. All four pairs also passed with generation FEC, a forced single loss in each direction, and hybrid handshake erasures of two pieces per direction.

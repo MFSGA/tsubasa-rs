@@ -201,7 +201,7 @@ impl Session {
         }
         let r = &mut self.routes.entries[id];
         r.path.mark(&mut frame);
-        let wire = self.tx.seal_on(id, &frame).map_err(|_| "seal")?;
+        let (wire, ctr) = self.tx.seal_counted(id, &frame).map_err(|_| "seal")?;
         r.socket
             .as_ref()
             .unwrap_or(sock)
@@ -216,9 +216,10 @@ impl Session {
             r.last_question = Some(now);
         }
         if let Some(along) = &mut self.along {
-            along.sent(id, u64::from_be_bytes(wire[4..12].try_into()?));
+            along.sent(id, ctr);
         }
-        r.path.record(&wire);
+        self.brief.sent(id, ctr);
+        r.path.record(ctr, &wire);
         Ok(())
     }
 }

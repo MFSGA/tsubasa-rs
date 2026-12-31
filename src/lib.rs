@@ -349,3 +349,16 @@ mod path;
 pub mod reassembly;
 pub mod relay;
 pub mod session;
+
+/// Expand a truncated serial relative to the current receive high water mark.
+pub(crate) fn nearest(reference: u64, end: u32, bits: u32) -> u64 {
+    let width = 1u64 << bits;
+    let base = (reference & !(width - 1)) | u64::from(end);
+    if base + width / 2 < reference {
+        base + width
+    } else if base > reference + width / 2 && base >= width {
+        base - width
+    } else {
+        base
+    }
+}

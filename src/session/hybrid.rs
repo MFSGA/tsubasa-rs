@@ -294,7 +294,7 @@ impl HybridResponder {
         if !self.0.contains_key(&client) && (completed || self.0.len() >= 256) {
             return Err("expired or full handshake cache".into());
         }
-        let caps = piece.caps & if self.1 { ALONG | 1 } else { 1 };
+        let caps = piece.caps & (COMMON | if self.1 { ALONG | 1 } else { 1 });
         let flight = self.0.entry(client).or_insert_with(|| Flight {
             ip: addr,
             created: Instant::now(),
@@ -360,7 +360,7 @@ impl HybridResponder {
 }
 
 pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32], fec: bool) -> R<Session> {
-    let offered = if fec { ALONG | 1 } else { 1 };
+    let offered = COMMON | if fec { ALONG | 1 } else { 1 };
     sock.peer_addr()?;
     let secret = StaticSecret::random_from_rng(OsRng);
     let client = PublicKey::from(&secret).to_bytes();

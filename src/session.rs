@@ -1,5 +1,9 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
+mod brief;
 mod hybrid;
+const SHORT: u64 = 1 << 15;
+const BRIEF: u64 = 1 << 25;
+const COMMON: u64 = SHORT | BRIEF;
 mod routes;
 mod upgrade;
 use crate::{
@@ -74,7 +78,9 @@ pub fn respond_with_policy(buf: &[u8], psk: &[u8; 32], pq: bool) -> R<(Vec<u8>, 
     if pq && offer.capabilities & 1 == 0 {
         return Err("PQ required".into());
     }
-    negotiate(offer, u64::from(pq)).map_err(|_| "unsupported version")?;
+    let caps = negotiate(offer, COMMON | u64::from(pq))
+        .map_err(|_| "unsupported version")?
+        .capabilities;
     let secret = StaticSecret::random_from_rng(OsRng);
     let srv_public = PublicKey::from(&secret).to_bytes();
     let shared = secret.diffie_hellman(&PublicKey::from(client_public));
@@ -97,7 +103,7 @@ pub fn respond_with_policy(buf: &[u8], psk: &[u8; 32], pq: bool) -> R<(Vec<u8>, 
     response_plain[..8].copy_from_slice(&now()?.to_be_bytes());
     response_plain[8..12].copy_from_slice(&sid.to_be_bytes());
     response_plain[12..15].copy_from_slice(&[1, 1, 2]);
-    response_plain[17] = u8::from(pq);
+    response_plain[17..25].copy_from_slice(&caps.to_le_bytes());
     response_plain[15..17].copy_from_slice(&[2, 8]);
     let mut nonce = [0; 12];
     random.fill_bytes(&mut nonce);
@@ -115,7 +121,7 @@ pub fn respond_with_policy(buf: &[u8], psk: &[u8; 32], pq: bool) -> R<(Vec<u8>, 
     response.extend_from_slice(&sealed);
     Ok((
         response,
-        session(psk, shared, transcript, sid, false, u64::from(pq))?,
+        session(psk, shared, transcript, sid, false, caps)?,
     ))
 }
 
@@ -139,14 +145,22 @@ fn session(
     } else {
         None
     };
+    let mut rx = Receiver::new(sid, &receive).map_err(|_| "receive session")?;
+    let mut tx = Sender::new(sid, &send).map_err(|_| "send session")?;
+    tx.short = caps & SHORT != 0;
+    rx.short = tx.short;
     Ok(Session {
+        caps,
+        brief: Default::default(),
+        highest_seq: 0,
+        started: Instant::now(),
         chain,
         upgraded: false,
         retry_keys: None,
         symbols: Default::default(),
         replies: vec![],
-        rx: Receiver::new(sid, &receive).map_err(|_| "receive session")?,
-        tx: Sender::new(sid, &send).map_err(|_| "send session")?,
+        rx,
+        tx,
         fragments: Reassembler::new(64),
         id: sid,
         routes: Default::default(),
@@ -225,7 +239,7 @@ impl Attempt {
         let mut plain = [0; 64];
         plain[..8].copy_from_slice(&now()?.to_be_bytes());
         plain[8..14].copy_from_slice(&[1, 2, 2, 2, 2, 8]);
-        plain[14] = u8::from(pq);
+        plain[14..22].copy_from_slice(&(COMMON | u64::from(pq)).to_le_bytes());
         let mut hello = vec![0; 4];
         hello.extend(public);
         hello.extend(nonce);
@@ -280,7 +294,14 @@ impl Attempt {
         if !shared.was_contributory() {
             return Err("invalid public key".into());
         }
-        session(psk, shared, transcript, sid, true, u64::from(self.pq))
+        session(
+            psk,
+            shared,
+            transcript,
+            sid,
+            true,
+            peer.capabilities & (COMMON | u64::from(self.pq)),
+        )
     }
 }
 #[derive(Default)]
@@ -292,10 +313,13 @@ struct Stats {
     received: u64,
     requested: bool,
     closed: bool,
-    start: Option<std::time::Instant>,
 }
 
 pub struct Session {
+    caps: u64,
+    started: Instant,
+    brief: brief::Clock,
+    highest_seq: u64,
     chain: Option<Zeroizing<[u8; 32]>>,
     upgraded: bool,
     retry_keys: Option<Box<upgrade::Retry>>,
@@ -310,6 +334,10 @@ pub struct Session {
     along: Option<Box<crate::along::Along>>,
 }
 impl Session {
+    /// Wire v2 capability bits selected by both ends.
+    pub fn capabilities(&self) -> u64 {
+        self.caps
+    }
     pub fn smoothed_rtt(&self) -> std::time::Duration {
         self.routes.entries[0].path.srtt
     }
@@ -331,7 +359,7 @@ impl Session {
     }
     pub fn enable_fec(&mut self) {
         if self.along.is_none() {
-            self.fec.get_or_insert_with(Default::default);
+            self.fec.get_or_insert_with(Default::default).short = self.tx.short;
         }
     }
     pub fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
@@ -383,13 +411,12 @@ impl Session {
             if !std::mem::take(&mut s.requested) {
                 continue;
             }
-            let mut value = vec![id as u8];
-            for n in [s.highest, s.packets, s.bytes, s.received] {
-                value.extend(n.to_be_bytes())
-            }
-            let now = s.start.unwrap().elapsed().as_micros() as u64;
-            value
-                .extend((now.saturating_sub(s.received).min(u32::MAX as u64) as u32).to_be_bytes());
+            let (tag, mut value) = brief::report(
+                id,
+                s,
+                self.started.elapsed().as_micros() as u64,
+                self.caps & BRIEF != 0,
+            );
             if self.along.is_some() {
                 value.extend((s.came as u64).to_be_bytes());
                 value.extend(((s.came >> 64) as u64).to_be_bytes());
@@ -397,10 +424,7 @@ impl Session {
             let bytes = encode(&Packet {
                 frame: Frame::Empty,
                 report_requested: false,
-                fields: vec![crate::Field {
-                    tag: 1,
-                    value: &value,
-                }],
+                fields: vec![crate::Field { tag, value: &value }],
             })?;
             self.send_on(id, sock, peer, bytes)?;
         }
@@ -446,11 +470,18 @@ impl Session {
                     payload: &data[offset..(offset + CHUNK).min(data.len())],
                 }
             };
-            let bytes = encode(&Packet {
-                frame,
-                report_requested: false,
-                fields: vec![],
-            })?;
+            let bytes = if self.tx.short && matches!(frame, Frame::Data { .. }) {
+                let mut b = vec![20];
+                b.extend(&seq.to_be_bytes()[1..]);
+                b.extend(data);
+                b
+            } else {
+                encode(&Packet {
+                    frame,
+                    report_requested: false,
+                    fields: vec![],
+                })?
+            };
             let frames = if let Some(along) = &mut self.along {
                 along.push(bytes, Instant::now())?
             } else if protect && let Some(codec) = &mut self.fec {
@@ -459,7 +490,7 @@ impl Session {
                 vec![bytes]
             };
             for frame in frames {
-                if matches!(frame[0] & 63, 8 | 24) {
+                if matches!(frame[0] & 63, 8 | 22 | 24) {
                     self.transmit(sock, peer, frame)?
                 } else {
                     self.send_on(id, sock, peer, frame)?
@@ -495,7 +526,7 @@ impl Session {
             self.replies.extend(keys.answer(wire)?);
             return Ok(vec![]);
         }
-        let bytes = self.rx.open(wire).map_err(|_| "open")?;
+        let (bytes, ctr) = self.rx.open_counted(wire).map_err(|_| "open")?;
         self.retry_keys = None;
         if self.chain.is_some() {
             self.respond_kem(&bytes)?;
@@ -506,14 +537,24 @@ impl Session {
         }
         let packet = decode(&bytes)?;
         let id = (wire[4] & 127) as usize;
-        let ctr = u64::from_be_bytes(wire[4..12].try_into()?);
         self.routes.learn(id, addr, ctr)?;
         for field in &packet.fields {
-            if field.tag == 1 {
-                self.routes.report(field.value, Instant::now());
-                if let Some(along) = &mut self.along {
-                    along.report(field.value);
+            let now = Instant::now();
+            let full;
+            let v = match field.tag {
+                1 => field.value,
+                5 if self.caps & BRIEF != 0 => {
+                    let Some(value) = self.brief.expand(field.value, now) else {
+                        continue;
+                    };
+                    full = value;
+                    &full
                 }
+                _ => continue,
+            };
+            self.routes.report(v, now);
+            if let Some(along) = &mut self.along {
+                along.report(v);
             }
         }
         if let Some(codec) = &mut self.fec {
@@ -531,11 +572,7 @@ impl Session {
                 (s.came << delta) | 1
             };
             s.highest = ctr;
-            s.received = s
-                .start
-                .get_or_insert_with(std::time::Instant::now)
-                .elapsed()
-                .as_micros() as u64;
+            s.received = self.started.elapsed().as_micros() as u64;
         } else if s.highest - ctr < 128 {
             s.came |= 1 << (s.highest - ctr);
         }
@@ -562,7 +599,7 @@ impl Session {
                 }
             }
         } else if let Frame::Other {
-            kind: kind @ (7 | 8),
+            kind: kind @ (7 | 8 | 21 | 22),
             body,
         } = packet.frame
         {
@@ -572,9 +609,9 @@ impl Session {
                         ready.push(item)
                     }
                 }
-            } else if kind == 7
-                && body.len() >= 6
-                && let Some(item) = self.deliver(decode(&body[6..])?.frame)?
+            } else if matches!(kind, 7 | 21)
+                && let Some(inner) = body.get(if kind == 7 { 6.. } else { 3.. })
+                && let Some(item) = self.deliver(decode(inner)?.frame)?
             {
                 ready.push(item);
             }
@@ -584,6 +621,17 @@ impl Session {
         Ok(ready)
     }
     fn deliver(&mut self, frame: Frame<'_>) -> R<Option<(u32, Vec<u8>)>> {
+        match &frame {
+            Frame::Data { seq, .. } | Frame::Fragment { seq, .. } => {
+                self.highest_seq = self.highest_seq.max(u64::from(*seq))
+            }
+            Frame::Other { kind: 20, body } if body.len() >= 3 => {
+                let seq = crate::nearest(self.highest_seq, brief::u24(body), 24);
+                self.highest_seq = self.highest_seq.max(seq);
+                return Ok(Some((seq as u32, body[3..].to_vec())));
+            }
+            _ => {}
+        }
         match frame {
             Frame::Data { payload, seq } => Ok(Some((seq, payload.to_vec()))),
             Frame::Fragment { seq, .. } => Ok(self.fragments.push(&frame)?.map(|data| (seq, data))),

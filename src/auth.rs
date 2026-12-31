@@ -19,12 +19,14 @@ pub enum Error {
 /// A one-direction, multipath sender. Construct only with a
 /// fresh direction key; never reuse a key/counter pair across instances.
 pub struct Sender {
+    pub(crate) short: bool,
     second: bool,
     cipher: Aes256Gcm,
     session: u32,
     next: [Option<u64>; PATHS],
 }
 pub struct Receiver {
+    pub(crate) short: bool,
     second: bool,
     cipher: Aes256Gcm,
     session: u32,
@@ -51,6 +53,7 @@ impl Sender {
             return Err(Error::InvalidSession);
         }
         Ok(Self {
+            short: false,
             second: false,
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
             session,
@@ -61,7 +64,17 @@ impl Sender {
         self.seal_on(0, plain)
     }
     pub(crate) fn seal_on(&mut self, path: usize, plain: &[u8]) -> Result<Vec<u8>, Error> {
-        if path >= PATHS || plain.is_empty() || plain.len() > 65507 - 28 {
+        Ok(self.seal_counted(path, plain)?.0)
+    }
+    pub(crate) fn seal_counted(
+        &mut self,
+        path: usize,
+        plain: &[u8],
+    ) -> Result<(Vec<u8>, u64), Error> {
+        if path >= PATHS
+            || plain.is_empty()
+            || plain.len() > 65507 - if self.short { 24 } else { 28 }
+        {
             return Err(Error::Bounds);
         }
         let number = self.next[path].ok_or(Error::Exhausted)?;
@@ -69,13 +82,19 @@ impl Sender {
         let mut header = [0; 12];
         header[..4].copy_from_slice(&self.session.to_be_bytes());
         header[4..].copy_from_slice(&c.to_be_bytes());
+        let header = if self.short {
+            header.copy_within(9..12, 5);
+            &header[..8]
+        } else {
+            &header[..]
+        };
         let result = self
             .cipher
             .encrypt(
                 Nonce::from_slice(&nonce(c)),
                 Payload {
                     msg: plain,
-                    aad: &header,
+                    aad: header,
                 },
             )
             .map_err(|_| Error::Authentication)?;
@@ -86,7 +105,7 @@ impl Sender {
         };
         let mut out = header.to_vec();
         out.extend_from_slice(&result);
-        Ok(out)
+        Ok((out, c))
     }
 }
 impl Receiver {
@@ -100,6 +119,7 @@ impl Receiver {
             return Err(Error::InvalidSession);
         }
         Ok(Self {
+            short: false,
             second: false,
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
             session,
@@ -107,25 +127,39 @@ impl Receiver {
         })
     }
     pub fn open(&mut self, datagram: &[u8]) -> Result<Vec<u8>, Error> {
-        if !(29..=65507).contains(&datagram.len()) {
+        Ok(self.open_counted(datagram)?.0)
+    }
+    pub(crate) fn open_counted(&mut self, datagram: &[u8]) -> Result<(Vec<u8>, u64), Error> {
+        let size = if self.short { 8 } else { 12 };
+        if !(size + 17..=65507).contains(&datagram.len()) {
             return Err(Error::Bounds);
         }
-        let header: &[u8; 12] = datagram[..12].try_into().map_err(|_| Error::Bounds)?;
+        let header = &datagram[..size];
         let sid = u32::from_be_bytes(header[..4].try_into().map_err(|_| Error::Bounds)?);
         if sid != self.session {
             return Err(Error::InvalidSession);
         }
-        let counter = u64::from_be_bytes(header[4..].try_into().map_err(|_| Error::Bounds)?);
         let path = (datagram[4] & 127) as usize;
-        if path >= PATHS || counter >> 63 != u64::from(self.second) {
+        if path >= PATHS || header[4] >> 7 != u8::from(self.second) {
             return Err(Error::Bounds);
         }
+        let counter = if self.short {
+            let expected = self.windows[path].highest.map_or(0, |n| n + 1);
+            let low = u32::from_be_bytes([0, header[5], header[6], header[7]]);
+            let n = crate::nearest(expected, low, 24);
+            if n > MAX_NUMBER {
+                return Err(Error::Bounds);
+            }
+            u64::from(header[4]) << 56 | n
+        } else {
+            u64::from_be_bytes(header[4..].try_into().map_err(|_| Error::Bounds)?)
+        };
         let plain = self
             .cipher
             .decrypt(
                 Nonce::from_slice(&nonce(counter)),
                 Payload {
-                    msg: &datagram[12..],
+                    msg: &datagram[size..],
                     aad: header,
                 },
             )
@@ -144,12 +178,31 @@ impl Receiver {
         while window.seen.first().is_some_and(|&v| high - v >= WINDOW) {
             window.seen.pop_first();
         }
-        Ok(plain)
+        Ok((plain, counter))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_wrap_reorder_and_replay() {
+        let mut tx = Sender::second(5, &[3; 32]).unwrap();
+        let mut rx = Receiver::second(5, &[3; 32]).unwrap();
+        tx.short = true;
+        rx.short = true;
+        tx.next[9] = Some(0xff_ffff);
+        rx.windows[9].highest = Some(0xff_fffe);
+        let a = tx.seal_on(9, b"a").unwrap();
+        let b = tx.seal_on(9, b"b").unwrap();
+        assert_eq!(b.len(), 25);
+        assert_eq!(&b[..8], &[0, 0, 0, 5, 137, 0, 0, 0]);
+        let mut bad = b.clone();
+        bad[7] ^= 1;
+        assert_eq!(rx.open(&bad), Err(Error::Authentication));
+        assert_eq!(rx.open_counted(&b).unwrap().1, 0x8900_0000_0100_0000);
+        assert_eq!(rx.open(&a).unwrap(), b"a");
+        assert_eq!(rx.open(&a), Err(Error::Replay));
+    }
     #[test]
     fn auth_and_replay() {
         let mut tx = Sender::new(7, &[11; 32]).unwrap();

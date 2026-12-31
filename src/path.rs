@@ -1,4 +1,4 @@
-//! Per-path timing from authenticated full-size Wire v2 reports.
+//! Per-path timing from authenticated Wire v2 reports.
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -19,7 +19,7 @@ pub(crate) struct Path {
 impl Path {
     pub fn mark(&mut self, frame: &mut [u8]) {
         if frame[0] & 0x40 != 0
-            || matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 23 | 24)
+            || matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 15 | 19..=24)
                 && self.asked.is_none_or(|at| {
                     at.elapsed()
                         >= if self.pacer.is_some() {
@@ -36,7 +36,7 @@ impl Path {
             self.asked = Some(Instant::now());
         }
     }
-    pub fn record(&mut self, wire: &[u8]) {
+    pub fn record(&mut self, counter: u64, wire: &[u8]) {
         if self.sent.len() == 2048 {
             self.sent.pop_front();
         }
@@ -46,11 +46,7 @@ impl Path {
             .as_mut()
             .map(|p| p.tag(wire.len(), self.srtt, now))
             .unwrap_or_default();
-        self.sent.push_back((
-            u64::from_be_bytes(wire[4..12].try_into().unwrap()),
-            now,
-            tag,
-        ));
+        self.sent.push_back((counter, now, tag));
     }
     pub fn report(&mut self, v: &[u8], now: Instant) {
         if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {

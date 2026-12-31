@@ -135,8 +135,10 @@ impl Session {
         let c = expand(&prk, b"tsubasa key c2s pq v1|", &hash)?;
         let s = expand(&prk, b"tsubasa key s2c pq v1|", &hash)?;
         let (tx, rx) = if client { (c, s) } else { (s, c) };
-        let tx = Sender::second(self.id, &tx).map_err(|_| "phase sender")?;
-        let rx = Receiver::second(self.id, &rx).map_err(|_| "phase receiver")?;
+        let mut tx = Sender::second(self.id, &tx).map_err(|_| "phase sender")?;
+        let mut rx = Receiver::second(self.id, &rx).map_err(|_| "phase receiver")?;
+        tx.short = self.tx.short;
+        rx.short = self.rx.short;
         let initial_tx = std::mem::replace(&mut self.tx, tx);
         let initial_rx = std::mem::replace(&mut self.rx, rx);
         if !client && !hybrid {
