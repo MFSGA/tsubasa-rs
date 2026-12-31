@@ -210,6 +210,11 @@ remaining sockets take part in probes. Zero removes the cap. Check
 `paths()` for the active set and the more stable `steady` choice.
 The path selector compares one-way arrival times within the session,
 so an asymmetric route can use different paths in either direction.
+`PathMetrics::loss` includes the traffic probing for extra bandwidth.
+`own_loss` and `own_samples` exclude those probes for route selection.
+The counts decay with a 15-second time constant. A later delivery report
+can fill a gap without adding another RTT sample. FEC still counts
+missing packets in its own packet-based window.
 
 For multiple Streams paths, enable CC, call `Session::flush` and
 `Session::answer`, then `Session::flush_stream`. That method chooses the

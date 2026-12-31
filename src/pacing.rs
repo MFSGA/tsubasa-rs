@@ -18,6 +18,7 @@ struct Report {
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Tag {
+    pub pushed: bool,
     prior: Report,
     sum: u64,
     limited: bool,
@@ -27,6 +28,13 @@ pub(crate) struct Tag {
     clocked: bool,
 }
 impl Tag {
+    #[cfg(test)]
+    pub fn tested(pushed: bool) -> Self {
+        Self {
+            pushed,
+            ..Self::default()
+        }
+    }
     pub fn sent_total(&self) -> u64 {
         self.sum
     }
@@ -103,6 +111,7 @@ impl Pacer {
             budget: self.stream_budget(path.srtt, path.variance, overhead),
             policy,
             bandwidth: self.bandwidth(),
+            own_loss: path.rates.arrival_loss(),
             filled: self.model.filled(),
             steady: self.model.steady(),
             min_rtt: self.model.min_rtt(),
@@ -158,6 +167,11 @@ impl Pacer {
     pub fn tag(&mut self, bytes: usize, srtt: Duration, now: Instant) -> Tag {
         let epoch = *self.epoch.get_or_insert(now);
         let idle = self.sent == self.confirmed;
+        let pushed = self.model.paused(now)
+            || self.offered
+                && self.limited_until.is_none()
+                && !idle
+                && self.model.probing_capacity();
         let mut prior = self.baseline;
         let mut clocked = prior.sent.is_some();
         if idle || prior.sent < self.burst_start {
@@ -179,6 +193,7 @@ impl Pacer {
         // samples. They do not consume the byte window or complete a probe.
         if bytes == 0 {
             return Tag {
+                pushed,
                 prior,
                 sum: self.sent,
                 limited: true,
@@ -211,6 +226,7 @@ impl Pacer {
             self.phases.push_back((self.sent, origin));
         }
         Tag {
+            pushed,
             prior,
             sum: self.sent,
             limited,
@@ -414,4 +430,19 @@ fn cross_phase_feedback_settles_only_the_test_interval() {
     let next = p.tag(1000, rtt, later + Duration::from_millis(2));
     assert_eq!(next.prior.sent, Some(later));
     assert!(next.clocked);
+}
+
+#[test]
+fn capacity_probe_does_not_taint_path_quality() {
+    let t = Instant::now();
+    let rtt = Duration::from_millis(10);
+    let mut p = Pacer::default();
+    assert!(!p.offer(200000, t));
+    assert!(!p.tag(1000, rtt, t).pushed);
+    assert!(p.tag(1000, rtt, t).pushed);
+    assert!(p.offer(10, t));
+    assert!(!p.tag(1000, rtt, t).pushed);
+    p.path_action(crate::streams::lane::Action::Hold(rtt), t);
+    assert!(p.tag(1000, rtt, t).pushed);
+    assert!(!p.tag(1000, rtt, t + rtt).pushed);
 }

@@ -206,6 +206,15 @@ finding stalls and regressions. They do not characterize a physical link.
   stopped after 12 trials with an unexpected downlink path 1 in the
   fourth Go → Go trial. The strict port/ID test now prints more context.
   A [fresh 40-trial run](vector/skew-repeat.csv) passed the same check.
+- [Route quality](unforced/summary.csv) matched 768 updates of two
+  populations and the associated FEC counters, including 23-second
+  gaps, explicit capacity probes and late arrivals. [Direction reversal](unforced/directions.csv)
+  delivered 800/800 per pair. Each last second used the fast path 100/100
+  in both directions. During [a 4-second cut](unforced/failover.csv)
+  353, 348, 349 and 345 of 400 datagrams returned, including the last
+  100 of each run, followed by 600/600. [Skewed Streams](unforced/skew-repeat.csv)
+  preferred the fast leg in 10/10, 9/10, 10/10 and 10/10 uploads, and
+  10/10, 10/10, 10/10 and 9/10 downloads.
 
 ## Migration fixture
 

@@ -157,7 +157,7 @@ impl Reach {
             self.whole = false;
             self.limit = Some(self.under);
         } else if most <= self.under && self.whole {
-            if path.loss > 0.125 && self.guesses < 7 {
+            if path.rates.loss() > 0.125 && self.guesses < 7 {
                 self.suspend(now, Duration::from_millis(250 << self.guesses));
                 self.guesses += 1;
             } else {

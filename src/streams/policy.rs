@@ -5,8 +5,8 @@ use crate::chance::{at_least, binomial, unusual};
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Loss {
     pub share: f64,
-    pub(super) total: u64,
-    pub(super) missing: u64,
+    pub(crate) total: u64,
+    pub(crate) missing: u64,
     seen: usize,
     mask: u64,
     filled: usize,

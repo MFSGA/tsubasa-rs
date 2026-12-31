@@ -198,17 +198,18 @@ impl Routes {
             .map(|(id, r)| {
                 let p = &r.path;
                 let offsets = p.direction.limits();
+                let (loss, samples) = p.rates.selection();
                 let (near, far) = offsets.unwrap_or_default();
                 Candidate {
                     id,
                     current: r.active,
                     silent: r.silent(now),
-                    known: offsets.is_some() && p.samples >= JOIN,
+                    known: offsets.is_some() && samples >= JOIN,
                     trusted: r.trust.is_some(),
                     judged: p.measured_packets >= 800,
                     filling: p.pacer.as_ref().is_some_and(|p| p.filling()),
-                    loss: p.loss,
-                    samples: p.samples,
+                    loss,
+                    samples,
                     near,
                     far,
                 }

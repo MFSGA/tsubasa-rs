@@ -29,6 +29,7 @@ pub(crate) struct View {
     pub budget: SendBudget,
     pub policy: Policy,
     pub bandwidth: f64,
+    pub own_loss: f64,
     pub filled: bool,
     pub steady: bool,
     pub min_rtt: Duration,
@@ -122,7 +123,7 @@ impl Lane<'_> {
         if self.full(size, windows) {
             wait = wait.max(due)
         }
-        let loss = (nanos(p.budget.srtt) as f64 * p.policy.loss.share) as i64;
+        let loss = (nanos(p.budget.srtt) as f64 * p.own_loss) as i64;
         p.low
             .saturating_add(wait)
             .saturating_add(self.duration(size))
@@ -471,6 +472,7 @@ fn example(id: usize) -> View {
         },
         policy: Default::default(),
         bandwidth: 3e6,
+        own_loss: 0.,
         filled: true,
         steady: true,
         min_rtt: Duration::from_millis(25),
@@ -497,7 +499,7 @@ fn lane_trace() {
         v.filled = i.is_multiple_of(5);
         v.low = ((i % 8) as i64 - 3) * 1_000_000;
         v.out = v.low + (i % 4) as i64 * 1_000_000;
-        v.policy.loss.share = (i % 5) as f64 * 0.05;
+        v.own_loss = (i % 5) as f64 * 0.05;
         let mut c = Clock {
             budget: Some(v.budget),
             ..Default::default()

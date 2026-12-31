@@ -6,7 +6,7 @@ fn reach_trace() {
     for c in 0..64 {
         let mut path = Path::default();
         if c % 2 == 1 {
-            path.loss = 0.5;
+            path.rates.set(100, 50);
         }
         let mut r = Reach::default();
         for step in 0..20 {

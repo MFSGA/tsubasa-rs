@@ -1,6 +1,7 @@
 //! Per-path timing from authenticated Wire v2 reports.
 mod direction;
 mod lengths;
+mod loss;
 pub(crate) use lengths::Signal;
 use lengths::{Interval, Lengths};
 use std::{
@@ -25,8 +26,7 @@ pub(crate) struct Path {
     pub variance: Duration,
     pub pacer: Option<crate::pacing::Pacer>,
     pub minimum: Duration,
-    pub loss: f64,
-    pub samples: f64,
+    pub rates: loss::Rates,
     pub measured_packets: u64,
     pub direction: direction::Direction,
     pub stream_loss: crate::streams::policy::Loss,
@@ -92,19 +92,28 @@ impl Path {
             .unwrap_or_default();
         self.sent.push_back((counter, now, tag, wire.len()));
     }
-    fn interval(&mut self, last: Report, report: Report, index: usize) -> (Signal, f64) {
+    fn interval(
+        &mut self,
+        last: Report,
+        report: Report,
+        index: usize,
+        now: Instant,
+    ) -> (Signal, f64) {
         let n = report.counter - last.counter;
         let received = report.packets - last.packets;
         let mut span = Interval::default();
         let mut above = 0;
+        let mut pushed = 0;
         // Only walk recorded packets. A jump in the remote counter does
         // not allocate or synthesize a run of missing lengths.
         let start = self.sent.partition_point(|p| p.0 <= last.counter);
         let early = last.told + self.variance;
-        for &(_, at, _, size) in self.sent.range(start..=index) {
+        for &(_, at, tag, size) in self.sent.range(start..=index) {
             span.add(size, at <= early);
             if self.ceiling.is_some_and(|limit| size > limit) {
                 above += 1;
+            } else if tag.pushed {
+                pushed += 1;
             }
         }
         let signal =
@@ -116,15 +125,14 @@ impl Path {
         // not congestion or a need for extra repair packets.
         let counted = n - above.min(n.saturating_sub(got));
         let missing = counted.saturating_sub(got);
+        self.rates
+            .update(now, counted, n.saturating_sub(above + pushed), received);
         self.measured_packets = self.measured_packets.saturating_add(counted);
         if counted == 0 {
             return (signal, 0.);
         }
         self.stream_loss.sample(counted as usize, missing as usize);
-        self.samples = (self.samples + counted as f64).min(512.);
         let share = missing as f64 / counted as f64;
-        let weight = 1. - (-(counted as f64 / 128.)).exp();
-        self.loss += (share - self.loss) * weight;
         (signal, share)
     }
     pub fn report(&mut self, v: &[u8], now: Instant, epoch: Instant) -> Signal {
@@ -133,6 +141,21 @@ impl Path {
         }
         let field = |i| u64::from_be_bytes(v[i..i + 8].try_into().unwrap());
         let counter = field(1);
+        if let Some(last) = &mut self.previous
+            && last.counter == counter
+        {
+            // Repeating the high counter cannot yield a second RTT sample.
+            // More received bytes may nevertheless fill an earlier hole.
+            if field(9) > last.packets && field(17) >= last.bytes {
+                let late = field(9) - last.packets;
+                self.late = self.late.saturating_add(late);
+                self.rates.late(late);
+                last.packets = field(9);
+                last.bytes = field(17);
+                self.last_answer = Some(now);
+            }
+            return Signal::default();
+        }
         let hold = u32::from_be_bytes(v[33..37].try_into().unwrap());
         if hold == u32::MAX {
             return Signal::default();
@@ -172,14 +195,18 @@ impl Path {
             bytes: field(17),
             told: at + Duration::from_micros(hold.into()),
         };
-        if let Some(last) = self.previous {
-            if counter > last.counter && mark.packets >= last.packets && mark.bytes >= last.bytes {
-                let (s, fraction) = self.interval(last, mark, index);
-                signal = s;
-                share = Some(fraction);
-                self.previous = Some(mark);
-            }
-        } else {
+        let last = self.previous.unwrap_or(Report {
+            counter: counter & !((1u64 << 56) - 1),
+            packets: 0,
+            bytes: 0,
+            told: epoch,
+        });
+        if counter > last.counter && mark.packets >= last.packets && mark.bytes >= last.bytes {
+            let (s, fraction) = self.interval(last, mark, index, now);
+            signal = s;
+            share = Some(fraction);
+            self.previous = Some(mark);
+        } else if self.previous.is_none() {
             self.previous = Some(mark);
         }
         self.sent.remove(index);
@@ -274,7 +301,7 @@ fn known_oversize_loss_and_extra_deliveries_are_not_congestion() {
     send(&mut p, 1, 64, 1, 64);
     send(&mut p, 2, 1400, 0, 0);
     send(&mut p, 3, 1000, 1, 1000);
-    assert_eq!(p.measured_packets, 1);
+    assert_eq!(p.measured_packets, 2);
     assert_eq!(p.stream_loss.share, 0.);
     send(&mut p, 4, 1100, 2, 2500);
     assert_eq!(p.late, 1);

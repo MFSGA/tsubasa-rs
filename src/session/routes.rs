@@ -38,7 +38,10 @@ impl Route {
             (self.stats.highest & ((1u64 << 56) - 1)) + 1
         };
         [
-            (self.path.loss * self.path.samples, self.path.samples),
+            (
+                self.path.rates.loss() * self.path.rates.samples(),
+                self.path.rates.samples(),
+            ),
             (span.saturating_sub(self.stats.packets) as f64, span as f64),
         ]
     }
@@ -61,7 +64,7 @@ impl Route {
     }
     fn report(&mut self, value: &[u8], now: Instant, epoch: Instant) -> crate::path::Signal {
         let last = self.path.last_answer;
-        let prior_loss = self.path.loss;
+        let prior_loss = self.path.rates;
         let prior_stream = self.path.stream_loss;
         let returning = self.silent(now);
         self.path.ceiling = self.reach.measured().map(usize::from);
@@ -70,7 +73,7 @@ impl Route {
             // Start a fresh interval on recovery. The missing counters span
             // an outage, not the loss rate of the path now answering again.
             if returning {
-                self.path.loss = prior_loss;
+                self.path.rates = prior_loss;
                 self.path.stream_loss = prior_stream;
             }
             self.retries = 0;
@@ -307,6 +310,9 @@ pub struct PathMetrics {
     pub srtt: Duration,
     pub rtt_variance: Duration,
     pub loss: f64,
+    /// Loss and effective packet count outside capacity probes.
+    pub own_loss: f64,
+    pub own_samples: f64,
     /// Delivery model in bytes per second. Zero before the first rate sample.
     pub bandwidth: f64,
     pub congestion_window: u64,
@@ -345,7 +351,9 @@ impl Session {
                 silent: r.silent(now),
                 srtt: r.path.srtt,
                 rtt_variance: r.path.variance,
-                loss: r.path.loss,
+                loss: r.path.rates.loss(),
+                own_loss: r.path.rates.selection().0,
+                own_samples: r.path.rates.selection().1,
                 bandwidth: r.path.pacer.as_ref().map_or(0., |p| p.bandwidth()),
                 mss,
                 congestion_window: r.path.pacer.as_ref().map_or(0, |p| p.window()),
@@ -480,7 +488,7 @@ mod tests {
         for r in &mut routes.entries {
             r.path.last_answer = Some(t);
             r.path.direction.sample(t, None, Duration::ZERO, 0);
-            r.path.samples = 300.;
+            r.path.rates.set(300, 0);
         }
         assert_eq!(routes.pick(t), 0);
         assert_eq!(routes.pick(t), 1);
@@ -489,9 +497,9 @@ mod tests {
         let later = t + Duration::from_millis(301);
         assert_eq!(routes.pick(later), 1);
         routes.entries[0].waiting = None;
-        routes.entries[0].path.loss = 0.1;
+        routes.entries[0].path.rates.set(300, 30);
         assert_eq!(routes.pick(later), 1);
-        routes.entries[0].path.loss = 0.;
+        routes.entries[0].path.rates.set(300, 0);
         assert_eq!(routes.pick(later + Duration::from_secs(1)), 0);
     }
     #[test]
@@ -499,7 +507,7 @@ mod tests {
         let t = Instant::now();
         let mut routes = Routes::default();
         let r = &mut routes.entries[0];
-        r.path.samples = 200.;
+        r.path.rates.set(200, 0);
         r.stats.packets = 201;
         r.stats.highest = 200;
         r.path.srtt = Duration::from_millis(40);
@@ -511,7 +519,7 @@ mod tests {
         r.waiting = Some(t);
         assert!(!r.silent(t + Duration::from_millis(79)));
         assert!(r.silent(t + Duration::from_millis(80)));
-        r.path.loss = 0.25;
+        r.path.rates.set(200, 50);
         r.questions = 0;
         routes.thresholds();
         assert!(routes.entries[0].need > 3);

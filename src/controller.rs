@@ -123,6 +123,11 @@ impl Controller {
     fn first(&self) -> f64 {
         crate::INITIAL_PACKETS as f64 * self.mss()
     }
+    // Packets sent while probing for extra capacity cannot be used to
+    // judge the underlying path against a lightly loaded alternative.
+    pub fn probing_capacity(&self) -> bool {
+        !self.steady() || self.gain() > 1.
+    }
     pub fn steady(&self) -> bool {
         self.mode == Mode::ProbeBw
     }
