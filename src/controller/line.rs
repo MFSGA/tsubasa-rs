@@ -37,7 +37,7 @@ impl Controller {
     }
     pub(super) fn loss_factor(&self) -> f64 {
         match self.line.measured {
-            Some(loss) if !self.line.congested && loss < 1. => 1. / (1. - loss),
+            Some(loss) if !self.line.congested && loss < 1. => self.compensation(loss),
             _ => 1.,
         }
     }
@@ -225,12 +225,13 @@ fn loss_line_trace() {
             );
             let (mode, _) = c.trace_state(&mut previous);
             println!(
-                "lossline {i} {j} {mode} {:.3} {:.8} {} {:.0} {:.0}",
+                "lossline {i} {j} {mode} {:.3} {:.8} {} {:.0} {:.0} {:.3}",
                 c.gain(),
                 c.loss_factor(),
                 c.window(),
                 c.bandwidth(),
-                c.ceiling.unwrap_or_default()
+                c.ceiling.unwrap_or_default(),
+                c.sustained()
             );
         }
     }

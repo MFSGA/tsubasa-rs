@@ -148,8 +148,7 @@ impl Controller {
     }
     pub(super) fn reset_ceiling(&mut self, value: f64) {
         self.ceiling = Some(value);
-        self.rates.clear();
-        self.rates.push_back((self.bw_round, value));
+        self.reset_peak(value);
         let h = &mut self.history;
         h.clean = 0;
         h.first = h.current + 1;
@@ -239,7 +238,7 @@ impl Controller {
             ..Default::default()
         };
         c.resize(1452);
-        c.rates.push_back((0, rate));
+        c.rates.update(0, rate, 1.);
         match k {
             0 => {}
             1 | 2 => {

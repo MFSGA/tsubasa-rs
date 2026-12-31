@@ -1,5 +1,6 @@
 //! Per-path delivery model. Its clock is passed in by the report consumer.
 mod cycle;
+mod delivery;
 mod line;
 mod probe;
 mod queue;
@@ -9,10 +10,7 @@ use cycle::{Fate, History};
 use rand_core::{OsRng, RngCore};
 pub(crate) use resume::Estimate;
 pub use resume::ResumeStatus;
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const START: f64 = 2.885;
 #[cfg(test)]
@@ -79,7 +77,8 @@ pub(crate) struct Controller {
     boundary: u64,
     fed: bool,
     bw_round: u64,
-    rates: VecDeque<(u64, f64)>,
+    rates: delivery::Peak,
+    sustained: delivery::Sustained,
     growth: f64,
     flat: u8,
     inflated: u8,
@@ -167,17 +166,6 @@ impl Controller {
     pub fn probing_rtt(&self) -> bool {
         self.mode == Mode::ProbeRtt
     }
-    pub fn bandwidth(&self) -> f64 {
-        self.rates.iter().map(|&(_, rate)| rate).fold(0., f64::max)
-    }
-    fn record_rate(&mut self, rate: f64) {
-        self.rates.retain(|(r, _)| self.bw_round - r < 10);
-        if let Some((_, v)) = self.rates.back_mut().filter(|(r, _)| *r == self.bw_round) {
-            *v = v.max(rate);
-        } else {
-            self.rates.push_back((self.bw_round, rate));
-        }
-    }
     pub fn min_rtt(&self) -> Duration {
         self.min_rtt
     }
@@ -258,6 +246,11 @@ impl Controller {
     fn round_start(&mut self, now: Instant, s: &Sample) {
         self.round += 1;
         self.boundary = s.delivered;
+        let elapsed = self
+            .round_at
+            .replace(now)
+            .map_or(Duration::ZERO, |t| now.duration_since(t));
+        self.continuous_round(elapsed);
         let queue = self.queue_min.take();
         self.judge_queue(now);
         if self.fed {
@@ -272,10 +265,6 @@ impl Controller {
             self.trip = trip;
             self.back = back;
         }
-        let elapsed = self
-            .round_at
-            .replace(now)
-            .map_or(Duration::ZERO, |t| now.duration_since(t));
         let fate = std::mem::take(&mut self.round_fate);
         let prior = self.delivered_rate;
         self.delivered_rate = if elapsed.is_zero() {
@@ -283,6 +272,7 @@ impl Controller {
         } else {
             (fate.sent - fate.lost) / elapsed.as_secs_f64()
         };
+        self.check_recovery(prior);
         self.line_round(fate);
         self.finish_round();
         let growth = queue.unwrap_or_default().saturating_sub(self.last_queue);
@@ -325,8 +315,7 @@ impl Controller {
         let top = prior.max(self.delivered_rate);
         if self.losses >= 2 && top > 0. && prior.min(self.delivered_rate) >= 0.6 * top {
             if top < peak {
-                self.rates.clear();
-                self.rates.push_back((self.bw_round, top));
+                self.reset_peak(top);
             }
             self.filled = true;
         }
@@ -360,7 +349,7 @@ impl Controller {
         }
         if s.rate > 0. && (!s.limited || s.rate > self.bandwidth()) {
             let rate = s.rate.min(self.ceiling.unwrap_or(f64::MAX));
-            self.record_rate(rate);
+            self.record_delivery(rate);
             self.fed |= !s.limited;
             self.sampled |= !s.limited;
         }

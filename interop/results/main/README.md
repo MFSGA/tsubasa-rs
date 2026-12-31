@@ -52,3 +52,27 @@ path sets. Every pairing returned all 3,456 UDP messages. In the
 Go-to-Rust direction the three short clean transfers measured 81.962,
 67.311 and 74.938 Mbit/s. The median for the longer 16-flow migration
 case was 328.190 Mbit/s. These workloads have different startup costs.
+
+## Sustained rate after a burst
+
+The [matrix](sustained/summary.csv) includes all four endpoint pairings.
+The [before](sustained/before.csv) and [after](sustained/rate.csv)
+experiments each delivered 288 MiB over 36 transfers. Run
+`python3 -B interop/lanes.py out.csv 3 clear line fifo` for the same
+two-path workload at 8 MB/s and 4 ms per direction. Random loss drops
+one large packet in 23 on average. FIFO drops traffic above a 32 KiB
+queue. Each cell gives median payload Mbit/s and the median of the
+largest read gap per run in ms.
+
+| Client → server | Clear | Random loss | FIFO overflow |
+|---|---:|---:|---:|
+| Go → Go | 53.382 / 2.178 | 34.151 / 7.477 | 42.951 / 30.391 |
+| Rust → Go | 52.847 / 1.995 | 34.835 / 10.609 | 39.898 / 13.981 |
+| Go → Rust | 56.826 / 2.373 | 33.050 / 12.576 | 48.437 / 27.383 |
+| Rust → Rust | 57.702 / 2.749 | 34.602 / 17.239 | 46.205 / 15.531 |
+
+Rust → Rust with random loss sent 1.578 wire bytes per payload byte
+across both directions, down from 1.713. Its FIFO median fell from
+49.204 to 46.205 Mbit/s. Go → Go also varied between runs. Three trials
+do not establish a speedup. The controller matched 12,288 deterministic
+Go observations including the sustained delivery estimate.

@@ -340,6 +340,15 @@ the peer size declaration. A temporary padding exclusion or FEC reserve
 only reduces the packet payload. Refreshing the stream estimate mutates the
 session because the controller needs the connection's current backlog.
 
+### Peak and sustained delivery
+
+`PathMetrics::bandwidth` is the peak delivery rate over ten bandwidth
+rounds. `PathMetrics::sustained_bandwidth` estimates how much remains
+after a burst. Both are in bytes per second. During continuous traffic,
+rounds of at least 32 packets can reveal a limiter. A fall in delivery
+then limits compensation for loss. Two rounds substantially above the
+sustained estimate clear the limit. Idle time is excluded.
+
 ### Startup and loss below capacity
 
 `PathMetrics::phase` exposes `CongestionPhase` when the controller is

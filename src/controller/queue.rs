@@ -101,9 +101,7 @@ impl Controller {
             .min(c.max(k).saturating_sub(b.max(k)));
         if !rise.is_zero() {
             let factor = 1. / (1. + 3. * rise.as_secs_f64() / span.as_secs_f64());
-            for (_, bw) in &mut self.rates {
-                *bw *= factor;
-            }
+            self.rates.scale(factor);
             self.trend.cut = Some(now);
         }
     }
@@ -126,7 +124,7 @@ fn trends() {
             gain_delta: 0.25,
             ..Default::default()
         };
-        c.rates.push_back((1, 1e6));
+        c.rates.update(1, 1e6, 1.);
         c.trend.range = Some((now, Duration::from_millis(60)));
         c.trend.low = values.map(|ms| Some(Duration::from_millis(ms)));
         if i == 3 {

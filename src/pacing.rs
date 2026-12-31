@@ -158,6 +158,9 @@ impl Pacer {
     pub fn random_loss(&self) -> Option<f64> {
         self.model.random_loss()
     }
+    pub fn sustained(&self) -> f64 {
+        self.model.sustained()
+    }
     pub fn bandwidth(&self) -> f64 {
         self.model.bandwidth()
     }

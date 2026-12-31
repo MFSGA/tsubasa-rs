@@ -36,7 +36,7 @@ func TestLineTrace(t *testing.T) {
                 rtt:dt, out:dt, queue:time.Duration(q)*time.Millisecond,
                 sent:at.Add(-dt),appLimited:limited,cruised:phase==phaseCruise},0)
             if before!=bbrProbeBW && b.mode==bbrProbeBW {b.cycleIdx=7}
-            fmt.Printf("lossline %d %d %s %.3f %.8f %d %.0f %.0f\n",i,j,b.mode,b.pacingGain,b.lossFactor(),b.cwnd(),b.bw.get(),b.knee)
+            fmt.Printf("lossline %d %d %s %.3f %.8f %d %.0f %.0f %.3f\n",i,j,b.mode,b.pacingGain,b.lossFactor(),b.cwnd(),b.bw.get(),b.knee,b.lasts())
         }
     }
 }

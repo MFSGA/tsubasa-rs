@@ -269,6 +269,8 @@ pub struct PathMetrics {
     pub own_samples: f64,
     /// Delivery model in bytes per second. Zero before the first rate sample.
     pub bandwidth: f64,
+    /// Delivery rate after a burst, in bytes per second.
+    pub sustained_bandwidth: f64,
     pub congestion_window: u64,
     /// No phase until congestion control is enabled on this path.
     pub phase: Option<CongestionPhase>,
@@ -348,6 +350,7 @@ impl Session {
                 questions: r.watch.total,
                 own_loss: r.path.rates.selection().0,
                 own_samples: r.path.rates.selection().1,
+                sustained_bandwidth: r.path.pacer.as_ref().map_or(0., |p| p.sustained()),
                 bandwidth: r.path.pacer.as_ref().map_or(0., |p| p.bandwidth()),
                 mss,
                 phase: r.path.pacer.as_ref().map(|p| p.phase()),
