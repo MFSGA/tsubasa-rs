@@ -316,6 +316,10 @@ pub struct PathMetrics {
     /// Delivery model in bytes per second. Zero before the first rate sample.
     pub bandwidth: f64,
     pub congestion_window: u64,
+    /// Application supply is currently limiting delivery measurements.
+    pub application_limited: bool,
+    /// Estimated scheduling delay to keep in reserve while pacing Streams.
+    pub pacing_margin: Duration,
     /// Packet size used for congestion thresholds before temporary padding
     /// exclusions and FEC reservations. Shared across the active path set.
     pub mss: u16,
@@ -349,6 +353,16 @@ impl Session {
                 active: r.active,
                 steady: id == self.routes.steady,
                 silent: r.silent(now),
+                application_limited: r
+                    .path
+                    .pacer
+                    .as_ref()
+                    .is_some_and(|p| p.application_limited()),
+                pacing_margin: r
+                    .path
+                    .pacer
+                    .as_ref()
+                    .map_or(Duration::ZERO, |p| p.pacing_margin()),
                 srtt: r.path.srtt,
                 rtt_variance: r.path.variance,
                 loss: r.path.rates.loss(),

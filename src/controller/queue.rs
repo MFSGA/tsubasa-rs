@@ -19,8 +19,17 @@ impl Controller {
             t.mean = delay;
             t.dev = delay / 2;
         } else {
-            t.dev = (3 * t.dev + t.mean.abs_diff(delay)) / 4;
-            t.mean = (7 * t.mean + delay) / 8;
+            // Update by signed differences. A decreasing sample rounds
+            // back toward the current estimate at nanosecond precision.
+            fn smooth(value: Duration, sample: Duration, denom: u32) -> Duration {
+                if value <= sample {
+                    value + (sample - value) / denom
+                } else {
+                    value - (value - sample) / denom
+                }
+            }
+            t.dev = smooth(t.dev, t.mean.abs_diff(delay), 4);
+            t.mean = smooth(t.mean, delay, 8);
         }
     }
     pub(crate) fn keep(&self) -> Duration {

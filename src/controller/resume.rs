@@ -68,6 +68,13 @@ impl Controller {
             .filled_at
             .is_some_and(|limit| self.bandwidth() >= limit)
     }
+    pub fn datagram_offer(&mut self, now: Instant, held: bool) {
+        if held {
+            self.offer(now, self.first() as usize + 1);
+        } else if self.resume.status == ResumeStatus::Trial {
+            self.offer(now, 0);
+        }
+    }
     pub fn offer(&mut self, now: Instant, bytes: usize) {
         match self.resume.status {
             ResumeStatus::Waiting if !self.min_rtt.is_zero() && bytes > self.first() as usize => {

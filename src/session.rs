@@ -522,9 +522,31 @@ impl Session {
         let now = Instant::now();
         let id = self.routes.pick(now);
         self.refresh_mss();
-        let path = &mut self.routes.entries[id].path;
-        if let Some(pacer) = &mut path.pacer {
-            pacer.enqueue(seq, data, path.srtt, now);
+        if self.routes.entries[id].path.pacer.is_some() {
+            for (i, r) in self.routes.entries.iter_mut().enumerate() {
+                if (i == id || r.open && r.active)
+                    && let Some(p) = &mut r.path.pacer
+                {
+                    p.datagram_offer(r.path.srtt, now);
+                }
+            }
+            let path = &mut self.routes.entries[id].path;
+            if path
+                .pacer
+                .as_mut()
+                .unwrap()
+                .enqueue(seq, data, path.srtt, now)
+            {
+                for (i, r) in self.routes.entries.iter_mut().enumerate() {
+                    if i != id
+                        && r.open
+                        && r.active
+                        && let Some(p) = &mut r.path.pacer
+                    {
+                        p.held(now);
+                    }
+                }
+            }
             return self.flush(sock, peer);
         }
         self.emit(sock, peer, seq, data, id)

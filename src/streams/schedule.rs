@@ -45,6 +45,8 @@ impl SendBudget {
 #[derive(Default)]
 pub(super) struct Tick {
     pub next: Option<Instant>,
+    held_at: Option<Instant>,
+    gap: Option<Duration>,
     flight: VecDeque<(u64, usize, Instant)>,
     tunnel: Option<(u64, Option<Instant>)>,
     pub bytes: usize,
@@ -134,15 +136,19 @@ impl Clock {
     pub fn open(&mut self, now: Instant, size: usize, service: Service) -> bool {
         self.wake = None;
         let Some(b) = self.budget else { return true };
-        let tick = &self.ticks[self.lane];
+        let tick = &mut self.ticks[self.lane];
+        if !service.admits(tick.bytes, size, b) {
+            return false;
+        }
         if tick
             .next
             .is_some_and(|at| !service.paced(at.saturating_duration_since(now)))
         {
+            tick.held_at.get_or_insert(now);
             self.wake = tick.next.map(|at| at - QUANTUM);
             return false;
         }
-        service.admits(tick.bytes, size, b)
+        true
     }
     pub fn charge(&mut self, pn: u64, size: usize, queued: usize, now: Instant, kind: Kind) {
         let Some(b) = self.budget else { return };
@@ -151,6 +157,9 @@ impl Clock {
         if pn == 0 {
             t.spoken = t.spoken.saturating_add(wire);
             return;
+        }
+        if let Some(held) = t.held_at.take() {
+            t.gap = Some(now.saturating_duration_since(held));
         }
         let first_window = lane::initial(t.bursts.mss());
         if t.last
@@ -244,6 +253,15 @@ impl Feedback {
 }
 
 impl Connection {
+    /// A pacing wait ends only when a numbered packet leaves. An ACK
+    /// alone, a closed congestion window or idle time cannot start one.
+    pub(crate) fn take_pacing_gap(&mut self, id: usize) -> Option<Duration> {
+        self.clock.ticks[id].gap.take()
+    }
+    pub(crate) fn has_capacity(&self, id: usize, b: SendBudget) -> bool {
+        let tick = &self.clock.ticks[id];
+        tick.held_at.is_none() && tick.bytes.saturating_add(self.mtu + b.overhead) <= b.window
+    }
     // A TALLY may arrive over a different, faster leg. When a session
     // owns the clock, only its per-path delivery samples free byte credit.
     pub(crate) fn tunnel_flight(
@@ -764,6 +782,25 @@ mod tests {
             assert_eq!(c.coding_stats().abandoned_datagrams, 1);
             assert!(c.encoder.earliest().is_none());
         }
+    }
+
+    #[test]
+    fn account_a_pacing_gap_once_and_only_for_numbered_transmissions() {
+        let now = Instant::now();
+        let mut c = Connection::new(9, true);
+        c.set_send_budget(example()).unwrap();
+        c.clock.ticks[0].bytes = 10000;
+        c.clock.ticks[0].next = Some(now + Duration::from_millis(7));
+        assert!(!c.clock.open(now, 1100, Service::Ordinary));
+        assert!(c.clock.ticks[0].held_at.is_none());
+        c.clock.ticks[0].bytes = 0;
+        assert!(!c.clock.open(now + QUANTUM, 1100, Service::Ordinary));
+        c.clock.charge(0, 100, 0, now + 3 * QUANTUM, Kind::Other);
+        assert_eq!(c.take_pacing_gap(0), None);
+        assert!(c.clock.open(now + 6 * QUANTUM, 1100, Service::Ordinary));
+        c.clock.charge(1, 1100, 0, now + 6 * QUANTUM, Kind::Payload);
+        assert_eq!(c.take_pacing_gap(0), Some(5 * QUANTUM));
+        assert_eq!(c.take_pacing_gap(0), None);
     }
 
     #[test]

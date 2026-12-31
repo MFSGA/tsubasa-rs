@@ -65,6 +65,11 @@ impl Session {
         let id = self.routes.steady();
         let mut policy = self.policy(id, overhead);
         let path = &mut self.routes.entries[id].path;
+        if let Some(p) = &mut path.pacer
+            && let Some(gap) = conn.take_pacing_gap(0)
+        {
+            p.gap(gap);
+        }
         if let Some(p) = &path.pacer {
             let now = Instant::now();
             let mut v = p.stream_view(0, path, policy, overhead);
@@ -135,10 +140,26 @@ impl Session {
                 break;
             };
             self.send_stream_on(tx.id, sock, peer, conn.token(), &tx.data, false)?;
+            if let Some(gap) = conn.take_pacing_gap(tx.id)
+                && let Some(p) = &mut self.routes.entries[tx.id].path.pacer
+            {
+                p.gap(gap);
+            }
             count += 1;
             for (id, data) in tx.copies {
                 self.send_stream_on(id, sock, peer, conn.token(), &data, true)?;
                 count += 1;
+            }
+        }
+        // The sender emptied its queue while the link still had room.
+        // An idle helper can also be application-limited during a transfer.
+        let empty = conn.backlog() == 0;
+        for v in views {
+            if (empty || offers[v.id] == Some(0))
+                && conn.has_capacity(v.id, v.budget)
+                && let Some(p) = &mut self.routes.entries[v.id].path.pacer
+            {
+                p.dry();
             }
         }
         Ok(count)

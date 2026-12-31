@@ -258,6 +258,15 @@ finding stalls and regressions. They do not characterize a physical link.
   [120 ms of silence](probes/pause-repeat.csv) all 640 requests completed.
   Median maxima were 191.107, 189.934, 129.612 and 132.253 ms.
   Go → Rust varied between 129.350 and 250.315 ms, including the pause.
+- [Pacing and sender supply](supply/summary.csv) matched 512 Go
+  application-limited decisions and 512 pacing margins. [Direction
+  reversals](supply/directions.csv) delivered 800/800 per pair. All
+  four pairs chose the faster path in each direction for the last
+  100 requests in each half. [Outages](supply/failover.csv) delivered
+  353, 347, 349 and 346 out of 400 with a path down. All pairs
+  delivered the last 100 and the next 600 after restoration. Under
+  [forced session cutover](supply/pressure.csv) throughput medians
+  were 90.484, 210.397, 89.925 and 222.241 Mbit/s.
 
 ## Migration fixture
 

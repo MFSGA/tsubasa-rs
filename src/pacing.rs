@@ -149,17 +149,56 @@ impl Pacer {
     pub fn window(&self) -> u64 {
         self.model.window()
     }
+    fn limit_for(&self, waiting: usize) -> u64 {
+        self.baseline
+            .bytes
+            .saturating_add(self.sent - self.confirmed)
+            .saturating_add(waiting as u64)
+            .saturating_add(1)
+    }
+    pub fn application_limited(&self) -> bool {
+        self.limited_until.is_some()
+    }
+    pub fn pacing_margin(&self) -> Duration {
+        self.model.keep()
+    }
+    pub fn gap(&mut self, elapsed: Duration) {
+        self.model.gap(elapsed);
+    }
+    pub fn dry(&mut self) {
+        self.limited_until = Some(self.limit_for(0));
+    }
+    pub fn held(&mut self, now: Instant) {
+        self.held = Some(now);
+        self.limited_until = None;
+    }
+    // For ordinary UDP, the next application datagram has unknown size.
+    // Distinguish a sender with no work from one held back by pacing or
+    // by an existing forward queue.
+    pub fn datagram_offer(&mut self, srtt: Duration, now: Instant) {
+        self.offered = true;
+        let trip = if srtt.is_zero() {
+            Duration::from_millis(300)
+        } else {
+            srtt
+        };
+        let held = self
+            .held
+            .is_some_and(|at| now.saturating_duration_since(at) < trip);
+        self.model.datagram_offer(now, held);
+        let min = self.model.min_rtt();
+        if held || min.is_zero() || self.forward_queue > min / 4 + Duration::from_millis(2) {
+            self.limited_until = None;
+        } else {
+            self.limited_until = Some(self.limited_until.unwrap_or(0).max(self.limit_for(0)));
+        }
+    }
     pub fn offer(&mut self, waiting: usize, now: Instant) -> bool {
         self.offered = true;
         self.model.offer(now, waiting);
         let flight = self.sent - self.confirmed;
         if self.model.short_offer(flight, waiting as u64) {
-            let until = self
-                .baseline
-                .bytes
-                .saturating_add(flight)
-                .saturating_add(waiting as u64)
-                .saturating_add(1);
+            let until = self.limit_for(waiting);
             self.limited_until = Some(self.limited_until.unwrap_or_default().max(until));
         }
         self.limited_until.is_some()
@@ -342,7 +381,7 @@ impl Pacer {
         );
         self.baseline = ack;
     }
-    pub fn enqueue(&mut self, seq: u32, data: &[u8], srtt: Duration, now: Instant) {
+    pub fn enqueue(&mut self, seq: u32, data: &[u8], srtt: Duration, now: Instant) -> bool {
         let rate = self.model.rate(srtt);
         let cost = Duration::from_secs_f64(data.len() as f64 / rate);
         let credit =
@@ -353,13 +392,14 @@ impl Pacer {
             .max(now.checked_sub(credit).unwrap_or(now));
         let due = start + cost;
         if due > now {
-            self.held = Some(now)
+            self.held(now);
         }
         if self.queue.len() < 256 && due.saturating_duration_since(now) <= Duration::from_millis(50)
         {
             self.next = Some(due);
             self.queue.push_back((due, seq, data.to_vec()));
         }
+        due > now
     }
     pub fn pending(&self) -> Option<Instant> {
         self.queue.front().map(|entry| entry.0)
@@ -368,10 +408,7 @@ impl Pacer {
         if self.queue.front()?.0 > now {
             return None;
         }
-        let (at, seq, data) = self.queue.pop_front()?;
-        if !self.queue.is_empty() && now > at {
-            self.model.gap(now - at);
-        }
+        let (_, seq, data) = self.queue.pop_front()?;
         Some((seq, data))
     }
 }
@@ -445,4 +482,59 @@ fn capacity_probe_does_not_taint_path_quality() {
     p.path_action(crate::streams::lane::Action::Hold(rtt), t);
     assert!(p.tag(1000, rtt, t).pushed);
     assert!(!p.tag(1000, rtt, t + rtt).pushed);
+}
+
+#[test]
+fn supply_trace() {
+    let t = Instant::now();
+    let mut clock = Pacer::default();
+    for i in 0..512u64 {
+        let mut p = Pacer::default();
+        let rtt = Duration::from_millis(40);
+        if i % 4 != 0 {
+            p.model.observe(
+                t,
+                Sample {
+                    sent: t - rtt,
+                    prior: 0,
+                    delivered: 1200,
+                    inflight: 0,
+                    rate: 1e6,
+                    rtt,
+                    limited: true,
+                    bytes: 1200,
+                    missing: 0,
+                    origin: Origin::default(),
+                    queue: None,
+                },
+            );
+        }
+        p.baseline.bytes = i * 1783;
+        p.confirmed = i * 117;
+        p.sent = p.confirmed + i * 311 % 65537;
+        p.forward_queue = Duration::from_micros([0, 7000, 12000, 12001, 31000][i as usize % 5]);
+        let trip = if i % 13 == 0 { Duration::ZERO } else { rtt };
+        if i % 11 != 0 {
+            p.held(t);
+        }
+        let at = t + Duration::from_millis(i * 137 % 407);
+        p.datagram_offer(trip, at);
+        let offered = p.limited_until.unwrap_or(0);
+        p.dry();
+        println!("supply {i} {offered} {}", p.limited_until.unwrap());
+        clock.gap(Duration::from_nanos(1 + i * 739283 % 4900000));
+        println!("margin {i} {}", clock.pacing_margin().as_nanos());
+    }
+}
+
+#[test]
+fn held_and_dry_have_distinct_delivery_tags() {
+    let t = Instant::now();
+    let trip = Duration::from_millis(20);
+    let mut p = Pacer::default();
+    p.offer(10000, t);
+    p.dry();
+    assert!(p.tag(100, trip, t).limited);
+    p.held(t);
+    assert!(!p.tag(100, trip, t).limited);
 }

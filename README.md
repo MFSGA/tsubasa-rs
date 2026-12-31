@@ -189,6 +189,12 @@ report replaces the estimate and starts the minimum. Later reports
 smooth RTT and variation and update relative one-way delay on the
 same clock as the path selector.
 
+For measured paths, inspect `PathMetrics::application_limited` and
+`pacing_margin` to distinguish periods with insufficient work from
+pacing waits. A Streams sender measures the time blocked until its
+next numbered packet. Sending an ACK alone does not end that wait.
+Ordinary UDP uses recent pacing holds and the forward queue estimate.
+
 A host that owns its own delivery estimator can call `set_send_budget`.
 Without an estimator, standalone connections use immediate reports, a
 32-packet flight limit and timer-based packet retries.
