@@ -211,19 +211,21 @@ impl Datagram {
     }
     /// Receive a whole message. One receiver may wait at a time.
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
-        std::future::poll_fn(|cx| {
-            let mut state = self.0.peer.lock();
-            let channel = state.channel(self.0.id)?;
-            if let Some(packet) = channel.incoming.pop_front() {
-                return Poll::Ready(Ok(packet));
-            }
-            if channel.eof {
-                return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
-            }
-            register(&mut channel.reader, cx);
-            Poll::Pending
-        })
-        .await
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+    /// Receive one datagram from a custom Stream implementation. A pending
+    /// call records the current task's waker without consuming a message.
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Vec<u8>>> {
+        let mut state = self.0.peer.lock();
+        let channel = state.channel(self.0.id)?;
+        if let Some(packet) = channel.incoming.pop_front() {
+            return Poll::Ready(Ok(packet));
+        }
+        if channel.eof {
+            return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
+        }
+        register(&mut channel.reader, cx);
+        Poll::Pending
     }
     pub fn reset(&self) {
         self.0.reset();
