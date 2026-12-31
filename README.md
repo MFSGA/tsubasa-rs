@@ -17,6 +17,10 @@ for sliding repairs when negotiated. Add `-paths 2` on the client
 to open two UDP paths in one session. See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
 
+The [comparison report](interop/results/README.md) includes Go→Go,
+Rust→Go, Go→Rust and Rust→Rust. It records RTT, goodput, delivery,
+recovery after a path outage and adaptive FEC wire counts.
+
 The upstream project and its source are PolyForm Noncommercial 1.0.0.
 Commercial integration or redistribution requires separate license review.
 Reference notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL).

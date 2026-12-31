@@ -1,0 +1,17 @@
+{
+  "started": "2026-12-31T10:30:24.788614+00:00",
+  "upstream": "9d262116bb47a0c2b657286ba4baf90e4cadc79c",
+  "rust_revision": "e232591915026591dbb20b202bc28d3385d6d905",
+  "system": "Linux",
+  "arch": "x86_64",
+  "python": "3.13.13",
+  "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "go": "go version go1.27.5 linux/amd64",
+  "sha256": {
+    "target/tsubasa-client": "aebdb0955d8028172b12e2371462e0c370ac678f6295c41af9c53e537bb69600",
+    "target/tsubasa-server": "f24f2b50b0fbceefb2c05712eaa017c34562ac4ea94337609eeff2368ef4f2e2",
+    "target/release/tsubasa-client": "ebf55b1d81572be653e0ee1e73cf7ced4b2f0c8899527851f282665a3ae3d39c",
+    "target/release/tsubasa-server": "3788d07f8353ae64f83dd5092ace654332440986ee3b7ee9ed4890d5a4a6bd12"
+  },
+  "clock": "monotonic_ns"
+}

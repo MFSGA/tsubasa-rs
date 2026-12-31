@@ -9,6 +9,8 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   fixtures. Tests cover wrong keys, modified handshake responses and replay.
 - Both Rust commands interoperate with their upstream counterparts under
   the [recorded loopback conditions](interop/README.md).
+- The [comparison report](interop/results/README.md) records delivery,
+  path outages and FEC behavior with Go→Go as a control.
 
 ## Remaining compatibility and release work
 
@@ -20,7 +22,8 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   Limits, overload behavior and upstream error handling need load tests.
 - UDP over 1–16 paths supports phase zero and both ML-KEM modes. Fragment
   reassembly does not reorder complete datagrams. Generation FEC and extra
-  repair requests run with `-fec`. Adaptive sizing uses source statistics and packet gaps.
+  repair requests run with `-fec`. Adding `-hybrid` enables sliding repairs
+  when negotiated. Adaptive sizing uses source statistics and packet gaps.
   Congestion control with `-cc` implements delivery estimation and pacing.
   Loss heuristics and path selection still differ. Calibration and streams remain open.
 - The command line accepts only the documented loopback options. Full

@@ -31,6 +31,23 @@ to check session isolation. Passing with calibration enabled demonstrates
 application delivery only. It does not establish calibration parity,
 recovery after server restart, throughput, or loss tolerance.
 
+## Quantitative comparison
+
+The [measurement report](results/README.md) includes the Go→Go reference,
+both cross-language directions and Rust→Rust. Run the entire comparison
+after `check.sh` finishes, with no other benchmarks running.
+
+```sh
+nix develop .#interop -c python3 -B interop/benchmark.py
+nix develop .#interop -c python3 -B interop/benchmark.py --summarize
+```
+
+The first command measures six configurations with three repetitions
+per pairing. The second regenerates the CSV files from an existing
+complete run. The default directory is `target/comparison`.
+The JSON includes the exact executable arguments and per-ping times.
+Passwords are generated in memory and excluded from the record.
+
 ## Earlier offline Go reference checks
 
 
@@ -81,7 +98,7 @@ same client process. Rust servers use a one-second idle limit in this test.
 The test retries application requests during outages. UDP messages sent
 during an outage are not guaranteed delivery.
 
-The Rust client retries a fresh handshake after 250 ms, doubling the wait
+For ordinary handshakes the Rust client retries after 250 ms, doubling the wait
 within a five-second attempt window. It keeps the application socket across
 attempts. During that window it accepts a valid reply to any outstanding
 greeting. The server separates sessions by peer IP and session ID.
@@ -92,7 +109,8 @@ probing) and the server accepts `-idle 120s`. Both also accept milliseconds.
 
 ## Generation FEC and loss
 
-Append `-fec` to both commands without `-hybrid` for generation mode. The full-header Wire v2 codec sends each
+For generation mode, append `-fec` to both commands without `-hybrid` on Rust.
+The full-header Wire v2 codec sends each
 DATA or FRAG immediately. The usual limits are 16 sources and 25 ms.
 A gap estimate shortens the deadline on quiet streams. Up to 64 KiB/s
 of small datagrams can close their own group, with an extra repair held
@@ -109,7 +127,7 @@ lose the fragmented request. The relay never decrypts packets.
 
 ## Additional repairs
 
-With FEC enabled the Rust endpoint announces support for repair requests
+In generation mode the Rust endpoint announces support for repair requests
 and acknowledges the peer's declaration. After a repair supplies the source
 count, an incomplete generation can request additional equations from a
 peer advertising HARQ. The receiver waits 50 ms for late packets, sends a

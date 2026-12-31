@@ -1,0 +1,13 @@
+client,server,stage,sent,received,echoed,last_100,request_wires_path0,request_wires_path1,reply_wires_path0,reply_wires_path1,dropped_requests,dropped_replies
+Go,Go,before,300,300,300,100,226,74,227,73,0,0
+Go,Go,outage,400,367,351,100,33,367,16,351,39,22
+Go,Go,after,600,600,600,100,274,326,272,328,0,0
+Rust,Go,before,300,300,300,100,150,150,230,70,0,0
+Rust,Go,outage,400,385,356,100,15,385,29,356,17,35
+Rust,Go,after,600,600,600,100,138,462,270,330,0,0
+Go,Rust,before,300,300,300,100,229,71,150,150,0,0
+Go,Rust,outage,400,363,355,100,37,363,8,355,43,10
+Go,Rust,after,600,600,600,100,262,338,137,463,0,0
+Rust,Rust,before,300,300,300,100,150,150,150,150,0,0
+Rust,Rust,outage,400,385,376,100,15,385,9,376,17,11
+Rust,Rust,after,600,600,600,100,138,462,134,466,0,0
