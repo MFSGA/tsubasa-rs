@@ -52,13 +52,29 @@ def summarize(root):
                 group = [r for r in data if [r["client"], r["server"]] == row[:2] and r[axis] == mode]
                 check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
                 row.append(median(float(r["echo_mbps"]) for r in group))
+    if (root / "migration.csv").exists():
+        with (root / "migration.csv").open() as f:
+            migrations = list(csv.DictReader(f))
+        check(len(migrations) == 24, "incomplete migration set")
+        for row in rows:
+            for level in ("0", "512"):
+                subset = [r for r in migrations if [r["client"], r["server"]] == row[:2]
+                          and r["drop_every"] == level]
+                check(sorted(r["run"] for r in subset) == ["1", "2", "3"], subset)
+                for item in subset:
+                    check(item["echo_bytes"] == "8388608" and item["sids"] == item["ports"] == "3"
+                          and item["flows"] == "16", item)
+                row.append(median(float(item["echo_mbps"]) for item in subset))
     with (root / "udp.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow("client server run ping_echoes bulk_echoes p50_ms p95_ms bulk_mbps".split())
         w.writerows(udp_samples)
     with (root / "summary.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow("client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps".split())
+        columns = "client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
+        if (root / "migration.csv").exists():
+            columns += " migration_mbps migration_loss_mbps"
+        w.writerow(columns.split())
         w.writerows(rows)
     for row in rows:
         print(*row)

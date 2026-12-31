@@ -44,3 +44,24 @@ finding stalls and regressions. They do not characterize a physical link.
   to check 120 acknowledgement intervals, 28 timeout values and 64 pacing
   deadlines. Go → Rust improved from 92.447 to 152.409 Mbit/s in the clean
   trial. The baseline was 218.681. Rust → Rust rose from 151.310 to 250.526.
+- [Session migration](migration/summary.csv) exercised 48 moves in
+  [24 transfers](migration/migration.csv). All 192 MiB were returned
+  correctly despite 315 deliberate losses. Median rates during clean moves
+  were 293.309, 237.651, 318.775 and 307.095 Mbit/s in table order.
+  The largest gap between large reply packets on successive sessions was
+  3.301 ms.
+
+## Migration fixture
+
+From the migration batch onward, run `python3 interop/migrate.py out.csv`
+after building the examples and the Go fixture. Sixteen simultaneous flows
+each verify 512 KiB and EOF. The applications limit outstanding bytes per
+flow to 128 KiB. Switches start after a quarter and two thirds of the
+total replies. The Go application uses relay.NewMultiClient and SwitchTo.
+The Rust application uses StreamPeer. Each switch starts a new session to
+the same service. The proxy checks three distinct client ports and session
+IDs, each carrying at least 16 large packets in each direction. It drops
+every 512th packet of 800 bytes or more per direction in the loss case.
+Gap columns measure time at the proxy from the last large reply of one
+session to the first of its successor, counting overlap as zero. These
+measurements do not include any later application delivery delays.

@@ -36,6 +36,10 @@ func main() {
 	check(err)
 	defer sock.Close()
 	cfg := relay.Config{PSK: bytes.Repeat([]byte{42}, 32), MaxWire: 1452, Streams: true}
+	if len(os.Args) > 3 && os.Args[3] == "migrate" {
+		runMigration(ctx, server, sock, addr, cfg)
+		return
+	}
 	udp := len(os.Args) > 3
 	if udp {
 		cfg.CC = os.Args[3] == "inline"

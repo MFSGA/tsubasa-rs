@@ -1,0 +1,139 @@
+// A same-service re-handshake uses two additional identical entries in the
+// public multi-client. The test relay checks the actual session IDs on wire.
+package main
+
+import (
+	"context"
+	"fmt"
+	"github.com/AFK-in-RL/tsubasa/relay"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const flows = 16
+const perFlow = 512 << 10
+const totalBytes = flows * perFlow
+
+func sample(j, n int) byte { return byte((j*7 + n*31 + (n>>8)*19) % 251) }
+
+func duplex(c net.Conn) {
+	defer c.Close()
+	var buf [16384]byte
+	total := 0
+	for {
+		n, err := c.Read(buf[:])
+		if n > 0 {
+			total += n
+			for i := 0; i < n; i++ {
+				buf[i] = ^buf[i]
+			}
+			_, e := c.Write(buf[:n])
+			check(e)
+		}
+		if err != nil {
+			if err != io.EOF || total != perFlow {
+				panic(fmt.Sprint("unexpected stream close ", total, " ", err))
+			}
+			return
+		}
+	}
+}
+
+func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net.UDPAddr, cfg relay.Config) {
+	if server {
+		local, e := net.Listen("tcp4", "127.0.0.1:0")
+		check(e)
+		defer local.Close()
+		go func() {
+			for {
+				c, e := local.Accept()
+				if e != nil {
+					return
+				}
+				go duplex(c)
+			}
+		}()
+		cfg.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network != "tcp" || addr != "echo.test:7" {
+				return nil, fmt.Errorf("invalid test endpoint")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp4", local.Addr().String())
+		}
+		check(relay.NewServer(sock, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, cfg).Run(ctx))
+		return
+	}
+	c := relay.NewMultiClient(sock, []*net.UDPAddr{addr, addr, addr}, cfg, 0)
+	check(c.Start(ctx))
+	if !c.StreamsAvailable() {
+		panic("missing Streams")
+	}
+	var received atomic.Int64
+	var wg sync.WaitGroup
+	var payloads [flows][]byte
+	for j := range payloads {
+		payloads[j] = make([]byte, perFlow)
+		for i := range payloads[j] {
+			payloads[j][i] = sample(j, i)
+		}
+	}
+	start := time.Now()
+	for j := 0; j < flows; j++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, e := c.OpenStream("echo.test:7")
+			check(e)
+			defer st.Close()
+			check(st.SetDeadline(time.Now().Add(45 * time.Second)))
+			pos, sent := 0, 0
+			var buf [16384]byte
+			for {
+				if end := min(pos+(128<<10), perFlow); sent < end {
+					n, e := st.Write(payloads[j][sent:end])
+					check(e)
+					sent += n
+					if sent != end {
+						panic("short write")
+					}
+					if sent == perFlow {
+						check(st.(interface{ CloseWrite() error }).CloseWrite())
+					}
+				}
+				n, e := st.Read(buf[:])
+				for i, v := range buf[:n] {
+					if pos+i >= perFlow || v != ^payloads[j][pos+i] {
+						panic(fmt.Sprintf("wrong byte flow %d offset %d", j, pos+i))
+					}
+				}
+				pos += n
+				received.Add(int64(n))
+				if e == io.EOF {
+					break
+				}
+				check(e)
+			}
+			if pos != perFlow {
+				panic("short read")
+			}
+		}()
+	}
+	var at [2]int64
+	for i, n := range []int64{totalBytes / 4, totalBytes * 2 / 3} {
+		for received.Load() < n {
+			if ctx.Err() != nil {
+				panic(ctx.Err())
+			}
+			time.Sleep(time.Millisecond)
+		}
+		at[i] = received.Load()
+		check(c.SwitchTo(i + 1))
+		if c.ActiveServer() != i+1 || !c.StreamsAvailable() {
+			panic("replacement handshake failed")
+		}
+	}
+	wg.Wait()
+	fmt.Println("migrated", flows, received.Load(), at[0], at[1], time.Since(start).Microseconds())
+}

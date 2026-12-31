@@ -32,8 +32,11 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   stripe repairs, gap feedback and retry timers. UDP flows support in-band
   and separate packets. The Rust sender uses groups of 64 to 256
   packets and shorter tails. With delivery estimates it applies byte-window
-  pacing and feedback timers. Learned burst speeds, multipath lane selection
-  and session migration under load still need work.
+  pacing and feedback timers. [Same-peer session replacement](interop/results/align/README.md#migration-fixture)
+  preserves stream state under load with a two-second receive grace period
+  for up to eight previous sessions. Replacement with a smaller packet
+  limit is rejected. Learned burst speeds and multipath lane selection
+  still need work.
   The embedding application must implement target policy and connections.
   Chimera Client and Server have not been linked or deployed.
 - The commands accept explicit IP endpoints. Full

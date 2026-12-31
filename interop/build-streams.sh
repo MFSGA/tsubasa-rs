@@ -9,5 +9,6 @@ git -C "${TSUBASA_REF:-../tsubasa}" archive 9d262116bb47a0c2b657286ba4baf90e4cad
 export GOMODCACHE="$root/target/go-mod"
 mkdir -p "$work/cmd/streamcheck"
 cp interop/streams_oracle.go "$work/cmd/streamcheck/main.go"
+cp interop/migration_oracle.go "$work/cmd/streamcheck/migration.go"
 cd "$work"
 go build -mod=readonly -o "$root/target/go-streams" ./cmd/streamcheck

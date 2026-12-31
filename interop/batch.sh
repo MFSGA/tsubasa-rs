@@ -16,9 +16,10 @@ git -C "$ref" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --release --locked --bins --example streams
+cargo build --release --locked --bins --example streams --example migrate
 python3 interop/streams.py "$out/streams.csv"
 python3 interop/streams.py "$out/datagrams.csv" udp
+python3 interop/migrate.py "$out/migration.csv"
 python3 interop/measure.py --handshake hybrid --cc --fec --paths 2 --output "$out/udp.json"
 python3 -c 'import measure,matrix
 for c,s in measure.PAIRS:

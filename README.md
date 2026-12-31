@@ -125,3 +125,17 @@ repair counts, the largest closed group and whole-packet repair use.
 A host that owns its own delivery estimator can call `set_send_budget`.
 Without an estimator, standalone connections use immediate reports, a
 32-packet flight limit and timer-based packet retries.
+
+For a dedicated token, `session::StreamPeer<K>` keeps that connection
+across handshakes. Pass a stable service identity on the initiator and
+the authenticated user identity on the responder. The host negotiates a
+fresh session, waits for the authenticated move notification on the
+responder, then calls `replace`. A peer address or stream token alone
+cannot identify a user. A replacement must have room for the current
+stream packet size and support the same datagram mode.
+
+Keep receiving on previous sockets while `accepts` is true. Call `flush`
+on the current socket and schedule `next_send` even when no application
+writes are pending. [The migration example](examples/migrate.rs) uses
+one dedicated connection with sixteen concurrent streams and switches
+its UDP socket twice.

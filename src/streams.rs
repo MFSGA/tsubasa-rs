@@ -123,6 +123,7 @@ pub struct Connection {
     requested_every: u64,
     desired_every: u64,
     announce: bool,
+    moved: bool,
     announced: u64,
     closed: bool,
     mtu: usize,
@@ -160,6 +161,7 @@ impl Connection {
             requested_every: 0,
             desired_every: 8,
             announce: false,
+            moved: false,
             announced: 0,
             closed: false,
             mtu: 1100,
@@ -172,6 +174,32 @@ impl Connection {
     }
     pub fn token(&self) -> u32 {
         self.token
+    }
+    pub(crate) fn check_move(&self, limit: usize) -> R<()> {
+        if self.closed || limit < self.mtu {
+            return Err("closed stream connection or smaller replacement MTU".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn moved(&mut self, now: Instant) {
+        self.moved = true;
+        self.requested_delay = 0;
+        self.requested_every = 0;
+        self.clock = Default::default();
+        self.announced = 0;
+        self.announce = false;
+        if self.high != 0 {
+            self.feedback.received(now, true, true);
+        }
+        if !self.sent.is_empty() {
+            self.encoder.probe(self.mtu);
+        }
+    }
+    pub(crate) fn receive_late(&mut self, packet: &[u8], now: Instant) -> R<()> {
+        if wire::parse(packet)?.gone {
+            return Ok(());
+        }
+        self.receive_at(packet, now)
     }
     pub fn coding_stats(&self) -> CodingStats {
         self.encoder.stats
@@ -703,6 +731,13 @@ impl Connection {
         !self.sent.is_empty() || self.clock.in_flight() && !self.pending.is_empty()
     }
     fn poll_numbered(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if std::mem::take(&mut self.moved) {
+            self.pn += 1;
+            let first = self.encoder.earliest().unwrap_or(self.pn);
+            let mut ping = Vec::new();
+            numbers(&mut ping, &[self.pn, self.pn - first, 6]);
+            return Some(ping);
+        }
         if std::mem::take(&mut self.announce)
             && let Some((&oldest, _)) = self.sent.first_key_value()
         {

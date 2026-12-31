@@ -89,6 +89,9 @@ impl Session {
     pub fn streams_available(&self) -> bool {
         self.caps & STREAM != 0
     }
+    pub fn pending_stream_token(&self) -> Option<u32> {
+        self.streams.queue.front().map(|(token, _)| *token)
+    }
     pub fn take_stream_packet(&mut self) -> Option<(u32, Vec<u8>)> {
         self.streams.queue.pop_front()
     }

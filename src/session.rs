@@ -1,6 +1,8 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod brief;
+mod migration;
 mod stream;
+pub use migration::StreamPeer;
 const STREAM: u64 = 1 << 3;
 const DATAGRAM: u64 = 1 << 4;
 const PACKET: u64 = 1 << 19;
@@ -158,6 +160,8 @@ fn session(
     tx.short = caps & SHORT != 0;
     rx.short = tx.short;
     Ok(Session {
+        initiator: client,
+        migration: Default::default(),
         caps,
         brief: Default::default(),
         highest_seq: 0,
@@ -332,6 +336,8 @@ struct Stats {
 }
 
 pub struct Session {
+    initiator: bool,
+    migration: migration::Notice,
     caps: u64,
     started: Instant,
     every: Option<(u16, std::time::Duration)>,
@@ -372,6 +378,7 @@ impl Session {
             .entries
             .iter()
             .filter_map(|r| r.path.pacer.as_ref()?.pending())
+            .chain(self.migration.deadline())
             .min()
     }
     pub fn enable_cc(&mut self) {
@@ -394,6 +401,7 @@ impl Session {
         if self.chain.is_some() {
             return Ok(());
         }
+        self.send_move(sock, peer)?;
         self.flush_link(sock, peer)?;
         self.probe_paths(sock, peer)?;
         for id in 0..self.routes.entries.len() {
@@ -594,6 +602,7 @@ impl Session {
         for field in &packet.fields {
             let now = Instant::now();
             self.link.field(field, &mut self.seen);
+            self.migration.observe(field, &mut self.seen);
             if field.tag == 0x17 && field.value.len() == 6 {
                 let v = u16::from_be_bytes(field.value[..2].try_into()?);
                 if self

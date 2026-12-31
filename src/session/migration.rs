@@ -1,0 +1,364 @@
+//! Keep an authenticated stream token alive across a fresh handshake with the
+//! same peer. The host owns sockets and maps an identity to each connection.
+use super::*;
+use crate::streams::Connection;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+const PLACE: u8 = 0x16;
+const GRACE: Duration = Duration::from_secs(2);
+const MAX_OLD: usize = 8;
+
+struct Pending {
+    proof: Vec<u8>,
+    created: Instant,
+    due: Instant,
+    attempt: usize,
+    seen: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Notice {
+    pending: Option<Pending>,
+    received: Option<(u16, Vec<u8>)>,
+}
+
+impl Notice {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|v| v.due)
+    }
+    pub(super) fn observe(&mut self, f: &crate::Field<'_>, seen: &mut BTreeMap<u8, u16>) {
+        if f.tag == 2
+            && f.value.as_chunks::<3>().0.contains(&[PLACE, 0, 1])
+            && let Some(p) = &mut self.pending
+        {
+            p.seen = true;
+        }
+        if f.tag != PLACE || f.value.len() < 2 + 24 + 6 {
+            return;
+        }
+        let ver = u16::from_be_bytes([f.value[0], f.value[1]]);
+        if self
+            .received
+            .as_ref()
+            .is_none_or(|(old, _)| ver.wrapping_sub(*old) as i16 > 0)
+        {
+            self.received = Some((ver, f.value[2..].to_vec()));
+        }
+        seen.insert(PLACE, self.received.as_ref().unwrap().0);
+    }
+}
+
+impl Session {
+    /// Session ID named by the peer's authenticated PLACE field. The hint
+    /// alone does not validate a move. Call StreamPeer::replace to verify it.
+    pub fn replaces(&self) -> Option<u32> {
+        let p = &self.migration.received.as_ref()?.1;
+        Some(u32::from_be_bytes(p.get(..4)?.try_into().ok()?))
+    }
+    fn start_move(&mut self, old: &mut Session, now: Instant) -> R<()> {
+        let mut frame = vec![3, 1];
+        frame.extend(self.id.to_be_bytes());
+        let proof = old.tx.seal(&frame).map_err(|_| "cannot seal move")?;
+        self.migration.pending = Some(Pending {
+            proof,
+            created: now,
+            due: now,
+            attempt: 0,
+            seen: false,
+        });
+        Ok(())
+    }
+    fn verify_move(&self, old: &mut Session) -> R<()> {
+        let (_, proof) = self
+            .migration
+            .received
+            .as_ref()
+            .ok_or("missing session move")?;
+        let inner = old.rx.open(proof).map_err(|_| "invalid session move")?;
+        match decode(&inner)?.frame {
+            Frame::Other {
+                kind: 3,
+                body: [1, a, b, c, d, ..],
+            } if [*a, *b, *c, *d] == self.id.to_be_bytes() => Ok(()),
+            _ => Err("move does not name this session".into()),
+        }
+    }
+    pub(super) fn send_move(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
+        let now = Instant::now();
+        let Some(p) = self.migration.pending.as_mut() else {
+            return Ok(());
+        };
+        if now < p.due {
+            return Ok(());
+        }
+        if now.saturating_duration_since(p.created) > GRACE {
+            self.migration.pending = None;
+            return Ok(());
+        }
+        let mut value = 1_u16.to_be_bytes().to_vec();
+        value.extend_from_slice(&p.proof);
+        let frame = encode(&Packet {
+            frame: Frame::Other { kind: 3, body: &[] },
+            report_requested: true,
+            fields: vec![crate::Field {
+                tag: PLACE,
+                value: &value,
+            }],
+        })?;
+        p.attempt += 1;
+        if p.seen || p.attempt == 6 {
+            self.migration.pending = None;
+        } else {
+            p.due = p.created + Duration::from_millis([20, 60, 150, 600, 1240][p.attempt - 1]);
+        }
+        self.transmit(sock, peer, frame)
+    }
+}
+
+/// One stream token, its current session and a short receive-only grace
+/// period on old sessions. K identifies the configured remote service on a
+/// client and the authenticated user/key on a server. Never use an untrusted
+/// address or the token as the sole identity.
+pub struct StreamPeer<K> {
+    identity: K,
+    connection: Connection,
+    live: Session,
+    retired: VecDeque<(Instant, Session)>,
+}
+
+impl<K: Eq> StreamPeer<K> {
+    pub fn new(identity: K, mut session: Session, token: u32) -> R<Self> {
+        if !session.streams_available() {
+            return Err("missing Streams capability".into());
+        }
+        let mut connection = Connection::new(token, session.initiator);
+        connection.set_packet_limit(session.stream_payload_limit().min(1100))?;
+        session.enable_cc();
+        session.update_stream(&mut connection)?;
+        Ok(Self {
+            identity,
+            connection,
+            live: session,
+            retired: VecDeque::new(),
+        })
+    }
+    pub fn connection(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+    pub fn session(&self) -> &Session {
+        &self.live
+    }
+    pub fn next_send(&self) -> Option<Instant> {
+        self.live
+            .next_send()
+            .into_iter()
+            .chain(self.connection.next_send())
+            .chain(self.retired.front().map(|(at, _)| *at))
+            .min()
+    }
+    pub fn accepts(&self, id: u32, now: Instant) -> bool {
+        self.live.id == id
+            || self
+                .retired
+                .iter()
+                .any(|(at, old)| now < *at && old.id == id)
+    }
+    /// Replace only after a successful new handshake. On every validation
+    /// error the original transport remains live. A responder must have
+    /// received the peer's PLACE field on the new session first.
+    pub fn replace(&mut self, identity: &K, mut next: Session, now: Instant) -> R<()> {
+        let old = &mut self.live;
+        if *identity != self.identity
+            || old.initiator != next.initiator
+            || !next.streams_available()
+            || old.separate_datagrams() != next.separate_datagrams()
+            || next.started <= old.started
+            || next.id == old.id
+            || next.closed()
+        {
+            return Err("incompatible stream replacement".into());
+        }
+        self.connection.check_move(next.stream_payload_limit())?;
+        if next.initiator {
+            next.start_move(old, now)?;
+        } else {
+            next.verify_move(old)?;
+        }
+        next.enable_cc();
+        self.connection.moved(now);
+        let retired = std::mem::replace(&mut self.live, next);
+        self.retired.push_back((now + GRACE, retired));
+        self.retire(now);
+        Ok(())
+    }
+
+    fn retire(&mut self, now: Instant) {
+        while self.retired.len() > MAX_OLD || self.retired.front().is_some_and(|(at, _)| now >= *at)
+        {
+            self.retired.pop_front();
+        }
+    }
+
+    /// Consume packets queued during negotiation or a switch.
+    pub fn dispatch(&mut self, now: Instant) -> R<()> {
+        Self::drain(&mut self.live, &mut self.connection, false, now)
+    }
+    fn drain(session: &mut Session, conn: &mut Connection, late: bool, now: Instant) -> R<()> {
+        while let Some((token, p)) = session.take_stream_packet() {
+            if token != conn.token() {
+                return Err("unexpected token on dedicated stream session".into());
+            }
+            if late {
+                conn.receive_late(&p, now)?;
+            } else {
+                conn.receive_at(&p, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The host may continue reading previous sockets until accepts is false.
+    /// Receiving late data never selects an old session for subsequent writes.
+    pub fn receive(&mut self, wire: &[u8], from: SocketAddr, now: Instant) -> R<()> {
+        self.retire(now);
+        let id = u32::from_be_bytes(wire.get(..4).ok_or("short packet")?.try_into()?);
+        let late = self.live.id != id;
+        let session = if late {
+            &mut self
+                .retired
+                .iter_mut()
+                .find(|(_, s)| s.id == id)
+                .ok_or("inactive session")?
+                .1
+        } else {
+            &mut self.live
+        };
+        for (_, data) in session.receive_from(wire, from)? {
+            if session.separate_datagrams() {
+                self.connection.receive_datagram_packet(&data)?;
+            }
+        }
+        Self::drain(session, &mut self.connection, late, now)
+    }
+
+    /// Write only through the active session. Limit each turn so a busy
+    /// stream cannot indefinitely delay servicing other sockets.
+    pub fn flush(&mut self, socket: &UdpSocket, peer: SocketAddr) -> R<usize> {
+        self.retire(Instant::now());
+        self.live.flush(socket, peer)?;
+        self.live.answer(socket, peer)?;
+        self.live.update_stream(&mut self.connection)?;
+        let mut count = 0;
+        while count < 64 {
+            let Some(data) = self.connection.poll_transmit(Instant::now()) else {
+                break;
+            };
+            self.live
+                .send_stream_packet(socket, peer, self.connection.token(), &data)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streams::Event;
+
+    fn pair() -> (Session, Session) {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        a.connect(b.local_addr().unwrap()).unwrap();
+        b.connect(a.local_addr().unwrap()).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut hs = HybridResponder::with_streams();
+            let mut buf = [0; 601];
+            loop {
+                let n = b.recv(&mut buf).unwrap();
+                let (replies, peer) = hs
+                    .receive(b.peer_addr().unwrap().ip(), &buf[..n], &[9; 32], false)
+                    .unwrap();
+                for p in replies {
+                    b.send(&p).unwrap();
+                }
+                if let Some(link) = peer {
+                    return link;
+                }
+            }
+        });
+        let client = HybridCache::default().dial_streams(&a, &[9; 32]).unwrap();
+        (client, worker.join().unwrap())
+    }
+
+    #[test]
+    fn do_not_abandon_current_streams_on_incompatible_replacement() {
+        let (a, b) = pair();
+        let old = a.id();
+        let mut c = StreamPeer::new("one", a, 7).unwrap();
+        let mut s = StreamPeer::new("one", b, 7).unwrap();
+        let (next, other) = pair();
+        assert!(c.replace(&"two", next, Instant::now()).is_err());
+        assert!(s.replace(&"one", other, Instant::now()).is_err());
+        let (mut too_small, _) = pair();
+        too_small.configure_link(508, false).unwrap();
+        assert!(c.replace(&"one", too_small, Instant::now()).is_err());
+        assert_eq!(old, c.session().id());
+        assert_eq!(old, s.session().id());
+        c.connection().open("target").unwrap();
+    }
+
+    #[test]
+    fn lost_notice_then_late_packet_is_delivered_without_reverting() {
+        let (a, b) = pair();
+        let old = a.id();
+        let mut c = StreamPeer::new(1, a, 7).unwrap();
+        let mut s = StreamPeer::new(1, b, 7).unwrap();
+        let outgoing = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let incoming = UdpSocket::bind("127.0.0.1:0").unwrap();
+        incoming
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let addr = incoming.local_addr().unwrap();
+        let id = c.connection().open("stream").unwrap();
+        c.connection().write(id, b"in flight").unwrap();
+        c.flush(&outgoing, addr).unwrap();
+        let mut late = [0; 1500];
+        let n = incoming.recv(&mut late).unwrap();
+        let (next, mut candidate) = pair();
+        let new = next.id();
+        let t = Instant::now();
+        c.replace(&1, next, t).unwrap();
+        c.live.send_move(&outgoing, addr).unwrap();
+        let mut buf = [0; 1500];
+        incoming.recv(&mut buf).unwrap(); // discard first notice
+        c.live.migration.pending.as_mut().unwrap().due = Instant::now();
+        c.live.send_move(&outgoing, addr).unwrap();
+        let len = incoming.recv(&mut buf).unwrap();
+        candidate.receive(&buf[..len]).unwrap();
+        assert_eq!(candidate.replaces(), Some(old));
+        s.replace(&1, candidate, t).unwrap();
+        s.receive(
+            &late[..n],
+            outgoing.local_addr().unwrap(),
+            t + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            s.connection().poll_event(),
+            Some(Event::Opened { .. })
+        ));
+        assert_eq!(
+            s.connection().poll_event(),
+            Some(Event::Data {
+                id,
+                bytes: b"in flight".to_vec()
+            })
+        );
+        assert_eq!(s.session().id(), new);
+        assert!(s.accepts(old, t + GRACE - Duration::from_millis(1)));
+        assert!(!s.accepts(old, t + GRACE));
+    }
+}
