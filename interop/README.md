@@ -150,14 +150,32 @@ a report at most every 50 ms. Short reports are not negotiated.
 
 ## Optional congestion control
 
-Append `-cc` for per-session pacing. The relay estimates delivery rate from
-reported byte deltas and the longer of the send and receive intervals.
-It uses a ten-sample maximum, a 2.885 startup gain, a 1.2% margin and a
-four-packet floor. The queue allows 2 ms burst credit and sheds application
-datagrams above 50 ms of wait or 256 queued entries. This is a subset of
-upstream's controller. It lacks full probe cycles, loss compensation and
-application-limited sample filtering. The matrix checks delivery with
-`-cc` enabled on both peers, not bandwidth fairness.
+Use `-cc` for per-path delivery sampling and pacing. The controller tracks
+startup, drain, bandwidth probing and minimum RTT probing. It filters
+application-limited samples, maintains a ten-round maximum and adjusts
+the eight-step gain cycle using queue and delivery feedback. The loop
+waits on readable sockets and pacing deadlines. The relay sheds datagrams
+above 50 ms of wait or 256 queued entries.
+
+`nix develop .#interop -c ./interop/compare-controller.sh` compares mode,
+pacing gain and window against the pinned Go rate controller for 17
+synthetic ACKs. Both enter the cycle at the same cruise offset. The
+scenario covers a steady rate, a drain and an expired minimum RTT. It
+does not validate every loss distribution. Queue estimation, competing
+flow detection, per-cycle loss statistics and resume heuristics still
+differ from Go.
+
+After building with check.sh, run the following for Go→Go, Rust→Go,
+Go→Rust and Rust→Rust. Each of three repetitions measures 128 sequential
+128-byte echoes and 1024 windowed 1200-byte echoes (16 outstanding).
+Goodput counts only valid returned application payloads, once. The
+deadline for a reply is 500 ms. The harness does not retry application
+messages. Startup, handshake and warmup are excluded. The Python harness
+and local scheduling are part of the measurement.
+
+```sh
+nix develop .#interop -c python3 -B interop/measure.py --cc --output target/cc.json
+```
 
 ## Wire v2 key phases
 

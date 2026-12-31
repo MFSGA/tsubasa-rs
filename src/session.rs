@@ -321,6 +321,9 @@ impl Session {
         self.path.record(&wire);
         Ok(())
     }
+    pub fn next_send(&self) -> Option<std::time::Instant> {
+        self.path.pacer.as_ref()?.pending()
+    }
     pub fn enable_cc(&mut self) {
         self.path.pacer.get_or_insert_with(Default::default);
     }

@@ -341,6 +341,7 @@ pub mod negotiation;
 pub mod keys;
 
 mod adapt;
+mod controller;
 mod generation;
 mod pacing;
 mod path;

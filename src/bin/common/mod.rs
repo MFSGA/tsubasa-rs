@@ -10,6 +10,25 @@ use tsubasa_wire_research::{
 };
 use zeroize::Zeroizing;
 
+// Wait for socket readiness without adding a full timer tick to every datagram.
+fn wait_for_io<'a>(sockets: impl Iterator<Item = &'a UdpSocket>, due: Option<Instant>) -> R<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds: Vec<_> = sockets
+        .map(|sock| PollFd::new(sock, PollFlags::IN))
+        .collect();
+    let tick = Duration::from_millis(1);
+    let timeout = due.map_or(tick, |at| {
+        tick.min(at.saturating_duration_since(Instant::now()))
+    });
+    if !timeout.is_zero() {
+        match poll(&mut fds, Some(&Timespec::try_from(timeout)?)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 pub fn run(role: &str) -> R<()> {
     let client = role == "client";
     let args: Vec<_> = env::args().skip(1).collect();
@@ -150,7 +169,7 @@ fn exchange(
             Err(e) => return Err(e.into()),
         }
         if idle {
-            std::thread::sleep(Duration::from_millis(1))
+            wait_for_io([app, wire].into_iter(), session.next_send())?;
         }
     }
 }
@@ -257,7 +276,10 @@ fn serve(
             }
         }
         if idle {
-            std::thread::sleep(Duration::from_millis(1))
+            wait_for_io(
+                std::iter::once(&wire).chain(peers.values().map(|p| &p.upstream)),
+                peers.values().filter_map(|p| p.session.next_send()).min(),
+            )?;
         }
     }
 }

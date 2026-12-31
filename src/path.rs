@@ -6,7 +6,7 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Path {
-    sent: VecDeque<(u64, Instant)>,
+    sent: VecDeque<(u64, Instant, crate::pacing::Tag)>,
     asked: Option<Instant>,
     pub srtt: Duration,
     pub variance: Duration,
@@ -17,9 +17,15 @@ impl Path {
     pub fn mark(&mut self, frame: &mut [u8]) {
         if frame[0] & 0x40 != 0
             || matches!(frame[0] & 63, 1 | 2 | 7 | 8)
-                && self
-                    .asked
-                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(50))
+                && self.asked.is_none_or(|at| {
+                    at.elapsed()
+                        >= if self.pacer.is_some() {
+                            self.srtt
+                                .clamp(Duration::from_millis(2), Duration::from_millis(50))
+                        } else {
+                            Duration::from_millis(50)
+                        }
+                })
         {
             frame[0] |= 0x40;
             self.asked = Some(Instant::now());
@@ -29,9 +35,16 @@ impl Path {
         if self.sent.len() == 2048 {
             self.sent.pop_front();
         }
+        let now = Instant::now();
+        let tag = self
+            .pacer
+            .as_mut()
+            .map(|p| p.tag(wire.len(), self.srtt, now))
+            .unwrap_or_default();
         self.sent.push_back((
             u64::from_be_bytes(wire[4..12].try_into().unwrap()),
-            Instant::now(),
+            now,
+            tag,
         ));
     }
     pub fn report(&mut self, v: &[u8], now: Instant) {
@@ -43,21 +56,17 @@ impl Path {
         if hold == u32::MAX {
             return;
         }
-        let Some(index) = self.sent.iter().position(|(id, _)| *id == counter) else {
+        let Some(index) = self.sent.iter().position(|(id, ..)| *id == counter) else {
             return;
         };
-        let (_, at) = self.sent.remove(index).unwrap();
-        if let Some(pacer) = &mut self.pacer {
-            pacer.report(
-                u64::from_be_bytes(v[17..25].try_into().unwrap()),
-                u64::from_be_bytes(v[25..33].try_into().unwrap()),
-                at,
-            );
-        }
+        let (_, at, tag) = self.sent.remove(index).unwrap();
         let sample = now
             .duration_since(at)
             .saturating_sub(Duration::from_micros(hold.into()))
             .max(Duration::from_micros(1));
+        if let Some(pacer) = &mut self.pacer {
+            pacer.report(tag, v, at, now, sample);
+        }
         if self.srtt.is_zero() {
             self.srtt = sample;
             self.minimum = sample;
@@ -76,11 +85,11 @@ fn held_time_and_duplicate_reports() {
     let at = Instant::now();
     let mut v = [0; 37];
     v[33..].copy_from_slice(&2000u32.to_be_bytes());
-    p.sent.push_back((0, at));
+    p.sent.push_back((0, at, Default::default()));
     p.report(&v, at + Duration::from_millis(22));
     p.report(&v, at + Duration::from_secs(1));
     assert_eq!(p.srtt, Duration::from_millis(20));
-    p.sent.push_back((1, at));
+    p.sent.push_back((1, at, Default::default()));
     v[8] = 1;
     p.report(&v, at + Duration::from_millis(38));
     assert_eq!(p.srtt, Duration::from_millis(22));
