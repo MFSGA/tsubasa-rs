@@ -1,5 +1,6 @@
 """Checked TCP and UDP workloads for loopback relay and SOCKS5 endpoints."""
 import math
+import multiprocessing
 import random
 import socket
 import statistics
@@ -52,8 +53,37 @@ def echo(conn):
             conn.sendall(block.translate(FLIP))
 
 
+def serve_target(pipe):
+    with pipe, destination() as port:
+        pipe.send(port)
+        try:
+            pipe.recv()
+        except EOFError:
+            pass
+
+
 @contextmanager
-def destination():
+def destination(separate=False):
+    if separate:
+        # Keep the echo threads off the load generator's interpreter lock.
+        ctx = multiprocessing.get_context("spawn")
+        parent, child = ctx.Pipe()
+        process = ctx.Process(target=serve_target, args=(child,))
+        process.start()
+        child.close()
+        try:
+            if not parent.poll(10):
+                raise TimeoutError("local echo process failed to start")
+            yield parent.recv()
+        finally:
+            parent.close()
+            process.join(3)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        if process.exitcode:
+            raise RuntimeError(f"local echo process exited with {process.exitcode}")
+        return
     tcp, udp = bind_pair()
     tcp.listen(32)
     stop = threading.Event()
@@ -170,7 +200,7 @@ class Traffic:
         return {**percentiles("tcp", samples),
                 "tcp_bytes": size * FLOWS, "tcp_mbps": mbps(size * FLOWS, elapsed)}
 
-    def udp(self):
+    def udp(self, count=COUNT):
         with ExitStack() as stack:
             sock = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
             sock.bind((HOST, 0))
@@ -192,12 +222,12 @@ class Traffic:
                 samples.append(perf_counter() - t)
                 if response != header + payload.translate(FLIP):
                     raise ValueError(f"serial UDP response {i}, length {len(response)}")
-            payloads = [struct.pack("!I", i) + bytes([i % 251]) * 1196 for i in range(COUNT)]
+            payloads = [struct.pack("!I", i) + bytes([i % 251]) * 1196 for i in range(count)]
             sent = 0
             pending = set()
             start = perf_counter()
-            for _ in range(COUNT):
-                while sent < COUNT and len(pending) < DEPTH:
+            for _ in range(count):
+                while sent < count and len(pending) < DEPTH:
                     sock.send(header + payloads[sent])
                     pending.add(sent)
                     sent += 1
@@ -207,8 +237,8 @@ class Traffic:
                     raise ValueError(f"bulk UDP response {idx}")
                 pending.remove(idx)
             elapsed = perf_counter() - start
-        return {**percentiles("udp", samples), "udp_echoes": COUNT + SAMPLES,
-                "udp_mbps": mbps(COUNT * 1200, elapsed)}
+        return {**percentiles("udp", samples), "udp_echoes": count + SAMPLES,
+                "udp_mbps": mbps(count * 1200, elapsed)}
 
 
 def summary(rows):

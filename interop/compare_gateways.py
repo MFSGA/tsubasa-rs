@@ -25,7 +25,7 @@ def main():
     args.out.mkdir(parents=True)
     (args.out / "upstream.rev").write_bytes((ROOT / "interop/upstream.rev").read_bytes())
     samples = {v: [] for v in versions}
-    with destination() as target:
+    with destination(args.separate_target) as target:
         for i in range(args.rounds):
             order = versions if i % 2 == 0 else versions[::-1]
             for client, server in product(("Go", "Rust"), repeat=2):

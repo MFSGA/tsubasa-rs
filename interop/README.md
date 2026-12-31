@@ -522,8 +522,8 @@ The regular core suite runs one round of each Go and Rust combination.
   opens. Lazy clients can include key derivation there. Preconnected
   clients do this work before the measurement.
 * The timed workload sends 128 serial requests of 128 bytes over each
-  transport. TCP bulk uses four simultaneous streams of 2 MiB each.
-  UDP bulk uses 1,024 messages of 1,200 bytes at depth 16. Throughput
+  transport. By default TCP bulk uses four simultaneous streams of 2 MiB
+  each and UDP bulk uses 1,024 messages of 1,200 bytes at depth 16. Throughput
   counts one direction of checked application data divided by the
   complete echo duration in decimal Mbit/s. Percentiles are nearest rank.
 * The CSV records process CPU time over the workload after the first
@@ -531,6 +531,13 @@ The regular core suite runs one round of each Go and Rust combination.
   includes startup. Summary columns are medians across rounds. The
   Python driver, local TCP forwarding, runtime thread counts and SOCKS
   overhead affect these measurements. These are loopback results.
+
+For longer runs, `--kib 8192 --udp-count 8192` sends 8 MiB per TCP
+stream and checks 8,192 bulk UDP echoes. Add `--separate-target` to run
+the echo threads in their own interpreter so the load generator and
+echo service do not contend for the same Python interpreter lock. These
+options work with both scripts. Use the same options for all builds
+being compared. The default workload remains unchanged for CI.
 
 ### Compare two Rust gateways
 

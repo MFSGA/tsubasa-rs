@@ -12,7 +12,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-from endpoint_traffic import HOST, Traffic, bind_pair, destination, summary
+from endpoint_traffic import COUNT, HOST, Traffic, bind_pair, destination, summary
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT = ("Go", "Rust", "Mihomo")
@@ -196,7 +196,7 @@ def run(client, server, options, target):
             first = flow.prime()
             before = [usage(p)[0] for p in (peer, listener)]
             row = {"client": client, "server": server, "round": i + 1, "first_ms": first,
-                   **flow.tcp(options.kib * 1024), **flow.udp()}
+                   **flow.tcp(options.kib * 1024), **flow.udp(options.udp_count)}
             for key, old, proc in zip(("client", "server"), before, (peer, listener)):
                 cpu, peak = usage(proc)
                 row[key + "_cpu_ms"] = round((cpu - old) * 1000)
@@ -211,10 +211,21 @@ def write(path, rows):
         output.writerows(rows)
 
 
+def udp_count(value):
+    count = int(value)
+    if not 1 <= count <= 65536:
+        raise argparse.ArgumentTypeError("expect 1..65536 UDP messages per round")
+    return count
+
+
 def gateway_options(parser):
     parser.add_argument("--rust-gateway", type=Path, default=ROOT / "target/release/examples/gateway")
     parser.add_argument("--client-cpus", help="optional taskset CPU list for the client")
     parser.add_argument("--server-cpus", help="optional taskset CPU list for the server")
+    parser.add_argument("--udp-count", type=udp_count, default=COUNT,
+                        help="checked bulk UDP messages per round (default %(default)s)")
+    parser.add_argument("--separate-target", action="store_true",
+                        help="run the echo service in a separate Python process")
 
 
 def main():
@@ -242,7 +253,7 @@ def main():
         if pin == "upstream.rev" or "Mihomo" in [*args.clients, *args.servers]:
             (args.out / pin).write_text((ROOT / "interop" / pin).read_text())
     rows = []
-    with destination() as target:
+    with destination(args.separate_target) as target:
         for client in args.clients:
             for server in args.servers:
                 print(f"{client} -> {server}", flush=True)
