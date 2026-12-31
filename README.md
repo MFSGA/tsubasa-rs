@@ -11,7 +11,8 @@ keeps a separate upstream socket per session. The client retries handshakes
 and reconnects after silence. Append `-fec` to both commands for generation
 FEC with adaptive repair requests, and `-cc` for optional pacing. Append
 `-pq` to each Rust command to require the ML-KEM-768 key upgrade. Go
-v314.03 already advertises this capability. See the [test matrix](interop/README.md)
+v314.03 already advertises this capability. Use `-hybrid` instead of
+`-pq` to carry ML-KEM pieces in the handshake. See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
 
 The upstream project and its source are PolyForm Noncommercial 1.0.0.

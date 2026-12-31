@@ -194,8 +194,7 @@ nix develop .#interop -c python3 -B interop/measure.py --cc --output target/cc.j
 `-pq` is a Rust-only policy flag. It requires capability bit 0 and refuses
 a peer that omits it. The Go binaries advertise that capability by default.
 The Rust side uses the ordinary handshake followed by the section 6
-ML-KEM-768 exchange. It does not negotiate section 3.7 hybrid handshake
-pieces. The change from phase 0 to phase 1 occurs once per negotiated
+ML-KEM-768 exchange. The change from phase 0 to phase 1 occurs once per negotiated
 session. Application traffic starts only after the upgrade. Reconnection
 creates a new handshake and new session keys.
 
@@ -210,6 +209,22 @@ for both directions on the same session ID before accepting an echo.
 The matrix exercises Rust→Go, Go→Rust and Rust→Rust with required PQ.
 Rust uses RustCrypto ml-kem 0.3.7. No independent security audit has been
 performed.
+
+## Hybrid handshake pieces
+
+Use `-hybrid` on each Rust endpoint for section 3.7. This policy requires
+authenticated pieces. It refuses a reply without them. Go v314.03 uses
+pieces by default. Rust advertises only bit 0, so subsequent traffic
+keeps full headers. The initiator splits the key into 8–10 sources,
+sends 2n+3 datagrams and retries with n new equations every 250 ms for
+up to five seconds. The server accepts pieces from one IP per ephemeral
+key and retains up to 256 assemblies for 30 seconds. A duplicate earns
+no reply. A completed exchange starts directly in phase one.
+
+`phase.py` discards two requests and two responses and checks that
+application delivery uses one session with the phase bit set throughout.
+Tests also cover reordering, duplicate suppression and long pieces in
+thirds. Automatic discovery and selection of thirds are still open.
 
 ## Repair budget differential test
 

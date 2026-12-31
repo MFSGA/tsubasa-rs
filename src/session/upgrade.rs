@@ -117,13 +117,21 @@ impl Retry {
 }
 
 impl Session {
-    fn upgrade(&mut self, shared: &[u8], public: &[u8], ct: &[u8], client: bool) -> R<()> {
+    pub(super) fn upgrade(
+        &mut self,
+        shared: &[u8],
+        public: &[u8],
+        ct: &[u8],
+        client: bool,
+        hybrid: bool,
+    ) -> R<()> {
         let chain = self.chain.take().ok_or("phase already changed")?;
         let (prk, _) = Hkdf::<Sha256>::extract(Some(&*chain), shared);
-        let hash = Sha256::new()
-            .chain_update(public)
-            .chain_update(ct)
-            .finalize();
+        let mut transcript = Sha256::new();
+        if hybrid {
+            transcript.update(b"tsubasa-hybrid-v1|");
+        }
+        let hash = transcript.chain_update(public).chain_update(ct).finalize();
         let c = expand(&prk, b"tsubasa key c2s pq v1|", &hash)?;
         let s = expand(&prk, b"tsubasa key s2c pq v1|", &hash)?;
         let (tx, rx) = if client { (c, s) } else { (s, c) };
@@ -131,7 +139,7 @@ impl Session {
         let rx = Receiver::second(self.id, &rx).map_err(|_| "phase receiver")?;
         let initial_tx = std::mem::replace(&mut self.tx, tx);
         let initial_rx = std::mem::replace(&mut self.rx, rx);
-        if !client {
+        if !client && !hybrid {
             self.retry_keys = Some(Box::new(Retry {
                 tx: initial_tx,
                 rx: initial_rx,
@@ -154,7 +162,7 @@ impl Session {
             self.replies
                 .push(self.tx.seal(&part).map_err(|_| "KEM reply")?);
         }
-        self.upgrade(&shared, &public, &ct, false)
+        self.upgrade(&shared, &public, &ct, false, false)
     }
     pub(super) fn exchange_kem(&mut self, sock: &UdpSocket) -> R<()> {
         let (dk, ek) = MlKem768::generate_keypair();
@@ -188,7 +196,7 @@ impl Session {
                     let ct =
                         Ciphertext::try_from(bytes.as_slice()).map_err(|_| "ciphertext length")?;
                     let shared = dk.decapsulate(&ct);
-                    return self.upgrade(&shared, &public, &ct, true);
+                    return self.upgrade(&shared, &public, &ct, true, false);
                 }
             }
         }

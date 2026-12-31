@@ -6,7 +6,7 @@ use std::{
 };
 use tsubasa_wire_research::{
     keys::derive_psk,
-    session::{R, Session, dial_with_policy, respond_with_policy},
+    session::{HybridResponder, R, Session, dial_hybrid, dial_with_policy, respond_with_policy},
 };
 use zeroize::Zeroizing;
 
@@ -29,6 +29,13 @@ fn wait_for_io<'a>(sockets: impl Iterator<Item = &'a UdpSocket>, due: Option<Ins
     Ok(())
 }
 
+#[derive(Copy, Clone, PartialEq)]
+enum Handshake {
+    Ordinary,
+    Upgrade,
+    Hybrid,
+}
+
 pub fn run(role: &str) -> R<()> {
     let client = role == "client";
     let args: Vec<_> = env::args().skip(1).collect();
@@ -41,14 +48,21 @@ pub fn run(role: &str) -> R<()> {
     if !listen.ip().is_loopback() || !dest.ip().is_loopback() || dest.port() == 0 {
         return Err("loopback addresses required".into());
     }
-    let mut pq = false;
+    let mut mode = Handshake::Ordinary;
     let mut cc = false;
     let mut fec = false;
     let mut interval = Duration::from_secs(if client { 15 } else { 120 });
     let mut options = args[4..].iter();
     while let Some(flag) = options.next() {
-        if flag == "-pq" {
-            pq = true;
+        if matches!(flag.as_str(), "-pq" | "-hybrid") {
+            if mode != Handshake::Ordinary {
+                return Err("choose one handshake policy".into());
+            }
+            mode = if flag == "-pq" {
+                Handshake::Upgrade
+            } else {
+                Handshake::Hybrid
+            };
             continue;
         }
         if flag == "-cc" {
@@ -80,14 +94,19 @@ pub fn run(role: &str) -> R<()> {
         if interval.is_zero() {
             interval = Duration::from_secs(120);
         }
-        return serve(local, dest, &psk, interval, fec, cc, pq);
+        return serve(local, dest, &psk, interval, fec, cc, mode);
     }
     local.set_nonblocking(true)?;
     let mut connected = false;
     loop {
         let wire = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         wire.connect(dest)?;
-        if let Ok(mut session) = dial_with_policy(&wire, &psk, pq) {
+        let result = if mode == Handshake::Hybrid {
+            dial_hybrid(&wire, &psk)
+        } else {
+            dial_with_policy(&wire, &psk, mode == Handshake::Upgrade)
+        };
+        if let Ok(mut session) = result {
             if cc {
                 session.enable_cc()
             }
@@ -190,10 +209,11 @@ fn serve(
     timeout: Duration,
     fec: bool,
     cc: bool,
-    pq: bool,
+    mode: Handshake,
 ) -> R<()> {
     use std::{collections::HashMap, net::SocketAddr, time::Instant};
     let mut peers = HashMap::<(SocketAddr, u32), Peer>::new();
+    let mut hybrid = HybridResponder::default();
     let mut seen = HashMap::<[u8; 32], Instant>::new();
     wire.set_nonblocking(true)?;
     let mut buf = [0; 65536];
@@ -208,20 +228,31 @@ fn serve(
                 }
                 let packet = &buf[..n];
                 let key = (addr, u32::from_be_bytes(packet[..4].try_into()?));
-                if packet.starts_with(&[0; 4]) && (128..=280).contains(&n) {
-                    if let Some((_, peer)) = peers
-                        .iter()
-                        .find(|((ip, _), p)| *ip == addr && p.hello == packet)
+                if packet.starts_with(&[0; 4]) && (128..=600).contains(&n) {
+                    if mode != Handshake::Hybrid
+                        && let Some((_, peer)) = peers
+                            .iter()
+                            .find(|((ip, _), p)| *ip == addr && p.hello == packet)
                     {
                         wire.send_to(&peer.reply, addr)?;
                         continue;
                     }
                     let public = packet[4..36].try_into()?;
                     seen.retain(|_, at| at.elapsed() < Duration::from_secs(241));
-                    if seen.contains_key(&public) || seen.len() >= 4096 || peers.len() >= 32 {
+                    let used = seen.contains_key(&public);
+                    if !used && (seen.len() >= 4096 || peers.len() >= 32) {
                         continue;
                     }
-                    if let Ok((reply, mut session)) = respond_with_policy(packet, psk, pq) {
+                    let result = if mode == Handshake::Hybrid {
+                        hybrid.receive(addr.ip(), packet, psk, used)
+                    } else if used {
+                        continue;
+                    } else {
+                        respond_with_policy(packet, psk, mode == Handshake::Upgrade)
+                            .map(|(reply, s)| (vec![reply], Some(s)))
+                    };
+                    let Ok((replies, new)) = result else { continue };
+                    if let Some(mut session) = new {
                         if peers.contains_key(&(addr, session.id())) {
                             continue;
                         }
@@ -234,7 +265,7 @@ fn serve(
                         let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
                         upstream.connect(dest)?;
                         upstream.set_nonblocking(true)?;
-                        wire.send_to(&reply, addr)?;
+
                         seen.insert(public, Instant::now());
                         peers.insert(
                             (addr, session.id()),
@@ -244,9 +275,12 @@ fn serve(
                                 seq: 0,
                                 last: Instant::now(),
                                 hello: packet.to_vec(),
-                                reply,
+                                reply: replies[0].clone(),
                             },
                         );
+                    }
+                    for reply in replies {
+                        wire.send_to(&reply, addr)?;
                     }
                 } else if let Some(peer) = peers.get_mut(&key)
                     && let Ok(data) = peer.session.receive(packet)

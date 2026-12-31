@@ -30,8 +30,8 @@ def stop(proc):
         proc.wait()
 
 
-def run(client, server, defaults=False, cc=False, pq=False, fec=False):
-    print(f"{client} -> {server} defaults={defaults} cc={cc} pq={pq} fec={fec}", flush=True)
+def run(client, server, defaults=False, cc=False, pq=False, fec=False, hybrid=False, paths=1):
+    print(f"{client} -> {server} defaults={defaults} cc={cc} pq={pq} fec={fec} hybrid={hybrid} paths={paths}", flush=True)
     env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
     with ExitStack() as stack:
         app, echo, front, back = [stack.enter_context(udp()) for _ in range(4)]
@@ -47,6 +47,10 @@ def run(client, server, defaults=False, cc=False, pq=False, fec=False):
                 cmd.extend(flags)
             if pq and lang == "Rust":
                 cmd.append("-pq")
+            if hybrid and lang=="Rust":
+                cmd.append("-hybrid")
+            if paths > 1 and role=="client":
+                cmd.extend(["-paths",str(paths)])
             if cc:
                 cmd.append("-cc")
             if fec:
@@ -104,11 +108,14 @@ if __name__ == "__main__":
     cases = [
         ("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust"),
         ("Go", "Go", True), ("Go", "Rust", True),
-        ("Rust", "Go", False, True), ("Go", "Rust", False, True),
+        ("Go", "Go", False, True), ("Rust", "Go", False, True), ("Go", "Rust", False, True),
     ]
     for client, server in [("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
         cases.append((client, server, False, False, True))
         cases.append((client, server, False, True, True, True))
+    for client, server in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
+        cases.append((client, server, False, False, False, True))
+        cases.append((client, server, False, False, False, False, True))
     for pair in cases:
         try:
             run(*pair)

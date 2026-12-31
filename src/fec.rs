@@ -75,12 +75,18 @@ pub fn unpack_symbol(s: &[u8]) -> Result<&[u8], FecError> {
 }
 pub fn repair(sources: &[Vec<u8>], seed: u32) -> Result<Vec<u8>, FecError> {
     let cs = coefficients(sources.len(), seed)?;
+    combine(sources, &cs)
+}
+pub(crate) fn combine(sources: &[Vec<u8>], cs: &[u8]) -> Result<Vec<u8>, FecError> {
+    if sources.is_empty() || sources.len() != cs.len() {
+        return Err(FecError::Bounds);
+    }
     let width = sources[0].len();
     if !(2..=MAX_SYMBOL).contains(&width) || sources.iter().any(|s| s.len() != width) {
         return Err(FecError::SymbolLength);
     }
     let mut coded = vec![0; width];
-    for (c, s) in cs.into_iter().zip(sources) {
+    for (&c, s) in cs.iter().zip(sources) {
         for (dst, &src) in coded.iter_mut().zip(s) {
             *dst ^= mul(c, src)
         }

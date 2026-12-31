@@ -1,4 +1,5 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
+mod hybrid;
 mod upgrade;
 use crate::{
     Frame, Packet,
@@ -12,6 +13,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
+pub use hybrid::{HybridResponder, dial_hybrid};
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use std::{

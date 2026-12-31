@@ -1,0 +1,475 @@
+//! Wire v2 §3.7. Only authenticated pieces are added to a handshake.
+use super::*;
+use crate::fec::{combine, recover, symbol, unpack_symbol};
+use ml_kem::{
+    MlKem768,
+    kem::{Decapsulate, Encapsulate, Kem, KeyExport, TryKeyInit},
+    ml_kem_768::{Ciphertext, EncapsulationKey},
+};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
+
+const KEY: usize = 1184;
+const CT: usize = 1088;
+
+// §5.11 generation zero, followed by the §3.7 coefficient stream.
+fn row(n: usize, i: usize) -> Vec<u8> {
+    if i < n {
+        let mut unit = vec![0; n];
+        unit[i] = 1;
+        return unit;
+    }
+    let mut seed = (i - n) as u64;
+    for factor in [0xff51afd7ed558ccd, 0xc4ceb9fe1a85ec53] {
+        seed = (seed ^ (seed >> 33)).wrapping_mul(factor);
+    }
+    let step = 0x9e3779b97f4a7c15u64;
+    let mut x = u64::from((seed ^ (seed >> 33)) as u32).wrapping_mul(step);
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        x = x.wrapping_add(step);
+        let a = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        let b = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb);
+        out.extend((b ^ (b >> 31)).to_le_bytes().map(|v| v.max(1)));
+    }
+    out.truncate(n);
+    out
+}
+
+struct Split(Vec<Vec<u8>>);
+impl Split {
+    fn new(value: &[u8], n: usize) -> R<Self> {
+        let width = value.len().div_ceil(n);
+        let mut padded = value.to_vec();
+        padded.resize(n * width, 0);
+        Ok(Self(
+            padded
+                .chunks_exact(width)
+                .map(|p| symbol(p, width + 2).map_err(|_| "piece size".into()))
+                .collect::<R<_>>()?,
+        ))
+    }
+    fn append(&self, plain: &mut Vec<u8>, index: u8) -> R<()> {
+        let n = self.0.len();
+        let i = index as usize;
+        let part = if i < n {
+            self.0[i][2..].to_vec()
+        } else {
+            combine(&self.0, &row(n, i)).map_err(|_| "piece repair")?
+        };
+        if n == 3 {
+            plain.extend([7, 2, n as u8, index, 0]);
+            plain.resize(plain.len() + OsRng.next_u32() as usize % 64, 0);
+            plain.extend(part);
+        } else {
+            plain.extend([5, (part.len() + 2) as u8, n as u8, index]);
+            plain.extend(part);
+            let room = 216 - plain.len();
+            plain.resize(plain.len() + 1 + OsRng.next_u32() as usize % room, 0);
+        }
+        Ok(())
+    }
+}
+
+struct Piece<'a> {
+    n: usize,
+    index: usize,
+    body: &'a [u8],
+}
+fn read_fields(mut fields: &[u8], size: usize) -> R<Piece<'_>> {
+    let mut found = None;
+    let mut version = false;
+    let mut pq = false;
+    let mut caps = false;
+    while !fields.is_empty() && fields[0] != 0 {
+        let &[tag, len, ..] = fields else {
+            return Err("short field".into());
+        };
+        let (v, rest) = fields[2..]
+            .split_at_checked(len as usize)
+            .ok_or("field length")?;
+        fields = rest;
+        match tag {
+            1 => {
+                if version
+                    || !(if size == CT {
+                        v == [2]
+                    } else {
+                        v.len() == 2 && v[0] <= 2 && v[1] >= 2
+                    })
+                {
+                    return Err("version".into());
+                }
+                version = true;
+            }
+            2 => {
+                if caps {
+                    return Err("repeated capabilities".into());
+                }
+                caps = true;
+                pq = v.first().is_some_and(|b| b & 1 != 0);
+            }
+            5 | 7 => {
+                let &[n, i, ref bytes @ ..] = v else {
+                    return Err("piece header".into());
+                };
+                let (n, index) = (n as usize, i as usize);
+                if found.is_some() || !(tag == 7 && n == 3 || tag == 5 && (8..=10).contains(&n)) {
+                    return Err("piece count".into());
+                }
+                let width = size.div_ceil(n) + if index < n { 0 } else { 2 };
+                let body = if tag == 7 {
+                    if !bytes.is_empty() || fields.len() <= width {
+                        return Err("long piece length".into());
+                    }
+                    let (padding, data) = fields.split_at(fields.len() - width);
+                    fields = padding;
+                    data
+                } else {
+                    bytes
+                };
+                if body.len() != width {
+                    return Err("piece length".into());
+                }
+                found = Some(Piece { n, index, body });
+            }
+            _ => {}
+        }
+    }
+    if !version || !pq || fields.iter().any(|&v| v != 0) {
+        return Err("hybrid fields".into());
+    }
+    found.ok_or_else(|| "hybrid piece required".into())
+}
+
+struct Assembly {
+    n: usize,
+    seen: [bool; 256],
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+}
+impl Assembly {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            seen: [false; 256],
+            rows: vec![],
+        }
+    }
+    fn accept(&mut self, p: &Piece<'_>) -> R<()> {
+        if self.n != p.n || std::mem::replace(&mut self.seen[p.index], true) {
+            return Err("duplicate or inconsistent piece".into());
+        }
+        Ok(())
+    }
+    fn assemble(&mut self, p: Piece<'_>, size: usize) -> R<Option<Vec<u8>>> {
+        let w = size.div_ceil(p.n);
+        let value = if p.index < p.n {
+            symbol(p.body, w + 2).map_err(|_| "source piece")?
+        } else {
+            p.body.to_vec()
+        };
+        self.rows.push((row(p.n, p.index), value));
+        if self.rows.len() < self.n {
+            return Ok(None);
+        }
+        let Ok(solution) = recover(self.n, &self.rows) else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for s in &solution {
+            let part = unpack_symbol(s).map_err(|_| "piece reconstruction")?;
+            if part.len() != w {
+                return Err("piece width".into());
+            }
+            out.extend(part);
+        }
+        if out[size..].iter().any(|&x| x != 0) {
+            return Err("piece padding".into());
+        }
+        out.truncate(size);
+        self.rows.clear();
+        Ok(Some(out))
+    }
+}
+
+fn cipher(psk: &[u8; 32], context: &[u8]) -> R<Aes256Gcm> {
+    let key = expand(psk, b"tsubasa-handshake-v1|", context)?;
+    Aes256Gcm::new_from_slice(&*key).map_err(|_| "key".into())
+}
+
+fn seal(key: &Aes256Gcm, public: &[u8; 32], sid: Option<u32>, parts: &Split, i: u8) -> R<Vec<u8>> {
+    let mut plain = now()?.to_be_bytes().to_vec();
+    let mut wire = Vec::new();
+    if let Some(sid) = sid {
+        plain.extend(sid.to_be_bytes());
+        plain.extend([1, 1, 2]);
+    } else {
+        wire.extend([0; 4]);
+        plain.extend([1, 2, 2, 2]);
+    }
+    plain.extend([2, 8]);
+    plain.extend(1u64.to_le_bytes());
+    parts.append(&mut plain, i)?;
+    let mut nonce = [0; 12];
+    OsRng.fill_bytes(&mut nonce);
+    wire.extend(public);
+    wire.extend(nonce);
+    wire.extend(
+        key.encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plain,
+                aad: public,
+            },
+        )
+        .map_err(|_| "seal piece")?,
+    );
+    Ok(wire)
+}
+
+fn open(key: &Aes256Gcm, wire: &[u8]) -> R<Vec<u8>> {
+    if !(124..=600).contains(&wire.len()) {
+        return Err("handshake length".into());
+    }
+    let plain = key
+        .decrypt(
+            Nonce::from_slice(&wire[32..44]),
+            Payload {
+                msg: &wire[44..],
+                aad: &wire[..32],
+            },
+        )
+        .map_err(|_| "piece authentication")?;
+    validate_timestamp(u64::from_be_bytes(plain[..8].try_into()?), now()?)
+        .map_err(|_| "stale piece")?;
+    Ok(plain)
+}
+
+struct Flight {
+    ip: IpAddr,
+    created: Instant,
+    input: Assembly,
+    response: Option<Response>,
+}
+struct Response {
+    public: [u8; 32],
+    sid: u32,
+    parts: Split,
+    next: u16,
+}
+
+#[derive(Default)]
+pub struct HybridResponder(HashMap<[u8; 32], Flight>);
+
+impl HybridResponder {
+    // The caller retains completed ephemeral keys for the full replay window.
+    pub fn receive(
+        &mut self,
+        addr: IpAddr,
+        packet: &[u8],
+        psk: &[u8; 32],
+        completed: bool,
+    ) -> R<(Vec<Vec<u8>>, Option<Session>)> {
+        if !(128..=600).contains(&packet.len()) || packet[..4] != [0; 4] {
+            return Err("greeting length".into());
+        }
+        self.0
+            .retain(|_, f| f.created.elapsed() < Duration::from_secs(30));
+        let client: [u8; 32] = packet[4..36].try_into()?;
+        let plain = open(&cipher(psk, &client)?, &packet[4..])?;
+        let piece = read_fields(&plain[8..], KEY)?;
+        if !self.0.contains_key(&client) && (completed || self.0.len() >= 256) {
+            return Err("expired or full handshake cache".into());
+        }
+        let flight = self.0.entry(client).or_insert_with(|| Flight {
+            ip: addr,
+            created: Instant::now(),
+            input: Assembly::new(piece.n),
+            response: None,
+        });
+        if flight.ip != addr {
+            return Err("piece address changed".into());
+        }
+        flight.input.accept(&piece)?;
+        let mut established = None;
+        if flight.response.is_none() {
+            let Some(ek) = flight.input.assemble(piece, KEY)? else {
+                return Ok((vec![], None));
+            };
+            let kem =
+                EncapsulationKey::new_from_slice(&ek).map_err(|_| "invalid encapsulation key")?;
+            let (ct, shared) = kem.encapsulate();
+            let secret = StaticSecret::random_from_rng(OsRng);
+            let public = PublicKey::from(&secret).to_bytes();
+            let dh = secret.diffie_hellman(&PublicKey::from(client));
+            if !dh.was_contributory() {
+                return Err("invalid public key".into());
+            }
+            let sid = loop {
+                let x = OsRng.next_u32();
+                if x != 0 {
+                    break x;
+                }
+            };
+            let mut s = session(psk, dh, [client, public].concat(), sid, false, true)?;
+            s.upgrade(&shared, &ek, &ct, false, true)?;
+            established = Some(s);
+            flight.response = Some(Response {
+                public,
+                sid,
+                parts: Split::new(&ct, flight.input.n)?,
+                next: 0,
+            });
+        }
+        let answer = flight.response.as_mut().unwrap();
+        let key = cipher(psk, &[client, answer.public].concat())?;
+        let count = if established.is_some() {
+            flight.input.n
+        } else {
+            1
+        };
+        let mut replies = Vec::new();
+        for _ in 0..count {
+            replies.push(seal(
+                &key,
+                &answer.public,
+                Some(answer.sid),
+                &answer.parts,
+                answer.next.try_into()?,
+            )?);
+            answer.next += 1;
+        }
+        Ok((replies, established))
+    }
+}
+
+pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
+    if !sock.peer_addr()?.ip().is_loopback() {
+        return Err("local peer required".into());
+    }
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let client = PublicKey::from(&secret).to_bytes();
+    let key = cipher(psk, &client)?;
+    let (dk, ek) = MlKem768::generate_keypair();
+    let public = ek.to_bytes();
+    let n = 8 + OsRng.next_u32() as usize % 3;
+    let parts = Split::new(&public, n)?;
+    let mut incoming = Assembly::new(n);
+    let mut identity = None;
+    let mut wire = [0; 601];
+    let mut index = 0;
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end && index < 256 {
+        let until = end.min(Instant::now() + Duration::from_millis(250));
+        let count = if index == 0 { 2 * n + 3 } else { n };
+        for _ in 0..count.min(256 - index) {
+            sock.send(&seal(&key, &client, None, &parts, index as u8)?)?;
+            index += 1;
+        }
+        while Instant::now() < until {
+            sock.set_read_timeout(Some(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            ))?;
+            let Ok(len) = sock.recv(&mut wire) else {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                break;
+            };
+            if !(128..=600).contains(&len) {
+                continue;
+            }
+            let server: [u8; 32] = wire[..32].try_into()?;
+            let transcript = [client, server].concat();
+            let Ok(plain) = open(&cipher(psk, &transcript)?, &wire[..len]) else {
+                continue;
+            };
+            let sid = u32::from_be_bytes(plain[8..12].try_into()?);
+            let Ok(p) = read_fields(&plain[12..], CT) else {
+                continue;
+            };
+            if sid == 0
+                || identity.is_some_and(|id| id != (server, sid))
+                || incoming.accept(&p).is_err()
+            {
+                continue;
+            }
+            identity = Some((server, sid));
+            let Some(bytes) = incoming.assemble(p, CT)? else {
+                continue;
+            };
+            let ct = Ciphertext::try_from(bytes.as_slice()).map_err(|_| "ciphertext length")?;
+            let shared = dk.decapsulate(&ct);
+            let dh = secret.diffie_hellman(&PublicKey::from(server));
+            if !dh.was_contributory() {
+                return Err("invalid public key".into());
+            }
+            let mut s = session(psk, dh, transcript, sid, true, true)?;
+            s.upgrade(&shared, &public, &ct, true, true)?;
+            return Ok(s);
+        }
+    }
+    Err("hybrid handshake timeout".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn erased_first_piece_and_reordered_parts() {
+        for n in [3, 8, 9, 10] {
+            for size in [KEY, CT] {
+                let mut input = vec![0; size];
+                OsRng.fill_bytes(&mut input);
+                let split = Split::new(&input, n).unwrap();
+                let mut a = Assembly::new(n);
+                for i in (1..=n).rev() {
+                    let mut fields = if size == KEY {
+                        vec![1, 2, 2, 2]
+                    } else {
+                        vec![1, 1, 2]
+                    };
+                    fields.extend([2, 1, 1]);
+                    split.append(&mut fields, i as u8).unwrap();
+                    let p = read_fields(&fields, size).unwrap();
+                    a.accept(&p).unwrap();
+                    assert!(a.accept(&p).is_err());
+                    let got = a.assemble(p, size).unwrap();
+                    assert_eq!(got.as_ref(), (i == 1).then_some(&input));
+                }
+            }
+        }
+    }
+    #[test]
+    fn one_session_and_no_initial_key_retry() {
+        let psk = [9; 32];
+        let key = PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes();
+        let (_, ek) = MlKem768::generate_keypair();
+        let s = Split::new(&ek.to_bytes(), 8).unwrap();
+        let c = cipher(&psk, &key).unwrap();
+        let mut responder = HybridResponder::default();
+        let ip = "127.0.0.1".parse().unwrap();
+        for i in 0..9 {
+            let packet = seal(&c, &key, None, &s, i).unwrap();
+            let (replies, established) = responder.receive(ip, &packet, &psk, i > 7).unwrap();
+            assert_eq!(
+                replies.len(),
+                match i {
+                    0..=6 => 0,
+                    7 => 8,
+                    _ => 1,
+                }
+            );
+            assert_eq!(established.is_some(), i == 7);
+            if let Some(session) = established {
+                assert!(
+                    session.upgraded && session.chain.is_none() && session.retry_keys.is_none()
+                );
+            }
+            assert!(responder.receive(ip, &packet, &psk, true).is_err());
+        }
+    }
+}
