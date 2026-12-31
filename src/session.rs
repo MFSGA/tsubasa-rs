@@ -125,71 +125,130 @@ fn session(
         rx: Receiver::new(sid, &receive).map_err(|_| "receive session")?,
         tx: Sender::new(sid, &send).map_err(|_| "send session")?,
         fragments: Reassembler::new(64),
+        id: sid,
         stats: Stats::default(),
         fec: None,
     })
 }
 pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
-    if !sock.peer_addr()?.ip().is_loopback() {
-        return Err("local peer required".into());
-    }
-    let secret = StaticSecret::random_from_rng(OsRng);
-    let public = PublicKey::from(&secret).to_bytes();
-    let key = expand(psk, b"tsubasa-handshake-v1|", &public)?;
-    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| "key")?;
-    let mut nonce = [0; 12];
-    OsRng.fill_bytes(&mut nonce);
-    let mut plain = [0; 64];
-    plain[..8].copy_from_slice(&now()?.to_be_bytes());
-    plain[8..14].copy_from_slice(&[1, 2, 2, 2, 2, 8]);
-    let mut hello = vec![0; 4];
-    hello.extend(public);
-    hello.extend(nonce);
-    hello.extend(
-        cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &plain,
-                    aad: &public,
-                },
-            )
-            .map_err(|_| "hello")?,
-    );
-    sock.send(&hello)?;
+    let attempt = Attempt::send(sock, psk)?;
     let mut buf = [0; 281];
     let n = sock.recv(&mut buf)?;
-    if !(128..=280).contains(&n) {
-        return Err("response size".into());
+    attempt.finish(&buf[..n], psk)
+}
+
+/// Keep every outstanding ordinary greeting until the five-second dial expires.
+pub fn dial(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut wait = Duration::from_millis(250);
+    let mut pending = Vec::new();
+    let mut buf = [0; 281];
+    while Instant::now() < deadline {
+        let next = deadline.min(Instant::now() + wait);
+        wait *= 2;
+        match Attempt::send(sock, psk) {
+            Ok(attempt) => pending.push(attempt),
+            Err(e) => {
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                return Err(e);
+            }
+        }
+        loop {
+            let left = next.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            sock.set_read_timeout(Some(left))?;
+            match sock.recv(&mut buf) {
+                Ok(n) => {
+                    for attempt in pending.iter().rev() {
+                        if let Ok(session) = attempt.finish(&buf[..n], psk) {
+                            return Ok(session);
+                        }
+                    }
+                }
+                Err(_) => {
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                    break;
+                }
+            }
+        }
     }
-    let server: [u8; 32] = buf[..32].try_into()?;
-    let transcript = [public, server].concat();
-    let key = expand(psk, b"tsubasa-handshake-v1|", &transcript)?;
-    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| "key")?;
-    let reply = cipher
-        .decrypt(
-            Nonce::from_slice(&buf[32..44]),
-            Payload {
-                msg: &buf[44..n],
-                aad: &server,
-            },
-        )
-        .map_err(|_| "response authentication")?;
-    validate_timestamp(u64::from_be_bytes(reply[..8].try_into()?), now()?)
-        .map_err(|_| "response time")?;
-    let sid = u32::from_be_bytes(reply[8..12].try_into()?);
-    if reply[12..15] != [1, 1, 2] {
-        return Err("expected version 2".into());
+    Err("handshake timeout".into())
+}
+
+struct Attempt {
+    secret: StaticSecret,
+    public: [u8; 32],
+}
+impl Attempt {
+    fn send(sock: &UdpSocket, psk: &[u8; 32]) -> R<Self> {
+        if !sock.peer_addr()?.ip().is_loopback() {
+            return Err("local peer required".into());
+        }
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let public = PublicKey::from(&secret).to_bytes();
+        let key = expand(psk, b"tsubasa-handshake-v1|", &public)?;
+        let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| "key")?;
+        let mut nonce = [0; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let mut plain = [0; 64];
+        plain[..8].copy_from_slice(&now()?.to_be_bytes());
+        plain[8..14].copy_from_slice(&[1, 2, 2, 2, 2, 8]);
+        let mut hello = vec![0; 4];
+        hello.extend(public);
+        hello.extend(nonce);
+        hello.extend(
+            cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &plain,
+                        aad: &public,
+                    },
+                )
+                .map_err(|_| "hello")?,
+        );
+        sock.send(&hello)?;
+        Ok(Self { secret, public })
     }
-    // Convert the selected version into a singleton range for TLV validation.
-    let mut fields = vec![1, 2, 2, 2];
-    fields.extend_from_slice(&reply[15..]);
-    parse_offer(&fields).map_err(|_| "response fields")?;
-    let shared = secret.diffie_hellman(&PublicKey::from(server));
-    if !shared.was_contributory() {
-        return Err("invalid public key".into());
+    fn finish(&self, buf: &[u8], psk: &[u8; 32]) -> R<Session> {
+        let n = buf.len();
+        let public = self.public;
+        let secret = &self.secret;
+        if !(128..=280).contains(&n) {
+            return Err("response size".into());
+        }
+        let server: [u8; 32] = buf[..32].try_into()?;
+        let transcript = [public, server].concat();
+        let key = expand(psk, b"tsubasa-handshake-v1|", &transcript)?;
+        let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| "key")?;
+        let reply = cipher
+            .decrypt(
+                Nonce::from_slice(&buf[32..44]),
+                Payload {
+                    msg: &buf[44..n],
+                    aad: &server,
+                },
+            )
+            .map_err(|_| "response authentication")?;
+        validate_timestamp(u64::from_be_bytes(reply[..8].try_into()?), now()?)
+            .map_err(|_| "response time")?;
+        let sid = u32::from_be_bytes(reply[8..12].try_into()?);
+        if reply[12..15] != [1, 1, 2] {
+            return Err("expected version 2".into());
+        }
+        // Convert the selected version into a singleton range for TLV validation.
+        let mut fields = vec![1, 2, 2, 2];
+        fields.extend_from_slice(&reply[15..]);
+        parse_offer(&fields).map_err(|_| "response fields")?;
+        let shared = secret.diffie_hellman(&PublicKey::from(server));
+        if !shared.was_contributory() {
+            return Err("invalid public key".into());
+        }
+        session(psk, shared, transcript, sid, true)
     }
-    session(psk, shared, transcript, sid, true)
 }
 #[derive(Default)]
 struct Stats {
@@ -203,6 +262,7 @@ struct Stats {
 }
 
 pub struct Session {
+    id: u32,
     tx: Sender,
     rx: Receiver,
     fragments: Reassembler,
@@ -220,6 +280,9 @@ impl Session {
             }
         }
         Ok(())
+    }
+    pub fn id(&self) -> u32 {
+        self.id
     }
     pub fn closed(&self) -> bool {
         self.stats.closed

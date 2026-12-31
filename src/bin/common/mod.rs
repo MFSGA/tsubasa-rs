@@ -6,7 +6,7 @@ use std::{
 };
 use tsubasa_wire_research::{
     keys::derive_psk,
-    session::{R, Session, initiate, respond},
+    session::{R, Session, dial, respond},
 };
 use zeroize::Zeroizing;
 
@@ -58,28 +58,14 @@ pub fn run(role: &str) -> R<()> {
     loop {
         let wire = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         wire.connect(dest)?;
-        let started = Instant::now();
-        let timeout = Duration::from_secs(5);
-        let mut retry = Duration::from_millis(250);
-        while started.elapsed() < timeout {
-            let wait = retry.min(timeout.saturating_sub(started.elapsed()));
-            if wait.is_zero() {
-                break;
+        if let Ok(mut session) = dial(&wire, &psk) {
+            if fec {
+                session.enable_fec()
             }
-            wire.set_read_timeout(Some(wait))?;
-            let sent = Instant::now();
-            if let Ok(mut session) = initiate(&wire, &psk) {
-                if fec {
-                    session.enable_fec()
-                }
-                wire.set_nonblocking(true)?;
-                if let Err(e) = exchange(&local, &wire, session, interval, &mut connected) {
-                    eprintln!("session ended: {e}");
-                }
-                break;
+            wire.set_nonblocking(true)?;
+            if let Err(e) = exchange(&local, &wire, session, interval, &mut connected) {
+                eprintln!("session ended: {e}");
             }
-            std::thread::sleep(wait.saturating_sub(sent.elapsed()));
-            retry *= 2;
         }
     }
 }
@@ -173,7 +159,7 @@ fn serve(
     fec: bool,
 ) -> R<()> {
     use std::{collections::HashMap, net::SocketAddr, time::Instant};
-    let mut peers = HashMap::<SocketAddr, Peer>::new();
+    let mut peers = HashMap::<(SocketAddr, u32), Peer>::new();
     let mut seen = HashMap::<[u8; 32], Instant>::new();
     wire.set_nonblocking(true)?;
     let mut buf = [0; 65536];
@@ -183,23 +169,28 @@ fn serve(
         match wire.recv_from(&mut buf) {
             Ok((n, addr)) if addr.ip().is_loopback() => {
                 idle = false;
+                if n < 4 {
+                    continue;
+                }
                 let packet = &buf[..n];
+                let key = (addr, u32::from_be_bytes(packet[..4].try_into()?));
                 if packet.starts_with(&[0; 4]) && (128..=280).contains(&n) {
-                    if let Some(peer) = peers.get(&addr)
-                        && peer.hello == packet
+                    if let Some((_, peer)) = peers
+                        .iter()
+                        .find(|((ip, _), p)| *ip == addr && p.hello == packet)
                     {
                         wire.send_to(&peer.reply, addr)?;
                         continue;
                     }
                     let public = packet[4..36].try_into()?;
                     seen.retain(|_, at| at.elapsed() < Duration::from_secs(241));
-                    if seen.contains_key(&public)
-                        || seen.len() >= 4096
-                        || (peers.len() >= 32 && !peers.contains_key(&addr))
-                    {
+                    if seen.contains_key(&public) || seen.len() >= 4096 || peers.len() >= 32 {
                         continue;
                     }
                     if let Ok((reply, mut session)) = respond(packet, psk) {
+                        if peers.contains_key(&(addr, session.id())) {
+                            continue;
+                        }
                         if fec {
                             session.enable_fec()
                         }
@@ -209,7 +200,7 @@ fn serve(
                         wire.send_to(&reply, addr)?;
                         seen.insert(public, Instant::now());
                         peers.insert(
-                            addr,
+                            (addr, session.id()),
                             Peer {
                                 session,
                                 upstream,
@@ -220,12 +211,12 @@ fn serve(
                             },
                         );
                     }
-                } else if let Some(peer) = peers.get_mut(&addr)
+                } else if let Some(peer) = peers.get_mut(&key)
                     && let Ok(data) = peer.session.receive(packet)
                 {
                     peer.last = Instant::now();
                     if peer.session.closed() {
-                        peers.remove(&addr);
+                        peers.remove(&key);
                         continue;
                     }
                     peer.session.answer(&wire, addr)?;
@@ -238,7 +229,7 @@ fn serve(
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }
-        for (&addr, peer) in &mut peers {
+        for (&(addr, _), peer) in &mut peers {
             peer.session.flush(&wire, addr)?;
             if let Ok(n) = peer.upstream.recv(&mut buf) {
                 peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;

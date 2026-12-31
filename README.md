@@ -7,7 +7,9 @@ https://github.com/AFK-in-RL/tsubasa/blob/v314.03/PROTOCOL.md
 The Rust `tsubasa-client` and `tsubasa-server` binaries implement a subset
 of ordinary authenticated Wire v2 UDP on IPv4 loopback. They exchange DATA
 and FRAG packets with the corresponding unmodified Go binaries. The server
-keeps a separate upstream socket per peer. See the [test matrix](interop/README.md)
+keeps a separate upstream socket per session. The client retries handshakes
+and reconnects after silence. Append `-fec` to both commands for generation
+FEC and on-demand repair requests. See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
 
 The upstream project and its source are PolyForm Noncommercial 1.0.0.

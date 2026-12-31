@@ -9,8 +9,8 @@ from contextlib import ExitStack
 from matrix import address, stop, udp
 
 
-def run(client, server, fec=True, losses=1):
-    print(f"loss {client} -> {server} fec={fec} losses={losses}", flush=True)
+def run(client, server, fec=True, losses=1, delayed=False):
+    print(f"loss {client} -> {server} fec={fec} losses={losses} delayed={delayed}", flush=True)
     env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
     with ExitStack() as stack:
         app, echo, front, back, relay = [stack.enter_context(udp()) for _ in range(5)]
@@ -33,15 +33,36 @@ def run(client, server, fec=True, losses=1):
         app.connect(dest)
         peer = None
         # Pump handshakes while the binaries initialize their application sockets.
+        held = []
+        established = False
+        released = False
+        greetings = set()
         start = time.monotonic()
-        while time.monotonic() - start < 0.65:
+        while time.monotonic() - start < (1.2 if delayed else 0.65):
             if select.select([relay], [], [], 0.01)[0]:
                 data, addr = relay.recvfrom(65536)
                 if addr != remote:
                     peer = addr
+                    if delayed and data.startswith(bytes(4)):
+                        greetings.add(data[4:36])
+                        if len(greetings) > 2:
+                            raise RuntimeError("unexpected third greeting")
+                    elif delayed and released:
+                        established = True
+                elif delayed and not established:
+                    if len(greetings) < 2:
+                        # Go peers can split one handshake reply across datagrams.
+                        held.append(data)
+                    elif not released and held:
+                        for part in held:
+                            relay.sendto(part, peer)
+                        released = True
+                    continue
                 relay.sendto(data, peer if addr == remote else remote)
+        if delayed and not released:
+            raise RuntimeError("expected a second handshake before releasing the first reply")
         dropped = [0, 0]
-        for request in [b"warmup", bytes(range(256)) * 32]:
+        for request in ([b"warmup"] if delayed else [b"warmup", bytes(range(256)) * 32]):
             large = len(request) > 900
             count = replies = 0
             app.send(request)
@@ -53,6 +74,8 @@ def run(client, server, fec=True, losses=1):
                     if sock is relay:
                         reverse = addr == remote
                         if not reverse:
+                            if delayed and data.startswith(bytes(4)):
+                                raise RuntimeError("client retried instead of using delayed reply")
                             peer = addr
                         if large and len(data) > 900 and dropped[reverse] < losses:
                             dropped[reverse] += 1
@@ -81,3 +104,5 @@ if __name__ == "__main__":
     for c, s in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
         run(c, s)
         run(c, s, losses=2)
+    for c, s in [("Rust", "Rust"), ("Rust", "Go"), ("Go", "Rust"), ("Go", "Go")]:
+        run(c, s, fec=False, delayed=True)

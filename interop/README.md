@@ -83,7 +83,8 @@ during an outage are not guaranteed delivery.
 
 The Rust client retries a fresh handshake after 250 ms, doubling the wait
 within a five-second attempt window. It keeps the application socket across
-attempts. Unlike Go it does not retain earlier in-flight handshakes.
+attempts. During that window it accepts a valid reply to any outstanding
+greeting. The server separates sessions by peer address and session ID.
 It uses a fixed three unanswered probes for silence detection instead of
 the upstream adaptive path estimate. Authenticated session-end notices
 also trigger reconnect. The client accepts `-keepalive 15s` (0 disables
@@ -119,3 +120,12 @@ The loss script repeats each FEC pairing with two large packets dropped
 per direction. A unit test checks the request bytes, negotiation, duplicate
 suppression, fresh repair seed and expiry separately. Encrypted packet
 counts alone cannot identify which repair mechanism the Go side used.
+
+## Delayed handshake replies
+
+In each of the four binary pairings the relay holds the first server
+reply (including all its parts) until it sees two distinct client greetings
+and another reply.
+It delivers the first reply and discards the second. A warmup request
+and its reversed response must cross the resulting session. This covers
+the race where an earlier handshake succeeds after the next retry starts.
