@@ -31,7 +31,30 @@ static PRODUCTS: [[u8; 256]; 256] = {
 fn mul(a: u8, b: u8) -> u8 {
     PRODUCTS[a as usize][b as usize]
 }
+#[cfg(all(
+    feature = "fast-fec",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod vector;
+
+#[inline]
 pub(crate) fn add_scaled(dst: &mut [u8], src: &[u8], c: u8) {
+    if c == 0 {
+        return;
+    }
+    if c == 1 {
+        for (a, &b) in dst.iter_mut().zip(src) {
+            *a ^= b;
+        }
+        return;
+    }
+    #[cfg(all(
+        feature = "fast-fec",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if dst.len().min(src.len()) >= 32 && vector::add(dst, src, c) {
+        return;
+    }
     let row = &PRODUCTS[c as usize];
     for (x, &b) in dst.iter_mut().zip(src) {
         *x ^= row[b as usize];
@@ -107,24 +130,22 @@ pub(crate) fn combine(sources: &[Vec<u8>], cs: &[u8]) -> Result<Vec<u8>, FecErro
 /// Recover all sources from independent equations. Extra rows are checked for
 /// consistency. Bounded to a single generation; caller controls authentication.
 pub fn recover(k: usize, equations: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Vec<u8>>, FecError> {
-    solve(k, equations, MAX_SOURCES)
+    validate(k, equations, MAX_SOURCES)?;
+    solve(k, equations.to_vec())
 }
 
 /// The stream layer codes up to 256 packets as two halves apiece.
 pub(crate) fn recover_stripe(
     k: usize,
-    equations: &[(Vec<u8>, Vec<u8>)],
+    equations: Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<Vec<Vec<u8>>, FecError> {
     if equations.first().is_some_and(|(_, body)| body.len() > 2048) {
         return Err(FecError::SymbolLength);
     }
-    solve(k, equations, 512)
+    validate(k, &equations, 512)?;
+    solve(k, equations)
 }
-fn solve(
-    k: usize,
-    equations: &[(Vec<u8>, Vec<u8>)],
-    limit: usize,
-) -> Result<Vec<Vec<u8>>, FecError> {
+fn validate(k: usize, equations: &[(Vec<u8>, Vec<u8>)], limit: usize) -> Result<(), FecError> {
     if !(1..=limit).contains(&k) || equations.len() < k || equations.len() > 2 * limit {
         return Err(FecError::Bounds);
     }
@@ -133,14 +154,16 @@ fn solve(
     {
         return Err(FecError::SymbolLength);
     }
-    let mut rows: Vec<_> = equations.to_vec();
+    Ok(())
+}
+fn solve(k: usize, mut rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<Vec<u8>>, FecError> {
     for col in 0..k {
         let pivot = (col..rows.len())
             .find(|&r| rows[r].0[col] != 0)
             .ok_or(FecError::Rank)?;
         rows.swap(col, pivot);
         let scale = inv(rows[col].0[col]);
-        for x in &mut rows[col].0 {
+        for x in &mut rows[col].0[col..] {
             *x = mul(*x, scale)
         }
         for x in &mut rows[col].1 {
@@ -151,7 +174,7 @@ fn solve(
         for row in a.iter_mut().chain(tail.iter_mut()) {
             let factor = row.0[col];
             if factor != 0 {
-                add_scaled(&mut row.0, &pivot_row.0, factor);
+                add_scaled(&mut row.0[col..], &pivot_row.0[col..], factor);
                 add_scaled(&mut row.1, &pivot_row.1, factor);
             }
         }
@@ -192,6 +215,23 @@ pub(crate) fn mixed_seed(seed: u32, n: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaled_symbols_match_all_bytes_and_short_tails() {
+        let src: Vec<_> = (0..=255).cycle().take(1500).collect();
+        for c in 0..=255u8 {
+            for n in (0..=97).chain([255, 256, 257, 701, 702, 1400, 1402]) {
+                let mut dst = vec![0x5a; n + 2];
+                add_scaled(&mut dst[1..], &src[1..=n], c);
+                assert_eq!(dst[0], 0x5a);
+                assert_eq!(dst[n + 1], 0x5a);
+                for (i, &d) in dst.iter().enumerate().take(n + 1).skip(1) {
+                    assert_eq!(d, 0x5a ^ mul(c, src[i]));
+                }
+                add_scaled(&mut dst[1..=n], &src[1..], c);
+                assert!(dst.iter().all(|&x| x == 0x5a));
+            }
+        }
+    }
     #[test]
     fn all_symbol_products_match_polynomial_multiplication() {
         for a in 0u16..256 {

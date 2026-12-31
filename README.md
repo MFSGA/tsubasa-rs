@@ -146,6 +146,12 @@ a packet. Check `stream_payload_limit_for(token)` when providing your
 own send loop. `compact_sources` and `compact_repairs` count these
 encodings. Neither the report prefix nor tunnel padding enters FEC.
 
+The default `fast-fec` feature uses safe vector operations from `pulp`
+on x86-64-v3 and AArch64 NEON. All other CPUs use scalar arithmetic.
+Embedders can set `default-features = false` to omit this dependency.
+Run `./interop/compare-recovery.sh` in the interop shell to check coded
+bytes against Go and time recovery of up to 256 lost packets.
+
 Streams learn a sending rate for short bursts from up to 16 completed
 samples on each path. Growth, losses and extra forward queueing affect
 the next burst. Use `Connection::burst_estimate(path)` to inspect the

@@ -16,3 +16,10 @@ rand_core = { version = "=0.6.4", features = ["getrandom"] }
 ml-kem = { version = "=0.3.7", features = ["getrandom", "zeroize"] }
 rustix = { version = "=1.1.7", features = ["event","net"] }
 libm = "=0.2.16"
+
+[features]
+default = ["fast-fec"]
+fast-fec = ["dep:pulp"]
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+pulp = { version = "=0.22.3", optional = true, default-features = false, features = ["std", "x86-v3"] }

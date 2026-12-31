@@ -75,7 +75,7 @@ impl Stripe {
                 }
                 rows.push((row, target));
             }
-            let Ok(solved) = recover_stripe(need, &rows) else {
+            let Ok(solved) = recover_stripe(need, rows) else {
                 return Ok(vec![]);
             };
             for parts in solved.chunks(cut) {
@@ -663,4 +663,72 @@ fn expanded_reports_fit_and_follow_the_eighth_trip_clock() {
         assert_eq!(ack.stripes.len(), expected);
         assert!(ack.more);
     }
+}
+
+#[test]
+#[ignore = "timed release comparison, run interop/compare-recovery.sh"]
+fn recovery_trace() {
+    use std::io::Write;
+    let mut output = std::io::BufWriter::new(
+        std::fs::File::create(std::env::var_os("SYMBOLS").unwrap()).unwrap(),
+    );
+    let packets: Vec<Vec<_>> = (0..256)
+        .map(|i| {
+            (0..1400 - i % 11)
+                .map(|j| (j * 19 + i * 43 + j / 17) as u8)
+                .collect()
+        })
+        .collect();
+    for cut in [1, 2] {
+        for lost in [1, 16, 64, 128, 256] {
+            let count = lost * cut + 1;
+            let width = 1400 / cut + 2;
+            for run in 0..=5 {
+                let mut b = Block {
+                    members: packets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (i as u64 + 1, p.clone()))
+                        .collect(),
+                    cut,
+                    longest: 1400,
+                    due: count,
+                    ..Default::default()
+                };
+                let start = Instant::now();
+                let repairs: Vec<_> = (0..count)
+                    .map(|i| b.repair(257 + i as u64, 0, true))
+                    .collect();
+                let encode = start.elapsed();
+                let mut s = Stripe {
+                    shape: Some((256, cut, width)),
+                    ..Default::default()
+                };
+                for (i, r) in repairs.into_iter().enumerate() {
+                    let data = &r[r.len() - width..];
+                    if run == 0 {
+                        output.write_all(data).unwrap();
+                    }
+                    s.repairs
+                        .insert(crate::fec::seed(0, i as u32), data.to_vec());
+                }
+                for (i, p) in packets.iter().enumerate().skip(lost) {
+                    s.members.insert(i, p.clone());
+                }
+                let start = Instant::now();
+                let result = s.rebuild().unwrap();
+                let decode = start.elapsed();
+                assert_eq!(result.len(), lost);
+                assert_eq!(result, packets[..lost]);
+                if run > 0 {
+                    println!(
+                        "bench Rust,{run},{cut},{lost},{count},{},{}",
+                        encode.as_nanos(),
+                        decode.as_nanos()
+                    );
+                }
+            }
+        }
+    }
+    output.flush().unwrap();
 }

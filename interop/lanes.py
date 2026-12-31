@@ -71,7 +71,8 @@ def trial(client, server, mode, run=1):
                     continue
                 path = data[4] & 127
                 if path > 1 or not (data[4] & 128) or ports.setdefault(path, port) != port:
-                    raise RuntimeError(("unexpected path", path, down))
+                    raise RuntimeError(("unexpected path", client, server, run, mode, path, down,
+                                        data[4], len(data), ports, port, large))
                 if mode == "cut" and cut is None and sum(large[1]) >= 1024:
                     cut = int(large[0][1] > large[0][0])
                     cut_at = time.monotonic()

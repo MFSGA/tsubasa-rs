@@ -195,6 +195,17 @@ finding stalls and regressions. They do not characterize a physical link.
   40,662 old-session packets. Median maximum read gaps were 19.268,
   115.262, 31.996 and 183.918 ms. [40 additional asymmetric transfers](resizing/skew-repeat.csv)
   all finished. Rust → Go favored the fast path on 8/10 runs each way.
+- [Vector recovery](vector/summary.csv) matched every coded byte. At
+  256 erased packets split into halves, median encode/decode time was
+  [6.412/10.692 ms](vector/recovery.csv) on Rust, 1.755/7.496 ms on Go
+  and [60.192/85.871 ms](vector/portable.csv) on scalar Rust.
+  [40 hard cuts](vector/cutover-repeat.csv) discarded 43,233 old-session
+  packets. Median maximum read gaps were 23.983, 28.272, 17.094 and
+  35.251 ms. Rust → Rust went from 84.895 to 191.985 Mbit/s across the
+  two runs of this fixture. One [extra skew run](vector/skew-incomplete.csv)
+  stopped after 12 trials with an unexpected downlink path 1 in the
+  fourth Go → Go trial. The strict port/ID test now prints more context.
+  A [fresh 40-trial run](vector/skew-repeat.csv) passed the same check.
 
 ## Migration fixture
 
@@ -248,3 +259,20 @@ clock of 10 MB/s each way. The loss case drops the 120th, 121st and
 each request in ms, p50 and the maximum. Summary values are medians of
 three trials, including the median of the three maxima. Learned rates
 are in bytes per second. Application scheduling is part of each timing.
+
+## Repair computation
+
+`./interop/compare-recovery.sh >timing.csv` uses a 256-packet stripe with
+1,390–1,400 byte members. It erases the first 1, 16, 64, 128 or 256
+packets and generates one extra symbol for each case, in whole and
+two-part layouts. Each implementation verifies every recovered byte.
+A separate comparison checks all 1,315,310 bytes of coded payload with
+`cmp`. The release timings in nanoseconds exclude the warm-up and include
+five samples per pattern. Go produces a batch with NewBlock and Repairs.
+Rust builds the individual repair frames used by Streams. Rebuild in Go
+checks each emitted symbol in its callback. Rust assembles packets in
+rebuild and compares their bytes after timing. The cost of packet I/O,
+control feedback and migration is outside these measurements.
+Use `./interop/compare-recovery.sh --no-default-features` for the portable
+Rust path. x86-64 timings here use an AMD Ryzen 7 5800. AArch64 validation
+under QEMU covers correctness only.
