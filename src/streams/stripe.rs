@@ -4,6 +4,7 @@ pub(super) mod brief;
 mod depart;
 #[cfg(test)]
 mod interactive;
+mod quiet;
 use super::*;
 use crate::fec::{add_scaled, mixed_seed, recover_stripe, symbol, unpack_symbol};
 
@@ -108,6 +109,7 @@ struct Block {
     brief: Option<brief::Brief>,
     interactive: bool,
     sooner: bool,
+    tail: bool,
     lane: usize,
     policy: Policy,
     members: Vec<(u64, Vec<u8>)>,
@@ -161,6 +163,7 @@ impl Block {
         if self.cut != 0 {
             return;
         }
+        self.tail = tail;
         let next = self.members.last().unwrap().0 + 1;
         self.cut = if !self.interactive
             && policy.whole(mtu)
@@ -237,7 +240,9 @@ pub(super) struct Encoder {
     pub policy: Policy,
     blocks: BTreeMap<u64, Block>,
     pub lane: usize,
-    open: [Option<(u64, Instant)>; crate::auth::PATHS],
+    open: [Option<u64>; crate::auth::PATHS],
+    stops: [quiet::Stop; crate::auth::PATHS],
+    certify: bool,
     pub stats: CodingStats,
     pub burst_repair: bool,
     pub far: (u64, u64, u64),
@@ -289,10 +294,9 @@ impl Encoder {
         self.blocks.keys().next().copied()
     }
     pub fn quiet(&self) -> Option<Instant> {
-        self.open
+        self.stops
             .iter()
-            .flatten()
-            .map(|v| v.1)
+            .filter_map(quiet::Stop::deadline)
             .chain(self.interactive.map(|(_, _, due)| due))
             .chain(self.brief_deadline())
             .min()
@@ -310,7 +314,7 @@ impl Encoder {
         }
     }
     fn close(&mut self, lane: usize, mtu: usize, tail: bool, ahead: bool) {
-        if let Some((first, _)) = self.open[lane].take() {
+        if let Some(first) = self.open[lane].take() {
             let b = self.blocks.get_mut(&first).unwrap();
             b.close(b.policy, mtu, tail, ahead);
             self.stats.groups += 1;
@@ -346,18 +350,16 @@ impl Encoder {
             self.close_interactive(mtu, true);
         }
         for lane in 0..self.open.len() {
-            if self.open[lane].is_some_and(|(first, at)| at <= now || pn - first >= 1024) {
-                self.close(lane, mtu, true, true);
+            if self.open[lane].is_some_and(|first| pn - first >= 1024) {
+                self.close(lane, mtu, false, true);
             }
+            self.expire_stop(lane, now, mtu);
         }
     }
     pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize, head: usize) -> Option<Vec<u8>> {
         self.expire(pn, now, mtu);
-        let b = self
-            .blocks
-            .values_mut()
-            .filter(|b| b.due > 0)
-            .min_by_key(|b| (b.brief.is_none(), !b.sooner && b.size > 512))?;
+        let first = self.next_repair()?.members[0].0;
+        let b = self.blocks.get_mut(&first).unwrap();
         self.stats.interactive_repairs += u64::from(b.interactive);
         // The watermark can be in an older stripe than the one we
         // repair. Its larger varint also consumes packet space.
@@ -389,6 +391,7 @@ impl Encoder {
         boundary: bool,
         packed: Packing,
     ) {
+        self.stops[self.lane] = quiet::Stop::Running;
         let last = packed.last;
         let interactive = packed.class == Class::Interactive;
         let first = if interactive {
@@ -402,9 +405,7 @@ impl Encoder {
             slot.2 = (slot.1 + packed.trip / 8).min(now + QUIET);
             slot.0
         } else {
-            let slot = self.open[self.lane].get_or_insert((pn, now + QUIET));
-            slot.1 = now + QUIET;
-            slot.0
+            *self.open[self.lane].get_or_insert(pn)
         };
         let b = self.blocks.entry(first).or_default();
         let burst = b.policy.burst_loss;
@@ -456,7 +457,7 @@ impl Encoder {
                 }
             }
             for lane in 0..self.open.len() {
-                if let Some((first, _)) = self.open[lane]
+                if let Some(first) = self.open[lane]
                     && t.next < limit(lane)
                     && self.blocks[&first]
                         .members

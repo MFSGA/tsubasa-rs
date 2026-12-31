@@ -924,6 +924,10 @@ impl Connection {
         });
         let reserve = report.as_ref().map_or(0, |(ack, ..)| ack.len());
         let before = self.pn;
+        self.encoder.expire(self.pn + 1, now, self.mtu);
+        if !self.encoder.owed() && self.pending.is_empty() {
+            self.encoder.certainty();
+        }
         let mut data = if report.as_ref().is_some_and(|(_, _, due)| *due)
             && (reserve > self.mtu / 2
                 || self.encoder.owed()
@@ -935,6 +939,9 @@ impl Connection {
         } else {
             self.poll_numbered(now, reserve + room)
         };
+        if self.pending.is_empty() && !self.encoder.owed() {
+            self.encoder.stop(now, false, self.mtu);
+        }
         if let Some((mut ack, expanded, due)) = report {
             if let Some(ref packet) = data {
                 if ack.len() + packet.len() + room <= self.mtu {
@@ -974,7 +981,6 @@ impl Connection {
     }
     fn poll_numbered(&mut self, now: Instant, reserve: usize) -> Option<Vec<u8>> {
         self.encoder.burst_repair = false;
-        self.encoder.expire(self.pn + 1, now, self.mtu);
         if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
             let first = self.encoder.earliest().unwrap_or(self.pn);
@@ -1036,6 +1042,8 @@ impl Connection {
         let datagram = self.datagram_waits() && !self.encoder.owes_brief();
         if !probe && !self.clock.open(now, self.mtu, self.service(datagram)) {
             if self.clock.wake.is_none() {
+                let n = self.mtu + self.clock.budget.map_or(0, |b| b.overhead);
+                self.encoder.stop(now, true, n);
                 self.clock.eliciting.get_or_insert(now);
             }
             return None;
@@ -1071,6 +1079,7 @@ impl Connection {
             return Some(p);
         }
         if self.clock.budget.is_none() && self.sent.len() >= 32 {
+            self.encoder.stop(now, true, self.mtu);
             return None;
         }
         if self.take_datagram(&mut p, now) {

@@ -90,6 +90,7 @@ impl Encoder {
         mtu: usize,
         rtt: Duration,
     ) {
+        self.stops[self.lane] = quiet::Stop::Running;
         self.close_interactive(mtu, true);
         if let Some((first, _)) = self.schedule.open
             && self.blocks[&first].lane != self.lane
@@ -155,6 +156,7 @@ impl Encoder {
             return;
         }
         let d = b.brief.as_ref().unwrap();
+        b.tail = !d.crowded;
         b.cut = if ahead && b.longest + HEADER <= mtu * 7 / 8 {
             1
         } else {

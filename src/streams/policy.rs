@@ -122,15 +122,27 @@ impl Policy {
             .unwrap_or(16)
     }
     pub(super) fn budget(&self, job: &Demand) -> usize {
-        self.grant(job, None, false)
+        self.grant(job, None, false, 0)
     }
     pub(super) fn brief_budget(&self, job: &Demand, again: f64) -> usize {
-        self.grant(job, Some(again), false)
+        self.grant(job, Some(again), false, 0)
     }
     pub(super) fn brief_retry(&self, job: &Demand, again: f64) -> usize {
-        self.grant(job, Some(again), true)
+        self.grant(job, Some(again), true, 0)
     }
-    fn grant(&self, job: &Demand, again: Option<f64>, reactive: bool) -> usize {
+    pub(super) fn tail_budget(&self, job: &Demand, credit: usize, held: bool) -> usize {
+        if held && !self.limited {
+            // The sender still has bulk work. Use the lower confidence
+            // threshold with the tail's conservative loss estimate.
+            let p = self
+                .loss
+                .estimate(true, false)
+                .min(self.background.unwrap_or(1.));
+            return Self::symbols(job, None, credit, 0.5, p);
+        }
+        self.grant(job, None, false, credit)
+    }
+    fn grant(&self, job: &Demand, again: Option<f64>, reactive: bool, credit: usize) -> usize {
         let conf = if job.critical {
             0.999
         } else if (self.limited || job.need > 0) && again.is_none() || job.tail || reactive {
@@ -148,6 +160,9 @@ impl Policy {
         if again.is_some() {
             p = p.max(self.spell_loss);
         }
+        Self::symbols(job, again, credit, conf, p)
+    }
+    fn symbols(job: &Demand, again: Option<f64>, credit: usize, conf: f64, p: f64) -> usize {
         // When the preceding packet was lost, use the reported conditional
         // probability. Keep the long-run incidence of a run unchanged.
         let q = again.unwrap_or_default().min(0.8).max(p);
@@ -169,7 +184,11 @@ impl Policy {
                 return false;
             }
             if job.cut == 1 || job.flying == 0 {
-                return covered(at_least(count + job.flying, job.need + job.flying, 1. - p));
+                return covered(at_least(
+                    count + job.flying,
+                    (job.need + job.flying).saturating_sub(credit),
+                    1. - p,
+                ));
             }
             let mut received = binomial(count, 1. - p);
             for i in (0..count).rev() {
@@ -178,8 +197,10 @@ impl Policy {
             let prob = sources
                 .iter()
                 .enumerate()
-                .take_while(|(lost, _)| job.need + lost * job.cut <= count)
-                .map(|(lost, chance)| chance * received[job.need + lost * job.cut])
+                .take_while(|(lost, _)| job.need + lost * job.cut <= count + credit)
+                .map(|(lost, chance)| {
+                    chance * received[(job.need + lost * job.cut).saturating_sub(credit)]
+                })
                 .sum::<f64>();
             covered(prob)
         };

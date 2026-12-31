@@ -443,7 +443,7 @@ impl Connection {
         let left = id
             .and_then(|id| self.streams.get(&id))
             .map_or(0, |s| s.waiting_bytes);
-        let windows = if self.waiting() || self.encoder.owed() {
+        let windows = if self.encoder.prompt().unwrap_or_else(|| self.waiting()) {
             2
         } else {
             1

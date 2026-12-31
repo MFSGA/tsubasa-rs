@@ -386,7 +386,7 @@ impl Connection {
             && (datagram || self.encoder.owes_brief())
         {
             Service::Brief(self.encoder.brief_flight(b.overhead))
-        } else if self.encoder.owed() || self.waiting() {
+        } else if self.encoder.prompt().unwrap_or_else(|| self.waiting()) {
             Service::Prompt
         } else {
             Service::Ordinary

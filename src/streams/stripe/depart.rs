@@ -49,6 +49,7 @@ impl Encoder {
             if gone(lane) {
                 *way = (*way).max(next);
                 self.open[lane] = None;
+                self.stops[lane] = quiet::Stop::Done;
             }
         }
         if self
@@ -167,8 +168,8 @@ mod tests {
         assert_eq!(e.stats.rerouted_repairs, 4);
         e.lane = 1;
         e.member(8, &mut vec![2; 900], now, 1400, false, Packing::default());
-        assert_eq!(e.open[1].unwrap().0, 8);
-        assert_eq!(e.open[0].unwrap().0, 2);
+        assert_eq!(e.open[1].unwrap(), 8);
+        assert_eq!(e.open[0].unwrap(), 2);
         assert_eq!(e.blocks[&8].received, 0);
         e.depart(1, 9);
         assert_eq!(e.blocks[&1].due, 4);

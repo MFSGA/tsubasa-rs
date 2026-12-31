@@ -158,6 +158,13 @@ a packet. Check `stream_payload_limit_for(token)` when providing your
 own send loop. `compact_sources` and `compact_repairs` count these
 encodings. Neither the report prefix nor tunnel padding enters FEC.
 
+A pacing delay keeps the current FEC group open. A full congestion
+window starts a separate timer for the affected path, normally 2 ms.
+If the application runs out of work, the sender protects all unconfirmed
+closed groups on the stopped paths, even at an exact group boundary.
+It checks the remaining repair budget once more after the first pass.
+Repairs already received or in flight count toward that budget.
+
 `Connection::unsettled_bytes()` tracks the contiguous sequence of
 numbered payloads still awaiting Streams feedback across all paths.
 Tunnel delivery updates release capacity on their own path independently.

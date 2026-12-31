@@ -313,6 +313,14 @@ finding stalls and regressions. They do not characterize a physical link.
   [40 repeated short-request tests](clock/rpc-repeat.csv) still showed
   higher latency without loss. Client p50 medians were 27.198, 53.542,
   23.330 and 54.137 ms. A matching estimator alone did not resolve it.
+- [End-of-burst repairs](quiet/summary.csv) matched 1,024 Go pause timers
+  and 4,096 repair budgets, including acknowledgements of previously sent
+  symbols. With a full byte window, only the current lane's open group
+  closes. The [RPC repeat](quiet/rpc-repeat.csv) showed a regression in
+  the loss case. The Rust client p50 medians rose to 54.783 and 34.036 ms.
+  In an [interrupted run](quiet/quick-incomplete.csv) the first Go → Go
+  loss trial observed a path-1 packet on the path-0 port. That trial
+  produced no row. The entire batch was repeated with the same assertions.
 
 ## Migration fixture
 

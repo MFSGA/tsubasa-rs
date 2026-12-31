@@ -1,0 +1,5 @@
+client,server,run,case,echo_bytes,p50_ms,max_ms,up_packets,down_packets,lost_up,lost_down,rust_samples,rust_rate_Bps,rust_held,request_1_ms,request_2_ms,request_3_ms,request_4_ms,request_5_ms,request_6_ms,request_7_ms,request_8_ms,request_9_ms,request_10_ms,request_11_ms,request_12_ms,request_13_ms,request_14_ms,request_15_ms,request_16_ms,up0,up1,down0,down1,rust_copies
+Go,Go,1,clean,16384,8.6335,9.217,110,99,0,0,,,,9.217,8.657,8.659,8.656,8.593,8.636,8.768,8.626,8.592,8.632,8.618,8.572,8.603,8.635,8.582,8.638,16,14,16,0,
+Rust,Go,1,clean,16384,8.578,9.074,117,117,0,0,0,0.000,false,9.074,8.587,8.573,8.588,8.595,8.547,8.596,8.603,8.573,8.57,8.563,8.544,8.517,8.637,8.571,8.583,16,10,15,1,10
+Go,Rust,1,clean,16384,8.5205,8.643,143,113,0,0,,,,8.643,8.549,8.518,8.502,8.551,8.562,8.51,8.503,8.583,8.524,8.604,8.474,8.517,8.514,8.512,8.523,14,12,16,0,
+Rust,Rust,1,clean,16384,8.47,8.591,143,129,0,0,0,0.000,false,8.591,8.493,8.506,8.483,8.453,8.472,8.454,8.468,8.474,8.403,8.477,8.487,8.458,8.458,8.458,8.444,16,8,16,0,8
