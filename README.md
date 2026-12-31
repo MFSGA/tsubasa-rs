@@ -331,3 +331,10 @@ delivery counters to their own reports. A declaration can use space in
 a data packet if the size profile allows it. Otherwise a standalone
 declaration is due after 5 ms. Hosts should call both `Session::answer`
 and `Session::flush` even when the application is waiting for a reply.
+
+A sender that has sent enough traffic for a periodic report schedules an
+explicit question when that report is late. The per-path timer allows
+one report period plus the greater of 20 ms and the smoothed RTT plus
+four RTT variations. A fresh delivery report cancels it. This also drives
+MTU recovery when the large data packets that normally elicit counters
+are being dropped. Include `Session::next_send` in the host's timer loop.

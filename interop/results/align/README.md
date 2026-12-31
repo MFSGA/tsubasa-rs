@@ -350,6 +350,16 @@ finding stalls and regressions. They do not characterize a physical link.
   kept most bulk uploads on the original path. In the [RPC repeat](helpers/rpc-repeat.csv)
   all 640 short replies overlapped bulk work and clean p50 medians were
   26.029, 18.180, 22.560 and 13.984 ms.
+- [Overdue reports](ceiling/summary.csv) matched 1,536 alarm and answer
+  intervals. All [32 stages](ceiling/step.csv) passed. At 948 bytes
+  first upstream matches took 332.253, 248.757, 249.137 and 331.333 ms.
+  The [baseline](ceiling/baseline.csv) took 714.722 and 714.508 ms for
+  Rust clients. Downstream Rust senders improved from 725.783 and 725.402
+  to 291.771 and 292.173 ms, close to the Go senders' 292.421 and
+  292.891 ms. The restored ceiling appeared after 0.237–0.254 s on the
+  two uploads that lost 53 packets at 948 bytes, and 29.737–29.748 s
+  on those that lost 47. Recheck timing remains sensitive to loss.
+  The separate dense size-band survey needed 43.534 s on Rust → Rust.
 
 ## Migration fixture
 
@@ -547,3 +557,23 @@ clock, before serialization and propagation. It excludes kernel queues.
 The instrumented baseline used the quiet batch binaries and ran alongside
 other local tests. The separate quiet repeat has the original latency
 columns without instrumentation. Compare repeated medians, as timing varies.
+
+## Changing the UDP ceiling during a session
+
+`python3 -B interop/recalibrate.py out.csv` uses one hybrid session per
+pair and direction. It runs the four pairs concurrently. Every 40 ms the
+application sends a fresh numbered request with no retries. One direction
+carries 4,132 bytes and the reverse carries 36. CC is enabled. Receiver
+surveys are off so the result isolates sender length detection. The relay
+drops packets above 1,452, then 1,273, then 948 and finally 1,452 bytes
+on the measured direction. It rejects session changes and the application
+checks each response and rejects duplicates.
+
+Each stage requires twelve packets at the exact ceiling, twelve consecutive
+fresh application replies after first reaching that ceiling, and a drop
+at each downward transition. The stage deadline is 75 seconds.
+`first_at_cap_ms` is the first exact-size packet, which can be a probe.
+`elapsed_s` also includes the validation requests. `drops` counts all
+oversize wire packets including calibration probes. Lost application
+messages can occur during the transition. The two directions can have
+different recheck delays because each sender uses its own loss history.

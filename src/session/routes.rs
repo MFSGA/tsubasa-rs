@@ -1,4 +1,5 @@
 //! Per-path routing for a single authenticated session. Wire v2 §4.1 and §5.3.
+mod alarm;
 mod select;
 use super::*;
 use crate::{auth::PATHS, path::Path};
@@ -13,6 +14,7 @@ pub(super) struct Route {
     pub(super) path: Path,
     pub(super) reach: calibration::Reach,
     pub(super) stats: Stats,
+    alarm: alarm::Feedback,
     last_question: Option<Instant>,
     waiting: Option<Instant>,
     questions: u32,
@@ -26,7 +28,7 @@ impl Route {
         let wait = if self.path.srtt.is_zero() {
             Duration::from_millis(300)
         } else {
-            Duration::from_millis(20).max(self.path.srtt + 4 * self.path.variance)
+            alarm::answer_time(&self.path)
         };
         self.questions >= self.need.max(2)
             && self.waiting.is_some_and(|t| now.duration_since(t) >= wait)
@@ -45,8 +47,22 @@ impl Route {
             (span.saturating_sub(self.stats.packets) as f64, span as f64),
         ]
     }
-    fn probe_at(&self, now: Instant, busy: bool, capped: bool) -> Option<Instant> {
+    fn probe_at(&self, now: Instant, busy: bool, capped: bool, multi: bool) -> Option<Instant> {
         if !self.open {
+            return None;
+        }
+        if let Some(at) = self.alarm.deadline(&self.path) {
+            if self.silent(now) {
+                return self.last_question.map(|sent| {
+                    sent + Duration::from_secs(if busy { 1 } else { 1 << self.retries.min(5) })
+                });
+            }
+            if let (Some(_), Some(sent)) = (self.waiting, self.last_question) {
+                return Some(sent + alarm::answer_time(&self.path));
+            }
+            return Some(at);
+        }
+        if !multi {
             return None;
         }
         let interval = if self.silent(now) {
@@ -76,6 +92,7 @@ impl Route {
                 self.path.rates = prior_loss;
                 self.path.stream_loss = prior_stream;
             }
+            self.alarm = alarm::Feedback::default();
             self.retries = 0;
             self.waiting = None;
             self.questions = 0;
@@ -191,13 +208,10 @@ impl Routes {
             .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
     }
     pub(super) fn next_probe(&self, now: Instant) -> Option<Instant> {
-        if self.entries.len() < 2 {
-            return None;
-        }
         let busy = self.busy_at(now);
         self.entries
             .iter()
-            .filter_map(|r| r.probe_at(now, busy, self.limit() > 0))
+            .filter_map(|r| r.probe_at(now, busy, self.limit() > 0, self.entries.len() > 1))
             .min()
     }
     pub(super) fn add(&mut self, socket: &UdpSocket) -> R<()> {
@@ -408,15 +422,19 @@ impl Session {
         Ok(())
     }
     pub(super) fn probe_paths(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
-        if self.routes.entries.len() == 1 {
-            return Ok(());
+        if self.routes.entries.len() > 1 || self.routes.entries[0].alarm.pending() {
+            self.routes.thresholds();
         }
-        self.routes.thresholds();
         let now = Instant::now();
         let busy = self.routes.busy_at(now);
         for id in 0..self.routes.entries.len() {
             if self.routes.entries[id]
-                .probe_at(now, busy, self.routes.limit() > 0)
+                .probe_at(
+                    now,
+                    busy,
+                    self.routes.limit() > 0,
+                    self.routes.entries.len() > 1,
+                )
                 .is_some_and(|at| now >= at)
             {
                 self.send_on(id, sock, peer, vec![0x43])?;
@@ -476,8 +494,12 @@ impl Session {
         if self.caps & calibration::PROBED != 0 {
             r.reach.note(ctr, size, &frame);
         }
+        let now = Instant::now();
+        if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 15 | 19..=24) {
+            r.alarm
+                .sent(now, r.path.last_answer, self.reports.period(), size);
+        }
         if frame[0] & 0x40 != 0 {
-            let now = Instant::now();
             if frame[0] & 63 == 3 && r.silent(now) {
                 r.retries = r.retries.saturating_add(1);
             }

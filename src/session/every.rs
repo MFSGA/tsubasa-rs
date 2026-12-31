@@ -32,6 +32,9 @@ impl Request {
         self.attempts = 0;
         self.next = Some(now + RIDE);
     }
+    pub(super) fn period(&self) -> Duration {
+        Duration::from_micros(self.micros.into())
+    }
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.next
     }
