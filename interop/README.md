@@ -457,3 +457,18 @@ unconfirmed report requests and 441 combinations of elapsed time,
 requested interval and received bytes. An additional integration test
 checks coalescing with an existing field and a profile that makes a
 combined datagram too large or an unusable length.
+
+## Updating the Go reference
+
+Run `./interop/check-upstream.sh --strict` to compare the current pin
+with main. CI emits a warning when they differ and keeps testing the
+reviewed revision. Inspect the intervening Go commits and the protocol
+document first. Record any intentionally deferred change and its
+reproducer in the [main report](results/main/README.md).
+
+Use a separate upstream checkout. After fetching a candidate, set
+`interop/upstream.rev` to its full commit ID and check out that ID in
+the reference directory. Compare LICENSE and NOTICE with the pinned files.
+Run `./interop/check.sh`, the relevant `compare-*.sh` scripts and a new
+`./interop/batch.sh` run in the interop shell. Record the exact revision,
+test conditions and raw measurements alongside the updated implementation.

@@ -1,0 +1,45 @@
+name: Interoperability
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compare the upstream reference
+        run: ./interop/check-upstream.sh
+      - name: Export the reviewed Go revision
+        run: |
+          git init ../tsubasa
+          git -C ../tsubasa fetch --depth=1 https://github.com/AFK-in-RL/tsubasa.git "$(cat interop/upstream.rev)"
+          git -C ../tsubasa switch --detach FETCH_HEAD
+          cmp ../tsubasa/LICENSE LICENSE
+          cmp ../tsubasa/NOTICE NOTICE
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Check Rust and run all four pairings
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          rustup show active-toolchain
+          ./interop/batch.sh ci core
+          TSUBASA_TEST_LAST=1 python3 -B interop/streams.py target/align/ci/priority.csv
+          {
+            echo '### Local UDP and Streams measurements'
+            echo 'Medium and large transfers use different packet counts. Compare within each column.'
+            echo '```csv'
+            cat target/align/ci/summary.csv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

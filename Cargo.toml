@@ -3,7 +3,11 @@ name = "tsubasa-wire-research"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Independent noncommercial Wire v2 data-frame research"
+description = "Tsubasa Wire v2 UDP relay and multiplexed Streams for noncommercial use"
+license-file = "LICENSE"
+repository = "https://github.com/MFSGA/tsubasa-rs"
+readme = "README.md"
+
 [dependencies]
 aes-gcm = "=0.10.3"
 argon2 = "=0.5.3"

@@ -118,3 +118,12 @@ budget and preemption by an interactive stream.
 These [samples](last/priority.csv) measure aggregate throughput. They do
 not measure per-flow fairness. Rust → Rust UDP returned to 432.280 Mbit/s.
 Short Go → Rust transfers in the ordinary matrix still show high variance.
+
+## Public baseline
+
+The [core run](public/summary.csv) also verified the
+[background fixture](public/priority.csv) and the Rust library without
+default features. All four pairs delivered every UDP payload, including
+a concurrent client and a server restart. The 16-stream clean migration
+medians were 264.406, 296.013, 343.170 and 354.174 Mbit/s. These are
+developer-machine measurements. Hosted CI is a correctness check.
