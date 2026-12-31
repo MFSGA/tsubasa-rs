@@ -90,14 +90,14 @@ impl Outgoing {
             .map(|(wait, _)| wait.until)
             .or_else(|| self.queue.front().map(|m| m.at))
     }
-    pub fn push(&mut self, seq: u32, data: impl Into<Vec<u8>>, now: Instant) {
+    pub fn push(&mut self, seq: u32, data: &[u8], now: Instant) {
         if self.queue.len() >= QUEUE {
             self.stats.dropped += 1;
             return;
         }
         self.queue.push_back(Write {
             seq,
-            body: data.into(),
+            body: data.to_vec(),
             at: now,
         });
     }
@@ -174,7 +174,7 @@ impl Session {
             };
             let m = self.outgoing.queue.pop_front().unwrap();
             let before = self.outgoing.wire;
-            let res = self.emit(sock, peer, m.seq, &m.body, id);
+            let res = self.emit(&mut routes::Burst::single(sock, peer), m.seq, &m.body, id);
             let wire = self.outgoing.wire - before;
             self.outgoing.credit.spend(n, wire as usize);
             self.outgoing.stats.wire_bytes += wire;
@@ -232,7 +232,7 @@ mod tests {
         let mut queue = Outgoing::default();
         queue.begin(now);
         for seq in 0..300 {
-            queue.push(seq, [1; 12], now);
+            queue.push(seq, &[1; 12], now);
         }
         assert_eq!(queue.stats.dropped, 44);
         assert_eq!(queue.queue.len(), QUEUE);

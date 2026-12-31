@@ -122,9 +122,39 @@ async fn datagrams_preserve_flow_boundaries_and_mode() {
                 b.send(&vec![7; n]).unwrap();
                 assert_eq!(a.recv().await.unwrap(), vec![7; n]);
             }
+            assert_eq!(a.send_batch_if_fits(&[]).unwrap(), 0);
+            let oversized = vec![0x40; 4096];
+            let batch: &[&[u8]] = &[b"first", &oversized, b"", b"last"];
+            assert_eq!(a.send_batch_if_fits(batch).unwrap(), 3);
+            let mut got = vec![];
+            for _ in 0..3 {
+                got.push(b.recv().await.unwrap());
+            }
+            got.sort();
+            assert_eq!(got, [b"".to_vec(), b"first".to_vec(), b"last".to_vec()]);
+            assert_eq!(b.send_batch_if_fits(&[b"one"]).unwrap(), 1);
+            assert_eq!(a.recv().await.unwrap(), b"one");
+            if mode == Datagrams::Packet {
+                // Cross both the 64-packet wire burst and the 64-input
+                // send turn. Keep delivered messages within the receiver's
+                // 64-entry best-effort queue while this task is sending.
+                let mut payloads: Vec<_> = (0..60u8).map(|n| vec![n; 1200]).collect();
+                payloads.insert(58, vec![0; 12000]);
+                let mut parts: Vec<_> = payloads.iter().map(Vec::as_slice).collect();
+                parts.splice(4..4, [oversized.as_slice(); 6]);
+                assert_eq!(b.send_batch_if_fits(&parts).unwrap(), payloads.len());
+                let mut received = Vec::new();
+                for _ in 0..payloads.len() {
+                    received.push(a.recv().await.unwrap());
+                }
+                received.sort();
+                payloads.sort();
+                assert_eq!(received, payloads);
+            }
             b.reset();
             assert!(a.recv().await.is_err());
             assert!(a.send_if_fits(b"closed").is_err());
+            assert!(a.send_batch_if_fits(&[b"closed", b"again"]).is_err());
         }
     })
     .await

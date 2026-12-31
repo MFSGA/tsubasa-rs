@@ -189,6 +189,47 @@ impl Datagram {
         }
     }
 
+    /// Forward ready datagrams, skipping oversize messages. Returns the
+    /// number accepted, including any still queued by the inline mode.
+    /// A socket error can follow a partially sent batch. Do not resend it.
+    pub fn send_batch_if_fits(&self, data: &[&[u8]]) -> io::Result<usize> {
+        let mut accepted = 0;
+        // Release the peer lock between scheduling turns, even if an
+        // application hands us a much larger backlog.
+        for batch in data.chunks(crate::session::STREAM_BURST) {
+            accepted += self.send_ready(batch)?;
+        }
+        Ok(accepted)
+    }
+
+    fn send_ready(&self, data: &[&[u8]]) -> io::Result<usize> {
+        if let [one] = data {
+            return self.send_if_fits(one).map(usize::from);
+        }
+        let Handle { peer, id } = &self.0;
+        let mut state = peer.lock();
+        let channel = state.channel(*id)?;
+        if channel.eof || channel.fin {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        if !state.link.session().separate_datagrams() {
+            drop(state);
+            return data
+                .iter()
+                .try_fold(0, |n, p| Ok(n + usize::from(self.send_if_fits(p)?)));
+        }
+        let socket = peer.socket.upgrade().ok_or_else(closed)?;
+        let State {
+            link, seq, remote, ..
+        } = &mut *state;
+        let token = link.connection().token();
+        let result =
+            link.session_mut()
+                .send_stream_batch(&socket, *remote, seq, (token, *id), data);
+        peer.schedule();
+        result.map_err(protocol)
+    }
+
     /// Queue one message on the negotiated packet or inline path.
     pub fn send(&self, data: &[u8]) -> io::Result<()> {
         let Handle { peer, id } = &self.0;

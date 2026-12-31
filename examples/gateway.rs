@@ -22,10 +22,30 @@ async fn tcp(mut socket: TcpStream, mut stream: Stream) -> io::Result<()> {
 }
 
 async fn udp(socket: UdpSocket, mut flow: Datagram) -> io::Result<()> {
-    let mut buf = vec![0; 65536];
+    const BATCH: usize = 16;
+    // Leave room for a full UDP datagram before every receive. Adjacent
+    // short packets share one slab and the loop never waits to fill it.
+    let mut buf = vec![0; 65536 + (BATCH - 1) * 2048];
     loop {
         tokio::select! {
-            n = socket.recv(&mut buf) => { flow.send_if_fits(&buf[..n?])?; }
+            n = socket.recv(&mut buf) => {
+                let mut ready: [&[u8]; BATCH] = [&[]; BATCH];
+                let (first, mut tail) = buf.split_at_mut(n?);
+                ready[0] = first;
+                let mut count = 1;
+                while count < BATCH && tail.len() >= 65536 {
+                    let n = match socket.try_recv(tail) {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    };
+                    let (packet, next) = tail.split_at_mut(n);
+                    ready[count] = packet;
+                    count += 1;
+                    tail = next;
+                }
+                flow.send_batch_if_fits(&ready[..count])?;
+            }
             bytes = flow.recv() => { socket.send(&bytes?).await?; }
             _ = tokio::time::sleep(Duration::from_secs(60)) => return Ok(()),
         }

@@ -255,6 +255,44 @@ impl Session {
         id: u64,
         data: &[u8],
     ) -> R<()> {
+        self.write_stream_datagram(&mut routes::Burst::single(sock, peer), seq, token, id, data)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn send_stream_batch(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        seq: &mut u32,
+        (token, id): (u32, u64),
+        data: &[&[u8]],
+    ) -> R<usize> {
+        let mut burst = routes::Burst::new(sock, peer);
+        let mut accepted = 0;
+        for packet in data {
+            let result = self.write_stream_datagram(&mut burst, *seq, token, id, packet);
+            if matches!(&result, Err(e) if e.is::<crate::streams::DatagramTooLarge>()) {
+                continue;
+            }
+            *seq = seq.wrapping_add(1);
+            if let Err(e) = result {
+                burst.flush(self)?;
+                return Err(e);
+            }
+            accepted += 1;
+        }
+        burst.flush(self)?;
+        Ok(accepted)
+    }
+
+    fn write_stream_datagram(
+        &mut self,
+        burst: &mut routes::Burst<'_>,
+        seq: u32,
+        token: u32,
+        id: u64,
+        data: &[u8],
+    ) -> R<()> {
         if !self.separate_datagrams() {
             return Err("separate stream datagrams not negotiated".into());
         }
@@ -265,7 +303,12 @@ impl Session {
             return Err(crate::streams::DatagramTooLarge.into());
         }
         let packet = crate::streams::datagram_packet(token, id, data)?;
-        self.send_payload(sock, peer, seq, packet)
+        // Go relay/streams.go datagramOf uses Link.Encode directly. The
+        // Streams pacer exists even when ordinary UDP pacing is disabled.
+        // Rate-controlled flows use the inline negotiation instead.
+        let route = self.routes.pick(Instant::now());
+        self.refresh_mss();
+        self.emit(burst, seq, &packet, route)
     }
     pub fn streams_available(&self) -> bool {
         self.caps & STREAM != 0
@@ -465,6 +508,38 @@ impl Session {
         remember(&mut self.streams.sent, token);
         Ok(())
     }
+}
+
+#[test]
+fn separate_datagrams_use_the_packet_route_without_ordinary_udp_credit() {
+    let (mut a, mut b) = migration::streams_pair();
+    a.enable_cc();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dst = UdpSocket::bind("127.0.0.1:0").unwrap();
+    dst.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let peer = dst.local_addr().unwrap();
+    a.caps |= DATAGRAM;
+    assert!(
+        a.send_stream_datagram(&socket, peer, 0, 3, 129, b"hello")
+            .is_err()
+    );
+    a.caps |= PACKET;
+    a.send_stream_datagram(&socket, peer, 0, 3, 129, b"hello")
+        .unwrap();
+    let mut buf = [0; 2048];
+    let n = dst.recv(&mut buf).unwrap();
+    let app = crate::streams::datagram_packet(3, 129, b"hello").unwrap();
+    assert_eq!(b.receive(&buf[..n]).unwrap(), [(0, app)]);
+    assert_eq!(a.datagram_stats().pending, 0);
+    assert_eq!(a.datagram_stats().emitted, 0);
+    assert_eq!(
+        a.routes.entries[0].path.pacer.as_ref().unwrap().flight().1,
+        n
+    );
+    a.send_to(&socket, peer, 1, b"paced").unwrap();
+    let stats = a.datagram_stats();
+    assert_eq!(stats.emitted + stats.pending as u64, 1);
 }
 
 #[test]

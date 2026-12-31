@@ -549,33 +549,18 @@ impl Session {
         self.send_to(sock, sock.peer_addr()?, seq, data)
     }
     pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
-        self.send_payload(sock, peer, seq, data)
-    }
-    fn send_payload(
-        &mut self,
-        sock: &UdpSocket,
-        peer: SocketAddr,
-        seq: u32,
-        data: impl AsRef<[u8]> + Into<Vec<u8>>,
-    ) -> R<()> {
-        let now = Instant::now();
         if self.routes.entries[0].path.pacer.is_some() {
-            u16::try_from(data.as_ref().len())?;
-            self.outgoing.push(seq, data, now);
+            u16::try_from(data.len())?;
+            self.outgoing.push(seq, data, Instant::now());
             return self.flush(sock, peer);
         }
-        let id = self.routes.pick(now);
+        let id = self.routes.pick(Instant::now());
         self.refresh_mss();
-        self.emit(sock, peer, seq, data.as_ref(), id)
+        self.emit(&mut routes::Burst::single(sock, peer), seq, data, id)
     }
-    fn emit(
-        &mut self,
-        sock: &UdpSocket,
-        peer: SocketAddr,
-        seq: u32,
-        data: &[u8],
-        id: usize,
-    ) -> R<()> {
+    fn emit(&mut self, burst: &mut routes::Burst<'_>, seq: u32, data: &[u8], id: usize) -> R<()> {
+        let sock = burst.sock;
+        let peer = burst.peer;
         let mut shape = self.sources();
         let mut header = shape.header(data.len(), self.tx.short.then_some(4));
         let total = u16::try_from(data.len())?;
@@ -588,6 +573,9 @@ impl Session {
             .fec
             .as_mut()
             .is_some_and(|c| c.begin_message(data.len(), parts));
+        if protect || self.along.is_some() {
+            burst.flush(self)?;
+        }
         if self.fec.is_some() && !protect {
             shape = self.shape();
             header = shape.header(data.len(), self.tx.short.then_some(4));
@@ -629,7 +617,7 @@ impl Session {
             } else if protect && let Some(codec) = &mut self.fec {
                 codec.push(bytes)?
             } else {
-                self.send_on(id, sock, peer, bytes)?;
+                burst.write(self, id, bytes, true)?;
                 continue;
             };
             for frame in frames {

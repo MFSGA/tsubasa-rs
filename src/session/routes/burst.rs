@@ -5,6 +5,7 @@ use super::*;
 pub(in crate::session) struct Burst<'a> {
     pub(in crate::session) sock: &'a UdpSocket,
     pub(in crate::session) peer: SocketAddr,
+    batch: bool,
     queue: Vec<Sealed>,
 }
 impl<'a> Burst<'a> {
@@ -12,7 +13,15 @@ impl<'a> Burst<'a> {
         Self {
             sock,
             peer,
+            batch: true,
             queue: Vec::new(),
+        }
+    }
+
+    pub(in crate::session) fn single(sock: &'a UdpSocket, peer: SocketAddr) -> Self {
+        Self {
+            batch: false,
+            ..Self::new(sock, peer)
         }
     }
 
@@ -23,10 +32,14 @@ impl<'a> Burst<'a> {
         frame: Vec<u8>,
         carries: bool,
     ) -> R<()> {
+        if self.queue.len() == STREAM_BURST {
+            self.flush(session)?;
+        }
         let pkt = session.seal_for_send(id, frame, carries)?;
         // Alternate sockets and per-path copies must keep their exact route.
         // A lone feedback packet can leave as soon as it is ready.
-        if cfg!(target_os = "linux")
+        if self.batch
+            && cfg!(target_os = "linux")
             && (carries || !self.queue.is_empty())
             && session.routes.entries.len() == 1
             && session.routes.entries[0].socket.is_none()

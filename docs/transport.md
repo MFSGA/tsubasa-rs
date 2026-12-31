@@ -95,8 +95,11 @@ when the socket loop handles both session DATA and STREAM frames.
 After `Connection::open_udp`, check `Session::separate_datagrams`.
 
 - If enabled, use `Session::send_stream_datagram` with the next session
-  sequence number. Route received DATA by peer and `streams::datagram_token`
-  to `Connection::receive_datagram_packet`.
+  sequence number. As in Go, these messages use the selected packet
+  route immediately. The Streams pacer still controls reliable stream
+  traffic. To rate-control UDP too, negotiate inline datagrams on the
+  sending end (`cc: true` in a profile). Route received DATA by peer and
+  `streams::datagram_token` to `Connection::receive_datagram_packet`.
 - Otherwise use `Connection::send_datagram` and drain `poll_transmit`
   as for byte streams. `send_datagram_at` uses a host-supplied timestamp.
   The queue keeps the most recent 64 datagrams across all flows and drops

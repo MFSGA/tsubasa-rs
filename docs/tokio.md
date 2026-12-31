@@ -59,6 +59,19 @@ On a UDP flow, `send_if_fits` returns `Ok(false)` for a single oversized
 message. Drop that message and keep the flow. Account for delivered
 bytes only on successful queueing. Other errors still propagate.
 
+When several messages are ready, `Datagram::send_batch_if_fits(&[&[u8]])`
+accepts them in one call. The result counts messages accepted locally.
+An oversized message is skipped and subsequent messages still run.
+One empty slice in the batch sends one empty datagram. An empty batch
+sends nothing. After a socket error some messages may already have
+left the host, so do not retry the entire batch.
+
+The [gateway](../examples/gateway.rs) awaits the first packet and uses
+`try_recv` to collect the rest without waiting. On Linux, eligible
+single-path packet flows share the Streams sender's UDP segmentation
+and `sendmmsg` fallback. Each wire packet has its own authentication
+tag. Inline mode retains its existing congestion and FEC scheduling.
+
 Each user has a unique name and derived key.
 Authorize the authenticated user, network and destination at the point
 of use. Resolve domains under the same rules as other inbound requests
