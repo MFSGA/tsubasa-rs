@@ -76,6 +76,8 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		panic("missing Streams")
 	}
 	var received atomic.Int64
+	var readClock sync.Mutex
+	var lastReply, longest time.Duration
 	var wg sync.WaitGroup
 	var payloads [flows][]byte
 	for j := range payloads {
@@ -108,6 +110,15 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 					}
 				}
 				n, e := st.Read(buf[:])
+				if n > 0 {
+					readClock.Lock()
+					now := time.Since(start)
+					if lastReply != 0 {
+						longest = max(longest, now-lastReply)
+					}
+					lastReply = now
+					readClock.Unlock()
+				}
 				for i, v := range buf[:n] {
 					if pos+i >= perFlow || v != ^payloads[j][pos+i] {
 						panic(fmt.Sprintf("wrong byte flow %d offset %d", j, pos+i))
@@ -145,5 +156,5 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		}
 	}
 	wg.Wait()
-	fmt.Println("migrated", flows, received.Load(), at[0], at[1], time.Since(start).Microseconds())
+	fmt.Println("migrated", flows, received.Load(), at[0], at[1], time.Since(start).Microseconds(), longest.Microseconds())
 }

@@ -19,6 +19,11 @@ impl Stripe {
             return Err("stripe shape".into());
         }
         let shape = (r.k as usize, if r.whole { 1 } else { 2 }, r.data.len());
+        if self.shape.is_some_and(|s| s.1 == 2 && r.whole) {
+            // Reordered repairs from the earlier layout must not
+            // discard the half symbols that superseded them.
+            return Ok(());
+        }
         if self.shape.is_some_and(|s| s != shape) {
             self.repairs.clear();
         }
@@ -109,7 +114,24 @@ struct Block {
     last_missing: usize,
 }
 
+// Space for a full numbered header, repair header and symbol length.
+const REPAIR_ROOM: usize = 42;
+
 impl Block {
+    fn halve(&mut self) -> bool {
+        if self.cut != 1 {
+            return false;
+        }
+        self.cut = 2;
+        self.repairs.clear();
+        self.due = self
+            .due
+            .max(self.last_missing)
+            .saturating_mul(2)
+            .min(4 * self.members.len() + 8);
+        self.last_missing = 0;
+        true
+    }
     fn close(&mut self, policy: Policy, mtu: usize, tail: bool, ahead: bool) {
         if self.cut != 0 {
             return;
@@ -173,6 +195,28 @@ pub(super) struct Encoder {
     pub ways: [u64; crate::auth::PATHS],
 }
 impl Encoder {
+    pub fn repairable(&self, mtu: usize) -> bool {
+        self.blocks
+            .values()
+            .all(|b| b.received == b.members.len() || b.longest.div_ceil(2) + REPAIR_ROOM <= mtu)
+    }
+    pub fn shrink(&mut self, mtu: usize) {
+        for lane in 0..self.open.len() {
+            self.close(lane, mtu, false, true);
+        }
+        for b in self.blocks.values_mut() {
+            if b.longest + REPAIR_ROOM > mtu && b.halve() {
+                self.stats.halved += 1;
+            }
+        }
+    }
+    pub fn halve_first(&mut self) {
+        if let Some(b) = self.blocks.values_mut().next()
+            && b.halve()
+        {
+            self.stats.halved += 1;
+        }
+    }
     pub fn active(&self) -> bool {
         !self.blocks.is_empty()
     }
@@ -227,6 +271,12 @@ impl Encoder {
     pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize) -> Option<Vec<u8>> {
         self.expire(pn, now, mtu);
         let b = self.blocks.values_mut().find(|b| b.due > 0)?;
+        if (b.longest + REPAIR_ROOM > mtu
+            || self.policy.drops != 0 && b.longest + REPAIR_ROOM >= self.policy.drops)
+            && b.halve()
+        {
+            self.stats.halved += 1;
+        }
         self.stats.repairs += 1;
         if b.cut == 1 {
             self.stats.whole_repairs += 1;
@@ -341,6 +391,49 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_whole_repair_does_not_erase_new_half_repairs() {
+        for reason in 0..3 {
+            let mut e = Encoder::default();
+            e.policy.compact = true;
+            e.policy.loss.remember(0.03);
+            e.policy.passed = 1400;
+            let now = Instant::now();
+            let mut source = vec![1; 1234];
+            e.member(1, &mut source, now, 1400, true);
+            e.probe(1400);
+            let mut old = vec![2, 1];
+            old.extend(e.parity(2, now, 1400).unwrap());
+            let Item::Repair(previous) = wire::parse(&old).unwrap().items.remove(0) else {
+                panic!()
+            };
+            assert!(previous.whole);
+            let mut s = Stripe::default();
+            match reason {
+                0 => e.shrink(900),
+                1 => e.policy.drops = 1230,
+                _ => e.halve_first(),
+            }
+            e.probe(1400);
+            for pn in 3..=4 {
+                let mut p = vec![pn, pn - 1];
+                p.extend(
+                    e.parity(u64::from(pn), now, if reason == 0 { 900 } else { 1400 })
+                        .unwrap(),
+                );
+                assert!(p.len() <= 900);
+                let Item::Repair(r) = wire::parse(&p).unwrap().items.remove(0) else {
+                    panic!()
+                };
+                assert!(!r.whole);
+                s.repair(&r).unwrap();
+                s.repair(&previous).unwrap();
+            }
+            assert_eq!(s.rebuild().unwrap(), vec![source]);
+            assert_eq!(e.stats.halved, 1);
+        }
+    }
 
     #[test]
     fn wide_stripe_and_two_cuts() {

@@ -67,6 +67,32 @@ pub(crate) fn carries(packet: &[u8]) -> bool {
     }
 }
 
+/// Reframe only an unsent STREAM. Packet numbers, ACK state and the
+/// contents of closed stripes remain unchanged. FIN follows the suffix.
+pub(super) fn split_stream(frame: &[u8], n: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut r = Reader(frame);
+    if r.byte().ok()? != 1 {
+        return None;
+    }
+    let flags = r.byte().ok()?;
+    let id = r.number().ok()?;
+    let off = r.number().ok()?;
+    let data = r.sized().ok()?;
+    if !r.0.is_empty() || data.len() <= n {
+        return None;
+    }
+    let part = |flags, offset, bytes: &[u8]| {
+        let mut out = vec![1, flags];
+        numbers(&mut out, &[id, offset, bytes.len() as u64]);
+        out.extend(bytes);
+        out
+    };
+    Some((
+        part(0, off, &data[..n]),
+        part(flags, off + n as u64, &data[n..]),
+    ))
+}
+
 pub(super) enum Item<'a> {
     Frequency(u64, u64, u64),
     Datagram(u64, &'a [u8]),

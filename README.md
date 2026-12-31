@@ -149,8 +149,14 @@ across handshakes. Pass a stable service identity on the initiator and
 the authenticated user identity on the responder. The host negotiates a
 fresh session, waits for the authenticated move notification on the
 responder, then calls `replace`. A peer address or stream token alone
-cannot identify a user. A replacement must have room for the current
-stream packet size and support the same datagram mode.
+cannot identify a user. A replacement must support the same datagram mode.
+The connection follows the session's measured payload limit, subject to
+any explicit `set_packet_limit` cap. `packet_limit()` reports the current
+budget. A narrower path splits queued bytes without charging flow credit
+again. Already numbered packets keep their stripe membership and can be
+recovered with two shorter symbols. Replacement fails before switching
+if the new path cannot carry even those repairs. An oversized queued
+in-band datagram is dropped and counted by `coding_stats()`.
 
 Keep receiving on previous sockets while `accepts` is true. Call `flush`
 on the current socket and schedule `next_send` even when no application

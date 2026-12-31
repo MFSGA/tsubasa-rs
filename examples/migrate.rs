@@ -197,6 +197,8 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
         .map(|_| active.connection().open("echo.test:7"))
         .collect::<R<Vec<_>>>()?;
     let mut at = Vec::new();
+    let mut last_reply = None;
+    let mut longest_gap = Duration::ZERO;
     let mut switch: Option<thread::JoinHandle<R<(UdpSocket, Session)>>> = None;
     let mut buf = [0; 4096];
     while start.elapsed() < Duration::from_secs(50) {
@@ -230,6 +232,12 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
             match e {
                 Event::Data { id, bytes } => {
                     let j = ids.iter().position(|&v| id == v).ok_or("unknown stream")?;
+                    let now = Instant::now();
+                    if !bytes.is_empty()
+                        && let Some(prev) = last_reply.replace(now)
+                    {
+                        longest_gap = longest_gap.max(now.duration_since(prev));
+                    }
                     let end = reads[j] + bytes.len();
                     if end > SIZE
                         || !bytes
@@ -277,10 +285,11 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
         }
         if finished.iter().all(|v| *v) && switch.is_none() && at.len() == 2 {
             println!(
-                "migrated {N} {got} {} {} {}",
+                "migrated {N} {got} {} {} {} {}",
                 at[0],
                 at[1],
-                start.elapsed().as_micros()
+                start.elapsed().as_micros(),
+                longest_gap.as_micros()
             );
             return Ok(());
         }

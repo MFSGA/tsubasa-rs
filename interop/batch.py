@@ -65,6 +65,23 @@ def summarize(root):
                     check(item["echo_bytes"] == "8388608" and item["sids"] == item["ports"] == "3"
                           and item["flows"] == "16", item)
                 row.append(median(float(item["echo_mbps"]) for item in subset))
+    if (root / "pressure.csv").exists():
+        with (root / "pressure.csv").open() as f:
+            pressure = list(csv.DictReader(f))
+        check(len(pressure) == 36, "incomplete migration pressure set")
+        for row in rows:
+            for case, counter in [("late", "late"), ("cutover", "retired"), ("smaller", "mtu")]:
+                subset = [r for r in pressure if [r["client"], r["server"]] == row[:2]
+                          and r["case"] == case]
+                check(sorted(r["run"] for r in subset) == ["1", "2", "3"], subset)
+                for item in subset:
+                    check(item["echo_bytes"] == "8388608" and item["sids"] == item["ports"] == "3"
+                          and item["flows"] == "16" and float(item["max_read_gap_ms"]) > 0
+                          and min(int(item["dropped_" + d]) for d in ("up", "down")) > 0
+                          and sum(int(item[counter + "_" + d]) for d in ("up", "down")) > 0
+                          and min(int(item[d + str(i)]) for d in ("up", "down")
+                                  for i in range(3)) >= 16, item)
+                row.append(median(float(item["echo_mbps"]) for item in subset))
     if (root / "lanes.csv").exists():
         with (root / "lanes.csv").open() as f:
             lanes = list(csv.DictReader(f))
@@ -119,6 +136,8 @@ def summarize(root):
         columns = "client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
         if (root / "migration.csv").exists():
             columns += " migration_mbps migration_loss_mbps"
+        if (root / "pressure.csv").exists():
+            columns += " late_mbps cutover_mbps smaller_mbps"
         if (root / "lanes.csv").exists():
             columns += " dual_mbps dual_skew_mbps dual_cut_mbps"
         if (root / "discovery.csv").exists():

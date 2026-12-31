@@ -43,8 +43,10 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   packets and shorter tails. With delivery estimates it applies byte-window
   pacing and feedback timers. [Same-peer session replacement](interop/results/align/README.md#migration-fixture)
   preserves stream state under load with a two-second receive grace period
-  for up to eight previous sessions. Replacement with a smaller packet
-  limit is rejected. Multipath Streams have independent repair groups,
+  for up to eight previous sessions. A smaller replacement can carry
+  queued data and half-size repairs. It still needs room for a repair of
+  each outstanding stripe. If a live path shrinks below that size, large
+  losses may remain unrecoverable. Multipath Streams have independent repair groups,
   pacing and reorder feedback. Learned burst speeds and long-running tests
   on physically distinct networks still need work.
   The embedding application must implement target policy and connections.

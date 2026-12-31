@@ -144,6 +144,16 @@ finding stalls and regressions. They do not characterize a physical link.
   Rust → Go chose the lower-delay path for the majority of traffic in
   five uploads and eight downloads. Rust → Rust did so in all ten. Go →
   Rust clean short throughput was 115.794 Mbit/s vs 170.196 for Go → Go.
+- [Narrower sessions](shrinking/summary.csv) first hit a Rust → Go
+  replacement error after [nine complete trials](shrinking/before.csv).
+  Both successors rejected packets above 948 bytes. With lazy splitting
+  and a change from whole to half repairs, all [36 pressure trials](shrinking/pressure.csv)
+  passed. Smaller discarded 5,169 oversize packets and delivered replies
+  at 94.226, 157.111, 89.698 and 107.889 Mbit/s. Late delivered 11,626
+  large packets from retired paths. Cutover discarded 9,938 packets and
+  the median of the longest application gaps was 19.237, 123.152, 36.065
+  and 211.530 ms. Rust clients can stall longer after a hard cut even
+  when the relay is already seeing replies on the successor.
 
 ## Migration fixture
 
@@ -156,6 +166,22 @@ The Rust application uses StreamPeer. Each switch starts a new session to
 the same service. The proxy checks three distinct client ports and session
 IDs, each carrying at least 16 large packets in each direction. It drops
 every 512th packet of 800 bytes or more per direction in the loss case.
-Gap columns measure time at the proxy from the last large reply of one
+Columns `gap1_ms` and `gap2_ms` measure time at the proxy from the last large reply of one
 session to the first of its successor, counting overlap as zero. These
 measurements do not include any later application delivery delays.
+
+From the shrinking batch, `max_read_gap_ms` is the largest time between
+two nonempty reads at the client across all 16 flows, for the entire
+transfer. It excludes the initial wait and the time to final EOF. Go
+times Read returns and Rust times Data events. Neither measurement is
+a per-flow latency bound.
+
+`python3 interop/pressure.py out.csv` keeps these checks and starts
+measuring on the first upload of at least 600 bytes on each new port.
+Handshake packets pass directly. Subsequent traffic is queued for 8, 4
+and 2 ms per direction on the first, second and third data paths. Every
+256th packet of at least 600 bytes per direction is dropped unless already
+rejected for size. The late case delivers delayed packets from retired
+paths. Cutover discards them. Smaller delivers them while rejecting
+packets above 948 bytes on both replacement paths. Three runs per pair
+and scenario verify 288 MiB of replies over 72 session changes.

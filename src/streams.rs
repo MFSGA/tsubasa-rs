@@ -25,6 +25,9 @@ const WINDOW: u64 = 8 << 20;
 const CONNECTION: u64 = 32 << 20;
 const MAX_STREAMS: usize = 256;
 const MAX_PACKETS: usize = 4096;
+// Allow a 508-byte ceiling with a 393..=536 exclusion. Even the
+// longest OPEN, frequency request and membership marker fit together.
+const MIN_PACKET: usize = 320;
 const RECEIVE_SPAN: u64 = 1 << 18;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,6 +96,10 @@ pub struct CodingStats {
     pub largest_group: usize,
     pub repairs: u64,
     pub whole_repairs: u64,
+    /// Closed stripes whose repairs switched to halves after a size change or timeout.
+    pub halved: u64,
+    /// Queued in-band datagrams that no longer fit the current path.
+    pub oversized_datagrams: u64,
 }
 
 struct Sent {
@@ -136,6 +143,7 @@ pub struct Connection {
     announced: u64,
     closed: bool,
     mtu: usize,
+    packet_cap: usize,
     rto: Duration,
     request_seq: u64,
     requested_delay: u64,
@@ -177,6 +185,7 @@ impl Connection {
             announced: 0,
             closed: false,
             mtu: 1100,
+            packet_cap: 2048,
             rto: Duration::from_millis(60),
             request_seq: 0,
             requested_delay: 0,
@@ -188,9 +197,28 @@ impl Connection {
         self.token
     }
     pub(crate) fn check_move(&self, limit: usize) -> R<()> {
-        if self.closed || limit < self.mtu {
-            return Err("closed stream connection or smaller replacement MTU".into());
+        let n = self.packet_cap.min(limit);
+        if self.closed || n < MIN_PACKET || !self.encoder.repairable(n) {
+            return Err(
+                "closed stream connection or replacement cannot carry outstanding repairs".into(),
+            );
         }
+        Ok(())
+    }
+    /// Current maximum packet length inside a STREAM frame. Sessions
+    /// adjust it as delivery reports refine the path ceiling.
+    pub fn packet_limit(&self) -> usize {
+        self.mtu
+    }
+    pub(crate) fn follow_limit(&mut self, limit: usize) -> R<()> {
+        let n = self.packet_cap.min(limit);
+        if n < MIN_PACKET {
+            return Err("no room for a stream packet".into());
+        }
+        if n < self.mtu {
+            self.encoder.shrink(n);
+        }
+        self.mtu = n;
         Ok(())
     }
     pub(crate) fn moved(&mut self, now: Instant) {
@@ -243,13 +271,14 @@ impl Connection {
     }
     /// Set before writing. Includes stream packet overhead inside the STREAM frame.
     pub fn set_packet_limit(&mut self, n: usize) -> R<()> {
-        if !(384..=2048).contains(&n)
+        if !(MIN_PACKET..=2048).contains(&n)
             || self.encoder.active()
             || !self.sent.is_empty()
             || !self.pending.is_empty()
         {
             return Err("invalid packet limit or outstanding writes".into());
         }
+        self.packet_cap = n;
         self.mtu = n;
         Ok(())
     }
@@ -811,6 +840,9 @@ impl Connection {
             let b = self.clock.budget.unwrap();
             self.clock.probes = (self.clock.probes + 1).min(6);
             self.clock.repeat = Some(now + b.probe_timeout() * (1 << self.clock.probes));
+            if self.clock.probes >= 2 {
+                self.encoder.halve_first();
+            }
             self.encoder.probe(self.mtu);
             if !self.encoder.owed() {
                 self.pn += 1;
@@ -827,6 +859,13 @@ impl Connection {
                     sent.at = now;
                     sent.tries = sent.tries.saturating_add(1);
                     self.announced = 0;
+                    if sent.packet.len() > self.mtu {
+                        // The original number is already a stripe member.
+                        // Send its smaller repair symbols instead of a new
+                        // packet number carrying a duplicate byte range.
+                        self.encoder.probe(self.mtu);
+                        break;
+                    }
                     return Some(sent.packet.clone());
                 }
             }

@@ -133,7 +133,7 @@ impl<K: Eq> StreamPeer<K> {
             return Err("missing Streams capability".into());
         }
         let mut connection = Connection::new(token, session.initiator);
-        connection.set_packet_limit(session.stream_payload_limit().min(1100))?;
+        connection.follow_limit(session.stream_payload_limit())?;
         session.enable_cc();
         session.update_stream(&mut connection)?;
         Ok(Self {
@@ -204,6 +204,7 @@ impl<K: Eq> StreamPeer<K> {
             first.pacer.as_mut().unwrap().resume(best);
             first.stream_loss.remember(best.observed);
         }
+        self.connection.follow_limit(next.stream_payload_limit())?;
         self.connection.moved(now);
         let retired = std::mem::replace(&mut self.live, next);
         self.retired.push_back((now + GRACE, retired));
@@ -356,12 +357,47 @@ mod tests {
         let (next, other) = pair();
         assert!(c.replace(&"two", next, Instant::now()).is_err());
         assert!(s.replace(&"one", other, Instant::now()).is_err());
+        let id = c.connection().open("wide").unwrap();
+        c.connection().write(id, &[1; 2000]).unwrap();
+        let t = Instant::now();
+        while c.connection().poll_transmit(t).is_some() {}
         let (mut too_small, _) = pair();
         too_small.configure_link(508, false).unwrap();
         assert!(c.replace(&"one", too_small, Instant::now()).is_err());
         assert_eq!(old, c.session().id());
         assert_eq!(old, s.session().id());
         c.connection().open("target").unwrap();
+        let (mut narrower, _) = pair();
+        narrower.configure_link(948, false).unwrap();
+        let room = narrower.stream_payload_limit();
+        c.replace(&"one", narrower, Instant::now()).unwrap();
+        assert_eq!(c.connection().packet_limit(), room);
+    }
+
+    #[test]
+    fn idle_peer_can_follow_a_smaller_usable_profile() {
+        let (a, _) = pair();
+        let mut c = StreamPeer::new((), a, 7).unwrap();
+        let (mut next, _) = pair();
+        next.configure_profile(
+            Sizes {
+                low: 393,
+                high: 536,
+                largest: 508,
+            },
+            false,
+        )
+        .unwrap();
+        let room = next.stream_payload_limit();
+        assert!(room < 384);
+        c.replace(&(), next, Instant::now()).unwrap();
+        let conn = c.connection();
+        assert_eq!(conn.packet_limit(), room);
+        conn.open(&"x".repeat(255)).unwrap();
+        let now = Instant::now();
+        while let Some(p) = conn.poll_transmit(now) {
+            assert!(p.len() <= room);
+        }
     }
 
     #[test]

@@ -285,7 +285,21 @@ impl Connection {
             }
             self.scheduled.remove(index);
             let queue = self.pending.get_mut(&id)?;
-            let frame = queue.pop_front()?;
+            let mut frame = queue.pop_front()?;
+            if frame.len() + 70 > self.mtu
+                && let Some((prefix, rest)) = wire::split_stream(&frame, self.mtu - 96)
+            {
+                // Split lazily as the queue drains. A smaller MTU cannot
+                // multiply all queued frames or consume new stream credit.
+                let extra = prefix.len() + rest.len() - frame.len();
+                self.queued += extra;
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.waiting_bytes += extra;
+                }
+                self.frames += 1;
+                queue.push_front(rest);
+                frame = prefix;
+            }
             if queue.is_empty() {
                 self.pending.remove(&id);
             } else {
@@ -303,6 +317,10 @@ impl Connection {
                 s.lately = s.lately.saturating_add(frame.len() as u64);
             }
             let datagram = frame[0] == 10;
+            if datagram && frame.len() + 12 > self.mtu {
+                self.encoder.stats.oversized_datagrams += 1;
+                continue;
+            }
             packed.extend(frame);
             controls += 1;
             if datagram || self.clock.budget.is_none() || controls >= 64 {
@@ -326,6 +344,81 @@ mod tests {
             variation: Duration::from_millis(1),
             probing_rtt: false,
         }
+    }
+
+    #[test]
+    fn smaller_session_preserves_numbered_data_credit_and_unsent_bytes() {
+        for budget in [true, false] {
+            let mut c = Connection::new(1, true);
+            let mut peer = Connection::new(1, false);
+            let start = Instant::now();
+            if budget {
+                c.set_send_budget(example()).unwrap();
+            }
+            let id = c.open("echo").unwrap();
+            let buf: Vec<_> = (0..16000).map(|n| (n * 7 % 251) as u8).collect();
+            assert_eq!(c.write(id, &buf).unwrap(), buf.len());
+            c.finish(id).unwrap();
+            while c.poll_transmit(start).unwrap().len() < 800 {}
+            assert!(c.queued > 0 && !c.sent.is_empty());
+            let written = c.written;
+            c.check_move(700).unwrap();
+            c.follow_limit(700).unwrap();
+            c.moved(start);
+            if budget {
+                c.set_send_budget(example()).unwrap();
+            }
+            let mut received = Vec::new();
+            let mut finished = 0;
+            for n in 1..=200 {
+                let t = start + Duration::from_millis(n);
+                while let Some(p) = c.poll_transmit(t) {
+                    assert!(p.len() <= 700);
+                    peer.receive_at(&p, t).unwrap();
+                }
+                while let Some(p) = peer.poll_transmit(t) {
+                    c.receive_at(&p, t).unwrap();
+                }
+                while let Some(e) = peer.poll_event() {
+                    match e {
+                        Event::Data { bytes, .. } => received.extend(bytes),
+                        Event::Finished { .. } => finished += 1,
+                        Event::Opened { .. } => (),
+                        e => panic!("{e:?}"),
+                    }
+                }
+            }
+            assert_eq!(received, buf);
+            assert_eq!(finished, 1);
+            assert!(peer.rebuilt_packets() >= 1);
+            assert_eq!(c.written, written);
+            assert_eq!(
+                (c.queued, c.frames, c.streams[&id].waiting_bytes),
+                (0, 0, 0)
+            );
+            assert!(c.sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn shrink_discards_only_incompatible_inline_datagrams() {
+        let mut c = Connection::new(1, true);
+        let id = c.open_udp("echo").unwrap();
+        c.send_datagram(id, &[42; 900]).unwrap();
+        c.send_datagram(id, b"ok").unwrap();
+        c.follow_limit(640).unwrap();
+        let mut found = vec![];
+        while let Some(p) = c.poll_transmit(Instant::now()) {
+            assert!(p.len() <= 640);
+            for item in wire::parse(&p).unwrap().items {
+                if let Item::Datagram(_, data) = item {
+                    found.push(data.to_vec());
+                }
+            }
+        }
+        assert_eq!(found, vec![b"ok"]);
+        assert_eq!(c.coding_stats().oversized_datagrams, 1);
+        assert_eq!((c.queued, c.frames), (0, 0));
     }
 
     #[test]

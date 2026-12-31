@@ -59,6 +59,7 @@ impl Session {
     /// Refresh delivery estimates on the steady path. Use flush_stream for
     /// path-aware scheduling when multiple sockets are available.
     pub fn update_stream(&mut self, conn: &mut crate::streams::Connection) -> R<()> {
+        conn.follow_limit(self.stream_payload_limit())?;
         let id = self.routes.steady();
         let mut policy = self.policy(id);
         let overhead = self.overhead() + 7;
@@ -92,6 +93,7 @@ impl Session {
             }
             return Ok(count);
         }
+        conn.follow_limit(self.stream_payload_limit())?;
         let now = Instant::now();
         let waiting = conn.backlog();
         let (ids, limit) = self.routes.stream_paths(now, waiting > 0);
