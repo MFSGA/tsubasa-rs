@@ -81,6 +81,21 @@ def summarize(root):
                         check(min(int(item[v]) for v in ("after_up","after_down")) >= 512
                               and int(item["lost_up"])+int(item["lost_down"]) > 0, item)
                 row.append(median(float(item["echo_mbps"]) for item in subset))
+    if (root / "discovery.csv").exists():
+        with (root / "discovery.csv").open() as f:
+            discovery = list(csv.DictReader(f))
+        check(len(discovery) == 8, "missing length discovery trial")
+        for row in rows:
+            for case in ("band", "combined"):
+                result = [a for a in discovery if [a["client"], a["server"]] == row[:2]
+                          and a["case"] == case]
+                check(len(result) == 1, result)
+                a = result[0]
+                check(a["verified"] == "51" and a["verify_bytes"] == "65745"
+                      and a["verify_drops"] == "0" and int(a["initial_drops"]) > 0
+                      and min(int(a["padded_up"]), int(a["padded_down"])) >= 12
+                      and int(a["max_down"]) == (1273 if case == "combined" else 1452), a)
+                row.append(float(a["detect_s"]))
     with (root / "udp.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow("client server run ping_echoes bulk_echoes p50_ms p95_ms bulk_mbps".split())
@@ -92,6 +107,8 @@ def summarize(root):
             columns += " migration_mbps migration_loss_mbps"
         if (root / "lanes.csv").exists():
             columns += " dual_mbps dual_skew_mbps dual_cut_mbps"
+        if (root / "discovery.csv").exists():
+            columns += " band_s combined_s"
         w.writerow(columns.split())
         w.writerows(rows)
     for row in rows:

@@ -51,9 +51,9 @@ impl Session {
             mss,
             limited: false,
             background: path.pacer.as_ref().and_then(|p| p.random_loss()),
-            passed: path.passed.saturating_sub(overhead),
+            passed: path.lengths.passed.saturating_sub(overhead),
+            drops: path.lengths.drops.saturating_sub(overhead),
             compact: self.tx.short,
-            ..Default::default()
         }
     }
     /// Refresh delivery estimates on the steady path. Use flush_stream for
@@ -183,10 +183,18 @@ impl Session {
         token: u32,
         data: &[u8],
     ) -> R<()> {
-        let shape = self.shape();
+        let mut shape = self.shape();
         let short = self.tx.short
             && self.streams.heard.iter().find(|&&n| n as u8 == token as u8) == Some(&token);
-        let header = shape.header(data.len(), short.then_some(2));
+        // A packet may already be coded into a stripe before the latest
+        // path estimate arrived. It can never exceed the configured cap.
+        let mut header = shape.header(data.len(), short.then_some(2));
+        if header.is_none() {
+            shape = self
+                .link
+                .shape(usize::from(self.link.limit()), self.overhead());
+            header = shape.header(data.len(), short.then_some(2));
+        }
         if !self.streams_available() || data.is_empty() || header.is_none() {
             return Err("stream not negotiated or exceeds wire limit".into());
         }

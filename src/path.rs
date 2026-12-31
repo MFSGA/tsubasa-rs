@@ -1,10 +1,20 @@
 //! Per-path timing from authenticated Wire v2 reports.
 mod direction;
+mod lengths;
+pub(crate) use lengths::Signal;
+use lengths::{Interval, Lengths};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
+struct Report {
+    counter: u64,
+    packets: u64,
+    bytes: u64,
+    told: Instant,
+}
 #[derive(Default)]
 pub(crate) struct Path {
     sent: VecDeque<(u64, Instant, crate::pacing::Tag, usize)>,
@@ -19,8 +29,10 @@ pub(crate) struct Path {
     pub measured_packets: u64,
     pub direction: direction::Direction,
     pub stream_loss: crate::streams::policy::Loss,
-    pub passed: usize,
-    previous: Option<(u64, u64)>,
+    pub lengths: Box<Lengths>,
+    pub ceiling: Option<usize>,
+    previous: Option<Report>,
+    late: u64,
     pub last_answer: Option<Instant>,
 }
 impl Path {
@@ -70,20 +82,55 @@ impl Path {
             .unwrap_or_default();
         self.sent.push_back((counter, now, tag, wire.len()));
     }
-    pub fn report(&mut self, v: &[u8], now: Instant, epoch: Instant) {
-        if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
-            return;
+    fn interval(&mut self, last: Report, report: Report, index: usize) -> (Signal, f64) {
+        let n = report.counter - last.counter;
+        let received = report.packets - last.packets;
+        let mut span = Interval::default();
+        let mut above = 0;
+        // Only walk recorded packets. A jump in the remote counter does
+        // not allocate or synthesize a run of missing lengths.
+        let start = self.sent.partition_point(|p| p.0 <= last.counter);
+        let early = last.told + self.variance;
+        for &(_, at, _, size) in self.sent.range(start..=index) {
+            span.add(size, at <= early);
+            if self.ceiling.is_some_and(|limit| size > limit) {
+                above += 1;
+            }
         }
-        let counter = u64::from_be_bytes(v[1..9].try_into().unwrap());
+        let signal =
+            self.lengths
+                .classify(&span, n, received, report.bytes - last.bytes, self.late);
+        let got = self.late.saturating_add(received);
+        self.late = got.saturating_sub(n);
+        // Deliberately over-sized probes are evidence about the MTU,
+        // not congestion or a need for extra repair packets.
+        let counted = n - above.min(n.saturating_sub(got));
+        let missing = counted.saturating_sub(got);
+        self.measured_packets = self.measured_packets.saturating_add(counted);
+        if counted == 0 {
+            return (signal, 0.);
+        }
+        self.stream_loss.sample(counted as usize, missing as usize);
+        self.samples = (self.samples + counted as f64).min(512.);
+        let share = missing as f64 / counted as f64;
+        let weight = 1. - (-(counted as f64 / 128.)).exp();
+        self.loss += (share - self.loss) * weight;
+        (signal, share)
+    }
+    pub fn report(&mut self, v: &[u8], now: Instant, epoch: Instant) -> Signal {
+        if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
+            return Signal::default();
+        }
+        let field = |i| u64::from_be_bytes(v[i..i + 8].try_into().unwrap());
+        let counter = field(1);
         let hold = u32::from_be_bytes(v[33..37].try_into().unwrap());
         if hold == u32::MAX {
-            return;
+            return Signal::default();
         }
-        let Some(index) = self.sent.iter().position(|(id, ..)| *id == counter) else {
-            return;
+        let Ok(index) = self.sent.binary_search_by_key(&counter, |entry| entry.0) else {
+            return Signal::default();
         };
-        let (_, at, tag, size) = self.sent.remove(index).unwrap();
-        self.passed = self.passed.max(size);
+        let (_, at, tag, size) = self.sent[index];
         let receive = u64::from_be_bytes(v[25..33].try_into().unwrap());
         let difference = i128::from(receive) * 1000 - at.duration_since(epoch).as_nanos() as i128;
         self.direction.sample(
@@ -93,29 +140,10 @@ impl Path {
             difference.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
         );
         self.last_answer = Some(now);
-        let packets = u64::from_be_bytes(v[9..17].try_into().unwrap());
-        if let Some((prior, got)) = self.previous
-            && counter > prior
-            && packets >= got
-        {
-            let span = counter - prior;
-            self.measured_packets = self.measured_packets.saturating_add(span);
-            let missing = span.saturating_sub(packets - got);
-            self.stream_loss.sample(span as usize, missing as usize);
-            self.samples = (self.samples + span as f64).min(512.);
-            let weight = 1. - (-((span as f64) / 128.)).exp();
-            self.loss += (missing as f64 / span as f64 - self.loss) * weight;
-        }
-        if self.previous.is_none_or(|(p, _)| counter > p) {
-            self.previous = Some((counter, packets));
-        }
         let sample = now
             .duration_since(at)
             .saturating_sub(Duration::from_micros(hold.into()))
             .max(Duration::from_micros(1));
-        if let Some(pacer) = &mut self.pacer {
-            pacer.report(tag, v, at, now, sample);
-        }
         if self.srtt.is_zero() {
             self.srtt = sample;
             self.minimum = sample;
@@ -125,6 +153,30 @@ impl Path {
             self.variance = (self.variance * 3 + self.srtt.abs_diff(sample)) / 4;
             self.srtt = (self.srtt * 7 + sample) / 8;
         }
+        let mut signal = Signal::default();
+        let mut share = None;
+        let mark = Report {
+            counter,
+            packets: field(9),
+            bytes: field(17),
+            told: at + Duration::from_micros(hold.into()),
+        };
+        if let Some(last) = self.previous {
+            if counter > last.counter && mark.packets >= last.packets && mark.bytes >= last.bytes {
+                let (s, fraction) = self.interval(last, mark, index);
+                signal = s;
+                share = Some(fraction);
+                self.previous = Some(mark);
+            }
+        } else {
+            self.previous = Some(mark);
+        }
+        self.sent.remove(index);
+        signal.delivered = size;
+        if let Some(pacer) = &mut self.pacer {
+            pacer.report(tag, v, at, now, sample, share);
+        }
+        signal
     }
 }
 
@@ -181,4 +233,46 @@ fn stream_flight_trace() {
             .map_or(0, |at| at.duration_since(start).as_micros());
         println!("flight {i} {bytes} {since}");
     }
+}
+
+#[test]
+fn known_oversize_loss_and_extra_deliveries_are_not_congestion() {
+    let mut p = Path {
+        ceiling: Some(1100),
+        ..Default::default()
+    };
+    let at = Instant::now();
+    let mut count = 0_u64;
+    let mut bytes = 0_u64;
+    let mut send = |p: &mut Path, counter: u64, size: usize, got: u64, delivered: u64| {
+        let sent = at + Duration::from_millis(counter * 10);
+        p.sent.push_back((counter, sent, Default::default(), size));
+        if got > 0 {
+            let mut ack = [0; 37];
+            count += got;
+            bytes += delivered;
+            for (k, value) in [counter, count, bytes, 10000 * counter + 1000]
+                .iter()
+                .enumerate()
+            {
+                ack[1 + k * 8..9 + k * 8].copy_from_slice(&value.to_be_bytes());
+            }
+            p.report(&ack, sent + Duration::from_millis(2), at);
+        }
+    };
+    send(&mut p, 1, 64, 1, 64);
+    send(&mut p, 2, 1400, 0, 0);
+    send(&mut p, 3, 1000, 1, 1000);
+    assert_eq!(p.measured_packets, 1);
+    assert_eq!(p.stream_loss.share, 0.);
+    send(&mut p, 4, 1100, 2, 2500);
+    assert_eq!(p.late, 1);
+    assert_eq!(p.lengths.passed, 1400);
+    send(&mut p, 5, 1000, 0, 0);
+    send(&mut p, 6, 1000, 1, 1000);
+    assert_eq!(p.late, 0);
+    assert_eq!(p.stream_loss.share, 0.);
+    send(&mut p, 7, 1000, 0, 0);
+    send(&mut p, 8, 1000, 1, 1000);
+    assert!(p.stream_loss.share > 0.);
 }

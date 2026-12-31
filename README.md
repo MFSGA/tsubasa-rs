@@ -16,8 +16,10 @@ v314.03 already advertises this capability. Use `-hybrid` instead of
 for sliding repairs when negotiated. Add `-paths 2` on the client
 to open two UDP paths in one session. Short headers, compact feedback and
 compact data frames are negotiated. The hybrid client remembers paths where
-thirds can be used for a later handshake. The client calibrates by default.
-Use `-calibrate=false` to disable the periodic survey or `-mtu N` on either
+thirds can be used for a later handshake. The client enables automatic
+calibration by default. Short-header sessions watch delivery reports for
+missing length ranges. A healthy path needs no initial sweep. Use
+`-calibrate=false` to disable the reverse survey or `-mtu N` on either
 end for a UDP payload ceiling of 508–2048 bytes (default 1452). Reactive
 size probes can still run after apparent loss of large packets.
 For a manual interval use `-window 421-564` on both commands with
@@ -26,7 +28,14 @@ The library takes UDP payload lengths, here 393–536. `Session::configure_profi
 and the blocking adapters' `run_with_window` apply this setting. When a size
 in that interval would be sent, a length-bearing frame can be padded to
 537 bytes. A window extending through the ceiling lowers the usable limit.
-`Session::next_send` includes pending reverse probes and declarations.
+`Session::next_send` includes outgoing and reverse probes, retries and
+declarations. For a reverse survey on demand, enable calibration in
+`Session::configure_link` or `configure_profile`, then call
+`Session::request_calibration`. Continue driving `flush` on its deadlines.
+Inspect the per-path `passed`, `drops` and `max_wire` fields in
+`Session::paths` separately from the negotiated `wire_limit()`. A tentative
+ceiling on a spare path does not restrict the active paths. A replacement
+starts with the old path's smaller ceiling and rechecks it.
 
 See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.

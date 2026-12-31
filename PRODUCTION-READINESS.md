@@ -32,7 +32,11 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   size survey uses control probes, confirmation based on observed losses,
   distinct band and MTU searches and retries after silence. It matched 60
   synthetic reference surveys. Packet sizing matched 45,090 plans. The
-  outgoing bitmap search and triggers still differ from Go.
+  sender matched 6,144 length classifications and 1,280 bitmap updates
+  against Go. A missing band can remain undetected if report intervals
+  do not distinguish it from ordinary losses. Automatic triggering depends
+  on the traffic and report schedule. The Rust sender also has a timeout
+  for a path on which long requests receive no reply.
 - Hybrid Streams support byte delivery, half-close, reset, credit updates,
   stripe repairs, gap feedback and retry timers. UDP flows support in-band
   and separate packets. The Rust sender uses groups of 64 to 256

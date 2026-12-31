@@ -12,6 +12,8 @@ pub struct Sizes {
     pub high: u16,
     pub largest: u16,
 }
+mod reach;
+pub(super) use reach::Reach;
 mod shape;
 mod survey;
 use survey::Survey;
@@ -34,6 +36,7 @@ pub(super) struct Link {
     version: u16,
     next: Option<Instant>,
     enabled: bool,
+    watched: bool,
     ready: Option<Instant>,
     retry: Duration,
     quiet: Duration,
@@ -156,11 +159,7 @@ impl Link {
                 if self.replies.len() >= 96 {
                     return;
                 }
-                let mut probe = vec![5];
-                probe.extend(round.to_be_bytes());
-                probe.extend(n.to_be_bytes());
-                probe.resize(n as usize - overhead, 0);
-                self.replies.push((id, probe));
+                self.replies.push((id, reach::probe(round, n, overhead)));
             }
         }
     }
@@ -189,7 +188,7 @@ impl Link {
                     if !found {
                         self.quiet = (2 * self.quiet).min(PERIOD);
                     }
-                    self.next = Some(now + interval());
+                    self.next = (found || !self.watched).then(|| now + interval());
                 }
                 Err(_) => {
                     self.survey = None;
@@ -222,13 +221,69 @@ impl Link {
     }
 }
 impl Session {
-    pub fn wire_limit(&self) -> usize {
-        let max = self
-            .routes
+    fn outbound_max(&self) -> u16 {
+        self.routes
             .entries
             .iter()
-            .fold(self.link.limit(), |n, r| n.min(r.reach.limit()));
-        self.link.shape(usize::from(max), self.overhead()).limit
+            .filter(|r| r.open && r.active)
+            .fold(self.link.limit(), |n, r| n.min(r.reach.limit()))
+    }
+    pub fn wire_limit(&self) -> usize {
+        self.link
+            .shape(self.outbound_max() as usize, self.overhead())
+            .limit
+    }
+    pub(super) fn measure_report(&mut self, v: &[u8], now: Instant) {
+        if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
+            return;
+        }
+        let id = v[0] as usize;
+        if id >= self.routes.entries.len() || !self.routes.entries[id].open {
+            return;
+        }
+        let signal = self.routes.report(id, v, now);
+        let limits = reach::Limits {
+            current: self.outbound_max(),
+            longest: self.link.limit(),
+            probed: self.caps & PROBED != 0,
+        };
+        let r = &mut self.routes.entries[id];
+        let gap = signal.vanished > 0 && signal.vanished != r.path.lengths.drops;
+        let found = r.reach.report(v, now, &mut r.path, signal, limits);
+        if found || gap {
+            if self.initiator {
+                self.link.look(now);
+            } else if self.link.replies.len() <= 93 {
+                let overhead = self.overhead();
+                for _ in 0..3 {
+                    self.link.replies.push((
+                        id,
+                        reach::probe(0, 100 + (OsRng.next_u32() % 100) as u16, overhead),
+                    ));
+                }
+            }
+        }
+    }
+    pub(super) fn inherit_reach(&mut self, old: &Self, now: Instant) {
+        if self.caps & PROBED == 0 {
+            return;
+        }
+        let max = self.link.limit();
+        for (new, prior) in self.routes.entries.iter_mut().zip(&old.routes.entries) {
+            new.reach.inherit(&prior.reach, max, now);
+        }
+    }
+    pub(super) fn reach_deadline(&self) -> Option<Instant> {
+        if self.caps & PROBED == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        self.routes
+            .entries
+            .iter()
+            .filter(|r| r.open && r.active && (self.routes.entries.len() == 1 || !r.silent(now)))
+            .filter_map(|r| r.reach.deadline())
+            .min()
     }
     /// Last size profile requested by the peer for data sent to it.
     pub fn requested_sizes(&self) -> Option<Sizes> {
@@ -249,6 +304,8 @@ impl Session {
         )
     }
     /// Start with an inclusive UDP payload interval and ceiling locally.
+    /// Short-header peers watch delivery counts instead of surveying
+    /// healthy links on startup. Explicit requests still start a survey.
     /// Successful surveys apply the result locally and ask the peer to
     /// use it as well. A zero ceiling selects 1452.
     pub fn configure_profile(&mut self, mut sizes: Sizes, calibrate: bool) -> R<()> {
@@ -268,10 +325,14 @@ impl Session {
         self.link.ready = None;
         self.link.retry = RETRY;
         self.link.quiet = RETRY;
-        self.link.next = calibrate.then_some(now);
+        self.link.watched = self.caps & SHORT != 0;
+        self.link.next = (calibrate && !self.link.watched).then_some(now);
         self.link.survey = None;
-        if calibrate && self.caps & PROBED != 0 {
-            self.routes.entries[0].reach.begin(self.link.max(), now);
+        self.link.replies.clear();
+        for route in &mut self.routes.entries {
+            route.reach = Reach::default();
+            *route.path.lengths = Default::default();
+            route.path.ceiling = None;
         }
         // A manual window is an egress setting. Keep the explicit
         // MTU-only declaration used by configure_link.
@@ -299,7 +360,9 @@ impl Session {
             for id in 0..self.routes.entries.len() {
                 // The sole path has no alternate liveness timer. When a
                 // long report request is lost it needs the short probe most.
-                if self.routes.entries.len() > 1 && self.routes.entries[id].silent(Instant::now()) {
+                let r = &self.routes.entries[id];
+                if !r.open || !r.active || self.routes.entries.len() > 1 && r.silent(Instant::now())
+                {
                     continue;
                 }
                 let pending = self.routes.entries[id]
@@ -316,170 +379,6 @@ impl Session {
         Ok(())
     }
 }
-// Outgoing discovery is independent of the reverse survey. Probe a range,
-// ending on a short packet so an ACK can still get back across a smaller link.
-#[derive(Default)]
-pub(super) struct Reach {
-    range: Option<(u16, u16)>,
-    passed: Option<u16>,
-    sent: Vec<(u64, u16)>,
-    due: Option<Instant>,
-    unanswered: u8,
-    pending: Option<Instant>,
-    long: std::collections::VecDeque<(u64, u16)>,
-    longest: u16,
-    checked: Option<Instant>,
-}
-impl Reach {
-    pub(super) fn limit(&self) -> u16 {
-        self.passed.unwrap_or(u16::MAX)
-    }
-    pub(super) fn note(&mut self, ctr: u64, size: u16, frame: &[u8]) {
-        if frame[0] & 63 == 5 && frame[1..5] == [255; 4] {
-            if self.range.is_some() && self.sent.len() < 10 {
-                self.sent.push((ctr, size));
-            }
-        } else if size > FLOOR && matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 15 | 19..=24) {
-            self.longest = self.longest.max(size);
-            if self.long.len() == 128 {
-                self.long.pop_front();
-            }
-            self.long.push_back((ctr, size));
-            self.pending.get_or_insert_with(Instant::now);
-        }
-    }
-    pub(super) fn too_big(&mut self, size: u16) {
-        self.passed = Some(self.limit().min((size / 2 + 48).max(FLOOR)));
-        self.range = Some((FLOOR, size.saturating_sub(1).max(FLOOR)));
-        self.due = Some(Instant::now());
-    }
-    pub(super) fn begin(&mut self, max: u16, now: Instant) {
-        self.range = Some(((max / 2 + 48).max(FLOOR).min(max), max));
-        self.due = Some(now);
-        self.unanswered = 0;
-    }
-    pub(super) fn report(&mut self, v: &[u8], now: Instant) {
-        if !matches!(v.len(), 37 | 53) {
-            return;
-        }
-        let ctr = u64::from_be_bytes(v[1..9].try_into().unwrap());
-        if self
-            .long
-            .iter()
-            .any(|&(n, len)| n == ctr && len >= self.longest)
-        {
-            self.pending = None;
-            self.longest = 0;
-            self.long.clear();
-        }
-        if v.len() != 53 || self.sent.last().is_none_or(|&(n, _)| ctr < n) {
-            return;
-        }
-        let came = |n: u64| {
-            let d = ctr - n;
-            if d >= 128 {
-                return false;
-            }
-            let start = 37 + 8 * (d / 64) as usize;
-            u64::from_be_bytes(v[start..start + 8].try_into().unwrap()) & (1 << (d % 64)) != 0
-        };
-        let Some(largest) = self
-            .sent
-            .iter()
-            .filter(|&&(n, _)| came(n))
-            .map(|&(_, s)| s)
-            .max()
-        else {
-            return;
-        };
-        let next = self
-            .sent
-            .iter()
-            .map(|&(_, s)| s)
-            .filter(|&s| s > largest)
-            .min();
-        self.sent.clear();
-        self.unanswered = 0;
-        self.longest = 0;
-        self.pending = None;
-        self.long.clear();
-        self.passed = Some(largest);
-        self.range = next.filter(|&n| n > largest + 1).map(|n| (largest, n - 1));
-        self.due = self.range.map(|_| now);
-        self.checked = Some(now);
-    }
-    pub(super) fn due(&mut self, now: Instant, max: u16, overhead: usize) -> Vec<Vec<u8>> {
-        if self.pending.is_some_and(|t| now.duration_since(t) >= WAIT)
-            && self.range.is_none()
-            && self
-                .checked
-                .is_none_or(|t| now.duration_since(t) > Duration::from_secs(30))
-        {
-            self.begin(max, now);
-        }
-        if self.due.is_none_or(|at| at > now) {
-            return vec![];
-        }
-        if self.unanswered >= 4 {
-            self.range = None;
-            self.due = None;
-            self.checked = Some(now);
-            self.sent.clear();
-            return vec![];
-        }
-        let Some((mut low, high)) = self.range else {
-            return vec![];
-        };
-        if self.unanswered > 0 {
-            low = FLOOR.min(high);
-        }
-        self.pending = None;
-        self.sent.clear();
-        self.unanswered += 1;
-        self.due = Some(now + WAIT);
-        let mut out = vec![];
-        for i in 0..=9 {
-            let size = if i == 9 {
-                low
-            } else {
-                low + (high - low) * i / 8
-            };
-            if (size as usize) < overhead + 7 {
-                continue;
-            }
-            let mut v = vec![if i == 9 { 0x45 } else { 5 }, 255, 255, 255, 255];
-            v.extend(size.to_be_bytes());
-            v.resize(size as usize - overhead, 0);
-            out.push(v);
-        }
-        out
-    }
-}
-#[test]
-fn bitmap_discovers_outbound_ceiling() {
-    let t = Instant::now();
-    let mut r = Reach::default();
-    r.begin(1452, t);
-    for _ in 0..5 {
-        let mut bits = 0u64;
-        for (n, f) in r.due(t, 1452, 24).iter().enumerate() {
-            let size = (f.len() + 24) as u16;
-            r.note(n as u64, size, f);
-            if size <= 1273 {
-                bits |= 1 << (9 - n);
-            }
-        }
-        let mut v = [0; 53];
-        v[8] = 9;
-        v[37..45].copy_from_slice(&bits.to_be_bytes());
-        r.report(&v, t);
-        if r.range.is_none() {
-            break;
-        }
-    }
-    assert_eq!(r.limit(), 1273);
-}
-
 #[test]
 fn declarations_retry_until_seen_and_ignore_old_sizes() {
     let mut sender = Link::default();

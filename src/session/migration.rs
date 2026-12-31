@@ -179,6 +179,7 @@ impl<K: Eq> StreamPeer<K> {
         {
             return Err("incompatible stream replacement".into());
         }
+        next.inherit_reach(old, now);
         self.connection.check_move(next.stream_payload_limit())?;
         if next.initiator {
             next.start_move(old, now)?;

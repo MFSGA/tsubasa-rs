@@ -217,14 +217,14 @@ impl Pacer {
     }
     // The report gives a count for the entire interval, not individual
     // outcomes. Split its loss share over the phases in which the bytes left.
-    fn settle(&mut self, ack: Report) {
+    fn settle(&mut self, ack: Report, interval_loss: Option<f64>) {
         let last = self.baseline;
         let packets = ack.number.saturating_sub(last.number);
         if packets == 0 {
             return;
         }
         let lost = packets.saturating_sub(ack.packets.saturating_sub(last.packets));
-        let share = lost as f64 / packets as f64;
+        let share = interval_loss.unwrap_or(lost as f64 / packets as f64);
         let mut start = last.sum;
         while start < ack.sum {
             let Some(&(end, origin)) = self.phases.front() else {
@@ -240,7 +240,15 @@ impl Pacer {
         self.model
             .settle(ack.trial_bytes.saturating_sub(last.trial_bytes), share);
     }
-    pub fn report(&mut self, tag: Tag, v: &[u8], sent: Instant, now: Instant, rtt: Duration) {
+    pub fn report(
+        &mut self,
+        tag: Tag,
+        v: &[u8],
+        sent: Instant,
+        now: Instant,
+        rtt: Duration,
+        interval_loss: Option<f64>,
+    ) {
         let field = |at| u64::from_be_bytes(v[at..at + 8].try_into().unwrap());
         let ack = Report {
             sum: tag.sum,
@@ -292,7 +300,7 @@ impl Pacer {
         let min = self.model.min_rtt();
         let least = if min.is_zero() { rtt } else { min.min(rtt) };
         self.model.outbound_rtt(least.saturating_add(queue));
-        self.settle(ack);
+        self.settle(ack, interval_loss);
         self.model.observe(
             now,
             Sample {
@@ -378,7 +386,7 @@ fn cross_phase_feedback_settles_only_the_test_interval() {
         v[25..33].copy_from_slice(
             &((at.duration_since(start).as_micros() as u64) + 20000).to_be_bytes(),
         );
-        p.report(tag, &v, at, at + rtt, rtt);
+        p.report(tag, &v, at, at + rtt, rtt, None);
     };
     report(&mut p, tag, start, 1);
     assert!(!p.offer(1000000, start + rtt));

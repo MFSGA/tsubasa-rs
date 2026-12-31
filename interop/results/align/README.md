@@ -119,6 +119,20 @@ finding stalls and regressions. They do not characterize a physical link.
   0/10. Rust → Go favored the faster upload leg in 10/12. The host-wide
   UDP receive-buffer error counter grew by 161 during this repeat. No
   pair lost application bytes in any of the 48 transfers.
+- [Automatic size discovery](reach/summary.csv) matched 6,144 Go
+  interval classifications and 1,280 bitmap transitions. With only
+  downstream lengths 393–536 missing, all four combinations received
+  eight previously blocked payloads after 15.877, 17.021, 15.907 and
+  15.873 seconds. Adding a 1,273-byte ceiling took 26.704, 27.213,
+  28.574 and 26.712 seconds. The [fresh echo checks](reach/discovery.csv)
+  after these eight surveys delivered 408/408 messages with zero drops,
+  and the measured downlink maximum was exact in every case.
+  [Increasing loss density](reach/dense.csv) to six 410-byte messages
+  per five controls exposed a difference. Go servers recovered after
+  29.734 and 34.981 seconds. Both Rust server cases timed out at 90
+  seconds, returning 3,970/8,738 and 3,975/8,740 search messages.
+  All configured-profile and upper-bound-only cases passed. The same
+  classifier can see different evidence when report timing differs.
 
 ## Migration fixture
 

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Route {
-    open: bool,
-    active: bool,
+    pub(super) open: bool,
+    pub(super) active: bool,
     socket: Option<UdpSocket>,
     peer: Option<SocketAddr>,
     pub(super) path: Path,
@@ -59,13 +59,13 @@ impl Route {
         };
         Some(self.last_question.map_or(now, |at| at + interval))
     }
-    fn report(&mut self, value: &[u8], now: Instant, epoch: Instant) {
+    fn report(&mut self, value: &[u8], now: Instant, epoch: Instant) -> crate::path::Signal {
         let last = self.path.last_answer;
         let prior_loss = self.path.loss;
         let prior_stream = self.path.stream_loss;
         let returning = self.silent(now);
-        self.reach.report(value, now);
-        self.path.report(value, now, epoch);
+        self.path.ceiling = self.reach.measured().map(usize::from);
+        let signal = self.path.report(value, now, epoch);
         if self.path.last_answer != last {
             // Start a fresh interval on recovery. The missing counters span
             // an outage, not the loss rate of the path now answering again.
@@ -77,6 +77,7 @@ impl Route {
             self.waiting = None;
             self.questions = 0;
         }
+        signal
     }
 }
 
@@ -237,12 +238,8 @@ impl Routes {
         }
         Ok(())
     }
-    pub(super) fn report(&mut self, v: &[u8], now: Instant) {
-        if let Some(&id) = v.first()
-            && let Some(r) = self.entries.get_mut(id as usize)
-        {
-            r.report(v, now, self.epoch);
-        }
+    pub(super) fn report(&mut self, id: usize, v: &[u8], now: Instant) -> crate::path::Signal {
+        self.entries[id].report(v, now, self.epoch)
     }
     fn thresholds(&mut self) {
         // Add two observations at the other paths' loss rate before
@@ -300,6 +297,12 @@ pub struct PathMetrics {
     pub bandwidth: f64,
     pub congestion_window: u64,
     pub resume: ResumeStatus,
+    /// Provisional path ceiling in UDP payload bytes, before the profile limit.
+    pub max_wire: Option<u16>,
+    /// Longest confirmed length and first length inferred to disappear.
+    /// Zero indicates that the corresponding evidence is absent.
+    pub passed: usize,
+    pub drops: usize,
     pub received_packets: u64,
     pub received_bytes: u64,
 }
@@ -328,6 +331,9 @@ impl Session {
                     .as_ref()
                     .map(|p| p.status())
                     .unwrap_or_default(),
+                max_wire: r.reach.measured(),
+                passed: r.path.lengths.passed,
+                drops: r.path.lengths.drops,
                 received_packets: r.stats.packets,
                 received_bytes: r.stats.bytes,
             })

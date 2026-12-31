@@ -420,3 +420,26 @@ A success requires an observed packet of exactly 1273 bytes, an observed
 oversize drop, and at least ten distinct 4,132-byte replies. Elapsed time
 starts after process launch, including the initial 800 ms wait. The server
 can learn the ceiling from ACK bitmaps before the reverse survey finishes.
+
+`./interop/compare-reach.sh` checks 6,144 synthetic report intervals with
+32-byte buckets, early sends, different packet lengths and missing lengths.
+It checks 1,280 search decisions with repeat limits, delayed recovery and
+two levels of loss. Both comparisons use the pinned Go source tree.
+
+`python3 -B interop/discovery.py target/discovery.csv` runs two automatic
+surveys per pair. Both commands use CC and no manual size settings. After
+a small application request the backend sends repeating groups of five
+1,100-byte controls and two 410-byte payloads. The relay drops downstream
+UDP lengths 393–536. The second case also drops downstream sizes over
+1273. The detection clock starts after client launch, includes 800 ms
+before the first request and stops at eight distinct 410-byte payloads
+received by the application. Search counts include lost payloads. The
+drop count includes probes. Each pair then checks 51 fresh echoes
+(65,745 bytes) in order without retries, counting 537-byte wire packets
+and checking the observed ceiling. The verification clock reports total
+elapsed seconds from launch. Cases run concurrently across pairings.
+
+The optional `dense` argument replaces the two 410-byte payloads per group
+with six. It is a separate diagnostic. An empty detection time with zero
+verified echoes means the app failed to receive eight such payloads in 90
+seconds. If the calibration completed, the same verification applies.

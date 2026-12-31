@@ -381,6 +381,7 @@ impl Session {
             .filter_map(|r| r.path.pacer.as_ref()?.pending())
             .chain(self.migration.deadline())
             .chain(self.link.deadline())
+            .chain(self.reach_deadline())
             .chain(self.routes.next_probe(Instant::now()))
             .min()
     }
@@ -645,7 +646,7 @@ impl Session {
             {
                 self.long_confirmed |= r.path.was_long(u64::from_be_bytes(v[1..9].try_into()?));
             }
-            self.routes.report(v, now);
+            self.measure_report(v, now);
             if let Some(along) = &mut self.along {
                 along.report(v);
             }
