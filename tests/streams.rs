@@ -44,6 +44,9 @@ fn rebuild_open_after_reorder_and_fin() {
         c.receive(&r).unwrap();
     }
     assert_eq!(c.poll_event(), Some(Event::Finished { id }));
+    let final_report = c.poll_transmit(now).unwrap();
+    assert_eq!(final_report[0], 0);
+    s.receive(&final_report).unwrap();
     assert!(c.next_send().is_none());
     c.release(id).unwrap();
 }

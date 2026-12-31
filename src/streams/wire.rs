@@ -43,6 +43,7 @@ impl<'a> Reader<'a> {
 }
 
 pub(super) enum Item<'a> {
+    Frequency(u64, u64, u64),
     Datagram(u64, &'a [u8]),
     Open(u64, &'a str),
     Data(u64, u64, &'a [u8], bool),
@@ -203,12 +204,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                     data: r.sized()?,
                 })
             }
-            9 => {
-                r.number()?;
-                r.number()?;
-                r.number()?;
-                continue;
-            }
+            9 => Item::Frequency(r.number()?, r.number()?, r.number()?),
             10 => Item::Datagram(r.number()?, r.sized()?),
             11 | 16 => {
                 let i = r.number()?;

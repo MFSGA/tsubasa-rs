@@ -150,7 +150,7 @@ fn main() -> R<()> {
                     c.send_datagram(id, &payload)?;
                 }
             }
-            session.update_stream(c);
+            session.update_stream(c)?;
             while let Some(p) = c.poll_transmit(Instant::now()) {
                 session.send_stream_packet(&sock, peer, c.token(), &p)?;
             }

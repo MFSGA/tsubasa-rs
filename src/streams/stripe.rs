@@ -193,12 +193,24 @@ impl Encoder {
             }
         }
     }
-    pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize) -> Option<Vec<u8>> {
+    pub fn owed(&self) -> bool {
+        self.blocks.values().any(|b| b.due > 0)
+    }
+    pub fn probe(&mut self, mtu: usize) {
+        self.close(mtu, false, false);
+        if let Some(b) = self.blocks.values_mut().next() {
+            b.due = b.due.max(2 * b.cut);
+        }
+    }
+    pub fn expire(&mut self, pn: u64, now: Instant, mtu: usize) {
         if self.quiet.is_some_and(|at| at <= now)
             || self.open.is_some_and(|first| pn - first >= 1024)
         {
             self.close(mtu, true, true);
         }
+    }
+    pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize) -> Option<Vec<u8>> {
+        self.expire(pn, now, mtu);
         let b = self.blocks.values_mut().find(|b| b.due > 0)?;
         self.stats.repairs += 1;
         if b.cut == 1 {

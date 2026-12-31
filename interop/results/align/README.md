@@ -39,3 +39,8 @@ finding stalls and regressions. They do not characterize a physical link.
   stream median fell from 218.681 to 92.447 Mbit/s. Without constant
   parity packets the fixed 32-packet flight spends more time waiting for
   reports. Asking for a shorter ACK delay closed only part of that gap.
+- [Streams scheduling](scheduler/summary.csv) uses a byte budget,
+  transmission clock and coalesced feedback. Run `./interop/compare-schedule.sh`
+  to check 120 acknowledgement intervals, 28 timeout values and 64 pacing
+  deadlines. Go → Rust improved from 92.447 to 152.409 Mbit/s in the clean
+  trial. The baseline was 218.681. Rust → Rust rose from 151.310 to 250.526.

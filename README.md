@@ -111,3 +111,17 @@ The optional Go loopback test stays ignored by default. It requires a
 separately built Go 1.27.5 reference executable as described in
 [interop/README.md](interop/README.md). Run `nix develop .#interop` for the same Rust toolchain plus Go 1.27.5.
 Update Rust independently with `nix flake update rust-overlay`.
+
+## Driving Streams from a socket loop
+
+Enable the per-path delivery estimator with `session.enable_cc()`. Pass
+incoming payloads to `Connection::receive_at`, then call
+`session.update_stream(&mut connection)?` and drain `poll_transmit`.
+Repeat when either `Session::next_send` or `Connection::next_send` is due.
+Keep polling after the application consumes a FIN so the peer gets its
+last acknowledgement. The connection's `coding_stats` reports source and
+repair counts, the largest closed group and whole-packet repair use.
+
+A host that owns its own delivery estimator can call `set_send_budget`.
+Without an estimator, standalone connections use immediate reports, a
+32-packet flight limit and timer-based packet retries.

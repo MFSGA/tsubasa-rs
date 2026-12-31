@@ -5,6 +5,8 @@
 //! then send poll_transmit output with Session::send_stream_packet. The
 //! application decides which targets to accept and owns its sockets.
 pub(crate) mod policy;
+mod schedule;
+pub use schedule::SendBudget;
 mod stripe;
 mod wire;
 use crate::session::R;
@@ -33,6 +35,7 @@ pub enum Event {
 struct Stream {
     opened: bool,
     sending: u64,
+    lately: u64,
     finished: bool,
     offset: u64,
     end: Option<u64>,
@@ -47,6 +50,7 @@ impl Stream {
         Self {
             opened,
             sending: 0,
+            lately: 0,
             finished: false,
             offset: 0,
             end: None,
@@ -114,7 +118,10 @@ pub struct Connection {
     high: u64,
     seen: BTreeSet<u64>,
     stripes: BTreeMap<u64, Stripe>,
-    ack: bool,
+    feedback: schedule::Feedback,
+    clock: schedule::Clock,
+    requested_every: u64,
+    desired_every: u64,
     announce: bool,
     announced: u64,
     closed: bool,
@@ -148,7 +155,10 @@ impl Connection {
             high: 0,
             seen: BTreeSet::new(),
             stripes: BTreeMap::new(),
-            ack: false,
+            feedback: Default::default(),
+            clock: Default::default(),
+            requested_every: 0,
+            desired_every: 8,
             announce: false,
             announced: 0,
             closed: false,
@@ -372,7 +382,7 @@ impl Connection {
             s.consumed += n;
             self.consumed += n;
             for (key, at, step) in [(*id, s.consumed, WINDOW), (0, self.consumed, CONNECTION)] {
-                if at / (step / 2) != (at - n) / (step / 2) {
+                if at / (step / 8) != (at - n) / (step / 8) {
                     f.push(3);
                     numbers(&mut f, &[key, at + step]);
                 }
@@ -440,12 +450,15 @@ impl Connection {
         Ok(())
     }
     pub fn receive(&mut self, packet: &[u8]) -> R<()> {
+        self.receive_at(packet, Instant::now())
+    }
+    pub fn receive_at(&mut self, packet: &[u8], now: Instant) -> R<()> {
         if self.closed {
             return Err("connection closed".into());
         }
-        self.process(packet, false)
+        self.process(packet, false, now)
     }
-    fn process(&mut self, bytes: &[u8], rebuilt: bool) -> R<()> {
+    fn process(&mut self, bytes: &[u8], rebuilt: bool, now: Instant) -> R<()> {
         let packet = wire::parse(bytes)?;
         if !rebuilt {
             if packet.gone {
@@ -459,6 +472,7 @@ impl Connection {
                     return Err("ack beyond sent packets".into());
                 }
                 if self.encoder.reported(tally, &mut self.sent, self.mtu) {
+                    self.clock.progress(tally.settled.max(tally.next), now);
                     // An untracked DATAGRAM or repair can leave a hole before
                     // reliable packets. Tell the peer how far it can now skip.
                     if high > next
@@ -485,7 +499,11 @@ impl Connection {
         if pn == 0 {
             return Ok(());
         }
-        self.ack = true;
+        self.feedback.received(
+            now,
+            rebuilt || pn != self.next || self.high == 0,
+            self.clock.budget.is_some(),
+        );
         if pn < self.next || self.seen.contains(&pn) {
             return Ok(());
         }
@@ -537,6 +555,7 @@ impl Connection {
                             .drain(id, &mut self.events);
                     }
                 }
+                Item::Frequency(seq, every, us) => self.feedback.request(seq, every, us),
                 Item::Datagram(id, data) => self.datagram(id, data)?,
                 Item::Data(id, off, data, fin) => self.data(id, off, data, fin)?,
                 Item::Reset(id, code) => {
@@ -586,7 +605,7 @@ impl Connection {
         for first in touched {
             let set = self.stripes.get_mut(&first).unwrap();
             for p in set.rebuild()? {
-                self.process(&p, true)?;
+                self.process(&p, true, now)?;
                 self.repaired += 1;
             }
         }
@@ -636,9 +655,54 @@ impl Connection {
         if self.closed {
             return None;
         }
-        if std::mem::take(&mut self.ack) {
-            return Some(self.tally());
+        let trips = self.clock.trips(now);
+        if trips > 0 {
+            for stream in self.streams.values_mut() {
+                stream.lately >>= trips;
+            }
         }
+        let report = self.feedback.due.is_some();
+        if self.feedback.due.is_some_and(|at| at <= now) {
+            let ack = self.tally();
+            if ack.len() > 32 {
+                self.feedback.clear();
+                self.clock.charge(0, ack.len(), 0, now);
+                return Some(ack);
+            }
+        }
+        let before = self.pn;
+        let mut data = self.poll_numbered(now);
+        let carries = report && data.is_some();
+        if self
+            .feedback
+            .due
+            .is_some_and(|at| self.clock.budget.is_none() || at <= now)
+            || carries
+        {
+            let mut ack = self.tally();
+            if let Some(ref packet) = data {
+                if ack.len() + packet.len() <= self.mtu {
+                    ack.extend(packet);
+                    data = Some(ack);
+                    self.feedback.clear();
+                }
+            } else {
+                self.feedback.clear();
+                self.clock.charge(0, ack.len(), 0, now);
+                return Some(ack);
+            }
+        }
+        if self.pn != before
+            && let Some(ref p) = data
+        {
+            self.clock.charge(self.pn, p.len(), self.queued, now);
+        }
+        data
+    }
+    fn needs_probe(&self) -> bool {
+        !self.sent.is_empty() || self.clock.in_flight() && !self.pending.is_empty()
+    }
+    fn poll_numbered(&mut self, now: Instant) -> Option<Vec<u8>> {
         if std::mem::take(&mut self.announce)
             && let Some((&oldest, _)) = self.sent.first_key_value()
         {
@@ -648,14 +712,31 @@ impl Connection {
             numbers(&mut ping, &[self.pn, self.pn - oldest, 6]);
             return Some(ping);
         }
-        for sent in self.sent.values_mut() {
-            if std::mem::take(&mut sent.fast)
-                || now.duration_since(sent.at) >= self.rto * (1 << sent.tries.min(4))
-            {
-                sent.at = now;
-                sent.tries = sent.tries.saturating_add(1);
-                self.announced = 0;
-                return Some(sent.packet.clone());
+        let probe = self.clock.budget.is_some()
+            && self.needs_probe()
+            && self.clock.repeat.is_some_and(|at| now >= at);
+        if probe {
+            let b = self.clock.budget.unwrap();
+            self.clock.probes = (self.clock.probes + 1).min(6);
+            self.clock.repeat = Some(now + b.probe_timeout() * (1 << self.clock.probes));
+            if self.sent.is_empty() {
+                self.pn += 1;
+                let mut p = vec![];
+                numbers(&mut p, &[self.pn, 0, 6]);
+                return Some(p);
+            }
+            self.encoder.probe(self.mtu);
+        }
+        if self.clock.budget.is_none() {
+            for sent in self.sent.values_mut() {
+                if std::mem::take(&mut sent.fast)
+                    || now.duration_since(sent.at) >= self.rto * (1 << sent.tries.min(4))
+                {
+                    sent.at = now;
+                    sent.tries = sent.tries.saturating_add(1);
+                    self.announced = 0;
+                    return Some(sent.packet.clone());
+                }
             }
         }
         if self
@@ -665,23 +746,26 @@ impl Connection {
         {
             return None;
         }
+        self.encoder.expire(self.pn + 1, now, self.mtu);
+        if !self.encoder.owed() && self.pending.is_empty() {
+            self.clock.wake = None;
+            return None;
+        }
+        if !probe
+            && !self
+                .clock
+                .open(now, self.mtu, self.encoder.owed() || self.waiting())
+        {
+            return None;
+        }
         let first = self.encoder.earliest();
         let (f, parity) = if let Some(f) = self.encoder.parity(self.pn + 1, now, self.mtu) {
             (f, true)
         } else {
-            if self.sent.len() >= 32 {
+            if self.clock.budget.is_none() && self.sent.len() >= 32 {
                 return None;
             }
-            let id = self.scheduled.pop_front()?;
-            let queue = self.pending.get_mut(&id)?;
-            let f = queue.pop_front()?;
-            if queue.is_empty() {
-                self.pending.remove(&id);
-            } else {
-                self.scheduled.push_back(id);
-            }
-            self.frames -= 1;
-            self.queued -= f.len();
+            let f = self.take_frames()?;
             (f, false)
         };
         self.pn += 1;
@@ -700,11 +784,21 @@ impl Connection {
         if !parity
             && !datagram
             && self.desired_delay != 0
-            && self.desired_delay.abs_diff(self.requested_delay) * 4 >= self.requested_delay
+            && (self.desired_every != self.requested_every
+                || self.desired_delay.abs_diff(self.requested_delay) * 4 >= self.requested_delay)
         {
             self.request_seq += 1;
             self.requested_delay = self.desired_delay;
-            numbers(&mut p, &[9, self.request_seq, 8, self.requested_delay]);
+            self.requested_every = self.desired_every;
+            numbers(
+                &mut p,
+                &[
+                    9,
+                    self.request_seq,
+                    self.desired_every,
+                    self.requested_delay,
+                ],
+            );
         }
         p.extend(f);
         if datagram || parity {
@@ -741,11 +835,26 @@ impl Connection {
         vec![0, 1, 15]
     }
     pub fn next_send(&self) -> Option<Instant> {
-        self.sent
-            .values()
-            .map(|s| s.at + self.rto * (1 << s.tries.min(4)))
-            .chain(self.encoder.quiet)
-            .min()
+        if self.closed {
+            return None;
+        }
+        let retry = if self.clock.budget.is_some() {
+            self.clock.repeat.filter(|_| self.needs_probe())
+        } else {
+            self.sent
+                .values()
+                .map(|s| s.at + self.rto * (1 << s.tries.min(4)))
+                .min()
+        };
+        [
+            retry,
+            self.encoder.quiet,
+            self.clock.wake,
+            self.feedback.due,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 

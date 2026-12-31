@@ -34,6 +34,21 @@ pub(crate) struct Pacer {
     queue: VecDeque<(Instant, u32, Vec<u8>)>,
 }
 impl Pacer {
+    pub fn stream_budget(
+        &self,
+        srtt: Duration,
+        variation: Duration,
+        overhead: usize,
+    ) -> crate::streams::SendBudget {
+        crate::streams::SendBudget {
+            window: self.model.window() as usize,
+            bytes_per_second: self.model.rate(srtt),
+            overhead,
+            srtt,
+            variation,
+            probing_rtt: self.model.probing_rtt(),
+        }
+    }
     pub fn bdp(&self) -> usize {
         self.model.bdp() as usize
     }

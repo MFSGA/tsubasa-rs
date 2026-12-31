@@ -104,6 +104,9 @@ pub(crate) struct Controller {
     step: f64,
 }
 impl Controller {
+    pub fn probing_rtt(&self) -> bool {
+        self.mode == Mode::ProbeRtt
+    }
     pub fn bandwidth(&self) -> f64 {
         self.rates.iter().map(|&(_, rate)| rate).fold(0., f64::max)
     }

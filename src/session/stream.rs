@@ -43,9 +43,13 @@ impl Packets {
 impl Session {
     /// Refresh stream sizing from the authenticated delivery reports.
     /// Call before draining the connection. The application still owns I/O.
-    pub fn update_stream(&self, conn: &mut crate::streams::Connection) {
+    pub fn update_stream(&self, conn: &mut crate::streams::Connection) -> R<()> {
         let path = &self.routes.entries[0].path;
-        conn.set_rtt(path.srtt);
+        if let Some(p) = &path.pacer {
+            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, self.overhead() + 7))?;
+        } else {
+            conn.set_rtt(path.srtt);
+        }
         conn.set_policy(crate::streams::policy::Policy {
             loss: path.stream_loss,
             bdp: path.pacer.as_ref().map_or(0, |p| p.bdp()),
@@ -54,6 +58,7 @@ impl Session {
             compact: self.tx.short,
             ..Default::default()
         });
+        Ok(())
     }
 
     pub fn separate_datagrams(&self) -> bool {
