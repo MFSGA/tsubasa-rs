@@ -6,6 +6,7 @@ pub use datagrams::DatagramStats;
 mod migration;
 mod stream;
 pub use migration::StreamPeer;
+pub use stream::StreamQueueStats;
 const STREAM: u64 = 1 << 3;
 const DATAGRAM: u64 = 1 << 4;
 const PACKET: u64 = 1 << 19;

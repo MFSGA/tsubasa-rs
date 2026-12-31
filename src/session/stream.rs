@@ -16,8 +16,21 @@ fn reserved(count: usize, short: bool, bitmap: bool) -> usize {
     }
 }
 
+/// Packets buffered between Session::receive_from and delivery to Streams.
+/// Peaks and drops are cumulative for this session, including handovers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamQueueStats {
+    pub packets: usize,
+    pub bytes: usize,
+    pub peak_packets: usize,
+    pub peak_bytes: usize,
+    pub dropped: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Packets {
+    stats: StreamQueueStats,
+    limit: Option<usize>,
     sent: VecDeque<u32>,
     heard: VecDeque<u32>,
     queue: VecDeque<(u32, u8, Vec<u8>)>,
@@ -45,12 +58,37 @@ impl Packets {
                 p.get(..n).ok_or("stream length")?,
             )
         };
-        if data.is_empty() || data.len() > 2048 || self.queue.len() >= 256 {
+        if data.is_empty() || data.len() > 2048 {
             return Err("stream packet bounds".into());
         }
         remember(&mut self.heard, token);
-        self.queue.push_back((token, id as u8, data.to_vec()));
+        self.enqueue(token, id as u8, data);
         Ok(())
+    }
+
+    fn enqueue(&mut self, token: u32, path: u8, data: &[u8]) {
+        let limit = self.limit.unwrap_or(crate::streams::CONNECTION as usize);
+        // During replacement, data may arrive before the repeated PLACE.
+        // Keep the pressure local. Dropped data can be repaired after the
+        // host attaches the connection. Tiny packets also need a count cap.
+        let stats = &mut self.stats;
+        if data.len() > limit.saturating_sub(stats.bytes)
+            || self.queue.len() >= crate::streams::RECEIVE_SPAN as usize
+        {
+            stats.dropped = stats.dropped.saturating_add(1);
+            return;
+        }
+        self.queue.push_back((token, path, data.to_vec()));
+        stats.bytes += data.len();
+        stats.packets += 1;
+        stats.peak_bytes = stats.peak_bytes.max(stats.bytes);
+        stats.peak_packets = stats.peak_packets.max(stats.packets);
+    }
+    fn take(&mut self) -> Option<(u32, u8, Vec<u8>)> {
+        let entry = self.queue.pop_front()?;
+        self.stats.bytes -= entry.2.len();
+        self.stats.packets -= 1;
+        Some(entry)
     }
 }
 impl Session {
@@ -208,6 +246,21 @@ impl Session {
     pub fn streams_available(&self) -> bool {
         self.caps & STREAM != 0
     }
+    /// Limit received Streams data awaiting dispatch. By default this
+    /// follows the 32 MiB connection window. A smaller limit can bound
+    /// memory shared among many candidate sessions. Existing entries
+    /// drain normally. Excess arrivals are dropped and counted.
+    pub fn set_stream_queue_limit(&mut self, bytes: usize) -> R<()> {
+        if !(2048..=crate::streams::CONNECTION as usize).contains(&bytes) {
+            return Err("Streams queue limit must be 2048..=33554432 bytes".into());
+        }
+        self.streams.limit = Some(bytes);
+        Ok(())
+    }
+    pub fn stream_queue_stats(&self) -> StreamQueueStats {
+        self.streams.stats
+    }
+
     pub fn pending_stream_token(&self) -> Option<u32> {
         self.streams.queue.front().map(|(token, ..)| *token)
     }
@@ -217,7 +270,7 @@ impl Session {
     }
     /// Return token, authenticated path ID and stream packet.
     pub fn take_stream_packet_on(&mut self) -> Option<(u32, u8, Vec<u8>)> {
-        self.streams.queue.pop_front()
+        self.streams.take()
     }
     fn short_stream(&self, token: u32) -> bool {
         self.tx.short
@@ -357,7 +410,7 @@ fn require_known_token() {
     assert!(packets.receive(3, 19, &[1, 5]).is_err());
     remember(&mut packets.sent, 0x101);
     packets.receive(3, 19, &[1, 5]).unwrap();
-    assert_eq!(packets.queue.pop_front(), Some((0x101, 3, vec![5])));
+    assert_eq!(packets.take(), Some((0x101, 3, vec![5])));
     assert!(packets.receive(3, 15, &[0, 2, 0, 0, 0, 0, 1]).is_err());
 }
 
@@ -422,4 +475,44 @@ fn padded_stream_packet_can_report_two_paths_without_padding_inside_the_token() 
         .map(|f| (f.value[0], f.value.len()))
         .collect();
     assert_eq!(reports, [(0, 17), (1, 33)]);
+}
+
+#[test]
+fn queue_trace() {
+    let mut q = Packets::default();
+    let data = [9u8; 2048];
+    for i in 0..4096usize {
+        let n = 1 + (i * 709 % 2048);
+        let limit = if i < 880 {
+            600_000
+        } else {
+            4096 + i * 345 % 15623
+        };
+        q.limit = Some(limit);
+        q.enqueue(1, 0, &data[..n]);
+        println!("inbox {i} {} {}", q.stats.packets, q.stats.bytes);
+        if i >= 880 && i % 41 == 0 {
+            while q.take().is_some() {}
+            assert_eq!(q.stats.bytes, 0);
+            assert_eq!(q.stats.packets, 0);
+        }
+    }
+    assert!(q.stats.peak_packets > 256);
+    assert!(q.stats.dropped > 0);
+    assert!(q.stats.peak_bytes <= 600_000);
+}
+#[test]
+fn overflow_keeps_the_first_packet_and_releases_capacity_after_dispatch() {
+    let mut q = Packets {
+        limit: Some(2048),
+        ..Default::default()
+    };
+    remember(&mut q.sent, 5);
+    q.receive(2, 19, &[5; 2049]).unwrap();
+    q.receive(3, 19, &[5, 6]).unwrap();
+    assert_eq!(q.stats.dropped, 1);
+    assert_eq!(q.take().unwrap(), (5, 2, vec![5; 2048]));
+    q.receive(3, 19, &[5, 7]).unwrap();
+    assert_eq!(q.take().unwrap(), (5, 3, vec![7]));
+    assert!(q.receive(2, 19, &[5; 2050]).is_err());
 }

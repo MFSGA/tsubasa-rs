@@ -239,6 +239,14 @@ recovered with two shorter symbols. Replacement fails before switching
 if the new path cannot carry even those repairs. An oversized queued
 in-band datagram is dropped and counted by `coding_stats()`.
 
+A replacement may receive data while the host waits for the move
+notification. Use `Session::set_stream_queue_limit` to bound pending
+Streams payloads per session (2,048 bytes to 32 MiB, default 32 MiB).
+There is also a 262,144-packet cap. Lowering the limit preserves existing
+entries. Excess arrivals count as dropped and reliable data can be
+recovered. Use `Session::stream_queue_stats` to track peak and current
+occupancy and cumulative drops. Budget memory across all pending sessions.
+
 Keep receiving on previous sockets while `accepts` is true. Call `flush`
 on the current socket and schedule `next_send` even when no application
 writes are pending. [The migration example](examples/migrate.rs) uses

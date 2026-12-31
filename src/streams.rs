@@ -24,13 +24,13 @@ use wire::{Item, numbers, put};
 
 const BUFFER: usize = 8 << 20;
 const WINDOW: u64 = 8 << 20;
-const CONNECTION: u64 = 32 << 20;
+pub(crate) const CONNECTION: u64 = 32 << 20;
 const MAX_STREAMS: usize = 256;
 const MAX_PACKETS: usize = 4096;
 // Allow a 508-byte ceiling with a 393..=536 exclusion. Even the
 // longest OPEN, frequency request and membership marker fit together.
 const MIN_PACKET: usize = 320;
-const RECEIVE_SPAN: u64 = 1 << 18;
+pub(crate) const RECEIVE_SPAN: u64 = 1 << 18;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {

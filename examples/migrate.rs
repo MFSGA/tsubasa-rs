@@ -93,7 +93,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>, expected: usize) -
     Ok(true)
 }
 
-fn server(addr: SocketAddr, expected: usize, outage: bool) -> R<()> {
+fn server(addr: SocketAddr, expected: usize, mode: Option<&str>) -> R<()> {
     let s = UdpSocket::bind(addr)?;
     tune_buffers(&s);
     s.set_nonblocking(true)?;
@@ -147,7 +147,15 @@ fn server(addr: SocketAddr, expected: usize, outage: bool) -> R<()> {
                     continue;
                 }
                 let next = waiting.remove(&id).unwrap();
-                if outage {
+                if mode == Some("series") {
+                    let stats = next.stream_queue_stats();
+                    println!(
+                        "queued {} {} {}",
+                        stats.peak_packets, stats.peak_bytes, stats.dropped
+                    );
+                    std::io::Write::flush(&mut std::io::stdout())?;
+                }
+                if mode == Some("outage") {
                     a.replace_after_outage(&(), next, now)?;
                 } else {
                     a.replace(&(), next, now)?;
@@ -183,6 +191,20 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
     let rpc = mode == Some("rpc");
     let moving = !rpc && !two_paths;
     let count = if rpc { 4 } else { N };
+    let (milestones, limits): (&[usize], &[usize]) = if mode == Some("series") {
+        (
+            &[
+                (N * 80) << 10,
+                (N * 160) << 10,
+                (N * 240) << 10,
+                (N * 320) << 10,
+                (N * 400) << 10,
+            ],
+            &[112 << 10, 192 << 10, 272 << 10, 352 << 10, 432 << 10, SIZE],
+        )
+    } else {
+        (&[TOTAL / 4, TOTAL * 2 / 3], &[288 << 10, 480 << 10, SIZE])
+    };
     let mut sent_at = None;
     let mut resume = Instant::now();
     let mut times = Vec::new();
@@ -288,7 +310,7 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
         if rpc && ids.len() == count && got >= 64 << 10 {
             ids.push(c.open("echo.test:7")?);
         }
-        if moving && at.len() < 2 && switch.is_none() && got >= [TOTAL / 4, TOTAL * 2 / 3][at.len()]
+        if moving && at.len() < milestones.len() && switch.is_none() && got >= milestones[at.len()]
         {
             at.push(got);
             switch = Some(thread::spawn(move || dial(addr)));
@@ -296,11 +318,7 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
         // Keep application data for each replacement even if the
         // handshake worker is delayed while the old socket keeps sending.
         let committed = at.len() - usize::from(switch.is_some());
-        let limit = if !moving {
-            SIZE
-        } else {
-            [288 << 10, 480 << 10, SIZE][committed]
-        };
+        let limit = if !moving { SIZE } else { limits[committed] };
         for (j, &id) in ids.iter().enumerate() {
             if j == count {
                 if sent_at.is_none() && times.len() < 16 && Instant::now() >= resume {
@@ -327,7 +345,7 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
         }
         work |= active.flush(&sockets.last().unwrap().1, addr)? != 0;
         if finished[..count + usize::from(rpc)].iter().all(|v| *v)
-            && (!moving || switch.is_none() && at.len() == 2)
+            && (!moving || switch.is_none() && at.len() == milestones.len())
         {
             let elapsed = start.elapsed().as_micros();
             let stats = active.connection().coding_stats();
@@ -345,7 +363,10 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
             if two_paths {
                 print!("lanes {N} {got} ");
             } else {
-                print!("migrated {N} {got} {} {} ", at[0], at[1]);
+                print!("migrated {N} {got} ");
+                for offset in at {
+                    print!("{offset} ");
+                }
             }
             println!(
                 "{elapsed} {} {} {} {} {} {} {} {} {} {} {}",
@@ -494,7 +515,7 @@ fn main() -> R<()> {
                 Some("rpc") => 0,
                 _ => SIZE,
             },
-            case.as_deref() == Some("outage"),
+            case.as_deref(),
         ),
         _ => Err("role".into()),
     }

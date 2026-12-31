@@ -74,11 +74,21 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		check(relay.NewServer(sock, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, cfg).Run(ctx))
 		return
 	}
+	milestones := []int64{totalBytes / 4, totalBytes * 2 / 3}
+	limits := []int{288 << 10, 480 << 10, perFlow}
+	if mode == "series" {
+		milestones = []int64{flows * 80 << 10, flows * 160 << 10, flows * 240 << 10, flows * 320 << 10, flows * 400 << 10}
+		limits = []int{112 << 10, 192 << 10, 272 << 10, 352 << 10, 432 << 10, perFlow}
+	}
 	var c *relay.Client
 	if cfg.Paths == 2 || bursts || concurrent {
 		c = relay.NewClient(sock, addr, cfg, 0)
 	} else {
-		c = relay.NewMultiClient(sock, []*net.UDPAddr{addr, addr, addr}, cfg, 0)
+		servers := make([]*net.UDPAddr, len(limits))
+		for i := range servers {
+			servers[i] = addr
+		}
+		c = relay.NewMultiClient(sock, servers, cfg, 0)
 	}
 	check(c.Start(ctx))
 	if !c.StreamsAvailable() {
@@ -162,7 +172,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 				// Reserve some traffic for each successful cutover.
 				limit := perFlow
 				if cfg.Paths != 2 && !concurrent {
-					limit = [3]int{288 << 10, 480 << 10, perFlow}[committed.Load()]
+					limit = limits[committed.Load()]
 					if pos == limit && limit < perFlow {
 						if ctx.Err() != nil {
 							panic(ctx.Err())
@@ -264,8 +274,8 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		fmt.Println("lanes", flows, received.Load(), time.Since(start).Microseconds(), longest.Microseconds())
 		return
 	}
-	var at [2]int64
-	for i, n := range []int64{totalBytes / 4, totalBytes * 2 / 3} {
+	at := make([]int64, len(milestones))
+	for i, n := range milestones {
 		for received.Load() < n {
 			if ctx.Err() != nil {
 				panic(ctx.Err())
@@ -280,5 +290,10 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		committed.Store(int32(i + 1))
 	}
 	wg.Wait()
-	fmt.Println("migrated", flows, received.Load(), at[0], at[1], time.Since(start).Microseconds(), longest.Microseconds())
+	elapsed := time.Since(start).Microseconds()
+	fmt.Print("migrated ", flows, " ", received.Load(), " ")
+	for _, offset := range at {
+		fmt.Print(offset, " ")
+	}
+	fmt.Println(elapsed, longest.Microseconds())
 }

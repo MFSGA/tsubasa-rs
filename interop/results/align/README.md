@@ -330,6 +330,16 @@ finding stalls and regressions. They do not characterize a physical link.
   counts went from 1,400 and 1,334 to 48 and 10. Maximum simulated upload
   queue medians fell from 93.929 and 92.554 to 25.071 and 26.012 ms.
   With periodic loss, p50 medians were 22.133, 18.933, 23.553 and 16.966 ms.
+- [Queued handovers](series/summary.csv) matched 4,096 upstream queue
+  decisions. A [pre-fix trial](series/opening-incomplete.csv) that lost
+  only short opening packets stopped when the Rust server rejected its
+  257th pending packet. With the byte limit, [48 transfers](series/series.csv)
+  completed 240 switches and verified 384 MiB across the four pairings.
+  The opening runs lost 105 additional packets. Rust queues peaked at
+  756 packets and 1,035,435 bytes with zero drops. Median goodput during
+  those runs was 86.556, 175.430, 84.044 and 161.273 Mbit/s. With changing
+  ceilings, median longest application gaps were 39.989, 51.055, 28.804
+  and 51.314 ms.
 
 ## Migration fixture
 
@@ -391,6 +401,19 @@ closed stripe. `rust_compact_sources` counts LAST frames.
 `rust_whole` counts repairs whose source packets were coded whole.
 `rust_halved` counts changes of layout on already closed stripes. A
 stripe first closed as halves does not contribute to that column.
+
+For five changes per transfer, run
+`python3 -B interop/pressure.py out.csv 3 series late cutover smaller opening`.
+Each of six sessions uses its own UDP port. The handover thresholds are
+multiples of 80 KiB per flow and the offered data advances in stages to
+keep all six sessions busy. One-way delays are 8, 4, 2, 6, 3 and 5 ms.
+The smaller case applies ceilings of 1,452, 948, 1,273, 1,024, 1,452 and
+948 bytes. The opening case loses the first nonzero-SID upload of at
+least 58 bytes on each replacement, then 58–599 byte uploads for up to
+4 ms until bulk data arrives. The first flight can include data. Queue
+columns show maxima across the five replacement sessions for Rust servers.
+Each session must deliver at least 16 large packets in both directions
+and server-side queue drops must remain zero when measured.
 
 ## Timed short writes
 
