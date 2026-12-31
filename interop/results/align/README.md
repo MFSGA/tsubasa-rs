@@ -340,6 +340,16 @@ finding stalls and regressions. They do not characterize a physical link.
   those runs was 86.556, 175.430, 84.044 and 161.273 Mbit/s. With changing
   ceilings, median longest application gaps were 39.989, 51.055, 28.804
   and 51.314 ms.
+- [Helper paths](helpers/summary.csv) matched 1,024 three-path scheduling
+  choices. The [direction change](helpers/flip.csv) returned 160 MiB
+  in 20 runs. Rust clients used helpers for 1,914 sources and 48 repairs.
+  Throughput medians were 40.808, 42.899, 43.142 and 43.020 Mbit/s
+  ([before](helpers/before.csv) 42.593, 43.645, 43.133 and 43.416).
+  In the second half, fast-path shares were 18.1%, 20.9%, 18.0% and
+  12.9% upstream, 100%, 99.3%, 100% and 99.8% downstream. Both clients
+  kept most bulk uploads on the original path. In the [RPC repeat](helpers/rpc-repeat.csv)
+  all 640 short replies overlapped bulk work and clean p50 medians were
+  26.029, 18.180, 22.560 and 13.984 ms.
 
 ## Migration fixture
 
@@ -414,6 +424,18 @@ least 58 bytes on each replacement, then 58–599 byte uploads for up to
 columns show maxima across the five replacement sessions for Rust servers.
 Each session must deliver at least 16 large packets in both directions
 and server-side queue drops must remain zero when measured.
+
+## Exchanging the fast directions
+
+`python3 -B interop/lanes.py out.csv 5 flip` gives two paths a shared
+capacity of 6,000,000 bytes/s per direction. Initially uploads on path
+zero and downloads on path one have 2 ms of propagation. The other
+directions have 14 ms. Roles switch after the first 2,800 reply packets
+of at least 800 bytes, retaining FIFO order on each path. In each half
+`fast_*` counts how many of the final 1,024 large packets used the
+lower-delay path in that direction. The aggregate ratios give equal
+weight to each trial. The helper columns count Rust client transmissions
+on an alternate selected because the preferred path was blocked.
 
 ## Timed short writes
 

@@ -6,7 +6,7 @@ fn interactive_trace() {
     for i in 0..512usize {
         let mut c = Connection::new(22, true);
         let a = c.open("echo.test:7").unwrap();
-        c.take_frames(&mut vec![], 1400).unwrap();
+        c.take_frames(&mut vec![], 1400, false).unwrap();
         c.write(a, &[0; 80]).unwrap();
         let b = c.open("echo.test:7").unwrap();
         let busy = 20_000;
@@ -16,7 +16,7 @@ fn interactive_trace() {
         c.streams.get_mut(&b).unwrap().lately = busy;
         c.encoder.policy.bdp = 4096;
         c.encoder.policy.compact = (i / 16) % 4 != 3;
-        let packed = c.take_frames(&mut vec![], 1400).unwrap();
+        let packed = c.take_frames(&mut vec![], 1400, false).unwrap();
         let reply = packed.class == Class::Interactive;
         let sooner = packed.class != Class::Bulk;
         let trip = Duration::from_micros(1000 + (i as u64 * 1793) % 31000);
@@ -89,17 +89,17 @@ fn only_the_short_write_uses_a_brief_last() {
     .unwrap();
     let small = c.open("echo.test:7").unwrap();
     let bulk = c.open("echo.test:7").unwrap();
-    c.take_frames(&mut vec![], 1400).unwrap();
+    c.take_frames(&mut vec![], 1400, false).unwrap();
     c.write(bulk, &[22; 1400]).unwrap();
     c.write(small, &[11; 1300]).unwrap();
     c.streams.get_mut(&bulk).unwrap().lately = 3000;
     let mut pkt = vec![1, 0];
-    let packing = c.take_frames(&mut pkt, 1000).unwrap();
+    let packing = c.take_frames(&mut pkt, 1000, false).unwrap();
     assert_eq!(packing.class, Class::Interactive);
     assert_eq!(pkt[2], 26);
     assert!(packing.last);
     let mut tail = vec![];
-    let packed = c.take_frames(&mut tail, 1000).unwrap();
+    let packed = c.take_frames(&mut tail, 1000, false).unwrap();
     assert_eq!(packed.class, Class::Interactive);
     assert!(tail.len() < 400);
     assert_eq!(c.streams[&bulk].waiting_bytes, 1400);

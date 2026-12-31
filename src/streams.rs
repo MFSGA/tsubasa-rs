@@ -103,6 +103,10 @@ pub struct CodingStats {
     pub rerouted_repairs: u64,
     /// Disappearances from the active Streams path set.
     pub departed_paths: u64,
+    /// Bulk packets sent when the preferred path was blocked.
+    pub helper_sources: u64,
+    /// Repair packets sent on an eligible helper while the first path waited.
+    pub helper_repairs: u64,
     pub whole_repairs: u64,
     /// Reliable replies protected separately during bulk transfers.
     pub interactive_sources: u64,
@@ -899,9 +903,15 @@ impl Connection {
     /// Drain until None on input, writes and timer expiry. A retransmission uses
     /// a fresh authenticated tunnel counter and retains its stream packet number.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.poll_reserved(now, 0, 0)
+        self.poll_reserved(now, 0, 0, None)
     }
-    fn poll_reserved(&mut self, now: Instant, room: usize, link: usize) -> Option<Vec<u8>> {
+    fn poll_reserved(
+        &mut self,
+        now: Instant,
+        room: usize,
+        link: usize,
+        helper: Option<u16>,
+    ) -> Option<Vec<u8>> {
         if self.closed {
             return None;
         }
@@ -918,7 +928,7 @@ impl Connection {
         }
         // Unnumbered reports precede the reliable region. Budget them
         // before filling a LAST, but keep them out of the coded bytes.
-        let report = self.feedback.due.map(|at| {
+        let report = self.feedback.due.filter(|_| helper.is_none()).map(|at| {
             let (ack, expanded) = self.tally(now);
             (ack, expanded, self.clock.budget.is_none() || at <= now)
         });
@@ -944,7 +954,7 @@ impl Connection {
         {
             None
         } else {
-            self.poll_numbered(now, reserve + room + link)
+            self.poll_numbered(now, reserve + room + link, helper)
         };
         if self.pending.is_empty() && !self.encoder.owed() {
             self.encoder.stop(now, false, self.mtu);
@@ -992,7 +1002,12 @@ impl Connection {
             || self.encoder.has_brief()
             || self.clock.in_flight() && !self.pending.is_empty()
     }
-    fn poll_numbered(&mut self, now: Instant, reserve: usize) -> Option<Vec<u8>> {
+    fn poll_numbered(
+        &mut self,
+        now: Instant,
+        reserve: usize,
+        helper: Option<u16>,
+    ) -> Option<Vec<u8>> {
         self.encoder.burst_repair = false;
         if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
@@ -1052,8 +1067,13 @@ impl Connection {
             self.clock.wake = None;
             return None;
         }
-        let datagram = self.datagram_waits() && !self.encoder.owes_brief();
-        if !probe && !self.clock.open(now, self.mtu, self.service(datagram)) {
+        let datagram = helper.is_none() && self.datagram_waits() && !self.encoder.owes_brief();
+        let service = if helper.is_some() {
+            schedule::Service::Ordinary
+        } else {
+            self.service(datagram)
+        };
+        if !probe && !self.clock.open(now, self.mtu, service) {
             if self.clock.wake.is_none() {
                 let n = self.mtu + self.clock.budget.map_or(0, |b| b.overhead);
                 self.encoder.stop(now, true, n);
@@ -1086,7 +1106,11 @@ impl Connection {
                 return None;
             }
         }
-        if let Some(f) = self.encoder.parity(pn, now, self.mtu, p.len()) {
+        if (probe || helper.is_some() || !self.defer_bulk_repair())
+            && let Some(f) = self
+                .encoder
+                .repair_on(pn, self.mtu, p.len(), helper.unwrap_or(0))
+        {
             p.extend(f);
             self.pn = pn;
             return Some(p);
@@ -1095,7 +1119,7 @@ impl Connection {
             self.encoder.stop(now, true, self.mtu);
             return None;
         }
-        if self.take_datagram(&mut p, now) {
+        if helper.is_none() && self.take_datagram(&mut p, now) {
             self.pn = pn;
             return Some(p);
         }
@@ -1103,7 +1127,8 @@ impl Connection {
         if self.encoder.policy.whole(self.mtu) {
             room -= p.len() + 1 + 11;
         }
-        let request = self.desired_delay != 0
+        let request = helper.is_none()
+            && self.desired_delay != 0
             && (self.desired_every != self.requested_every
                 || self.desired_delay.abs_diff(self.requested_delay) * 4 >= self.requested_delay);
         if request {
@@ -1117,7 +1142,7 @@ impl Connection {
                 ],
             );
         }
-        let packed = self.take_frames(&mut p, room.saturating_sub(reserve))?;
+        let packed = self.take_frames(&mut p, room.saturating_sub(reserve), helper.is_some())?;
         if request {
             self.request_seq += 1;
             self.requested_delay = self.desired_delay;

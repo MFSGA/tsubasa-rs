@@ -1,5 +1,6 @@
 """Drive one session's Streams over two real UDP sockets, including a permanent path cut."""
 from contextlib import ExitStack
+from collections import deque
 import csv
 import heapq
 import select
@@ -16,6 +17,7 @@ FIELDS = ("client server run case flows echo_bytes elapsed_us echo_mbps ports si
           "up0 up1 down0 down1 cut_path lost_up lost_down after_up after_down first_reply_ms max_read_gap_ms").split() + COUNTERS
 
 
+FLIP = [f"fast_{phase}_{d}" for phase in ("first", "last") for d in ("up", "down")]
 SWAP = "first_cut first_lost_up first_lost_down first_after_up first_after_down first_gap_ms".split()
 
 
@@ -30,7 +32,8 @@ def trial(client, server, mode, run=1):
 
         def launch(lang, role, addr):
             exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
-            p = subprocess.Popen([exe, role, addr, "lanes"], stdout=subprocess.PIPE, text=True)
+            name = "flip" if mode == "flip" and lang == "Rust" and role == "client" else "lanes"
+            p = subprocess.Popen([exe, role, addr, name], stdout=subprocess.PIPE, text=True)
             resources.callback(stop, p)
             return p
 
@@ -46,6 +49,8 @@ def trial(client, server, mode, run=1):
         pending, serial = [], 0
         first_cut, first_stats = None, []
         free = [0., 0.]
+        arrived = [[0., 0.], [0., 0.]]
+        coverage = [[deque(maxlen=1024) for _ in range(2)] for _ in range(2)]
         start = time.monotonic()
         while c.poll() is None:
             now = time.monotonic()
@@ -98,13 +103,24 @@ def trial(client, server, mode, run=1):
                 if path == cut:
                     lost[down] += 1
                     continue
+                half = int(sum(large[1]) >= 2800)
+                faster = path == (int(down) ^ half)
                 if len(data) >= 800:
+                    if mode == "flip":
+                        coverage[half][down].append(faster)
                     large[down][path] += 1
                     if cut is not None:
                         after[down] += 1
                         if down and gap is None:
                             gap = round(1000 * (time.monotonic()-cut_at), 3)
-                if mode == "swap":
+                if mode == "flip":
+                    serial += 1
+                    free[down] = max(free[down], time.monotonic()) + len(data)/6_000_000
+                    due = free[down] + (.002 if faster else .014)
+                    # Keep FIFO order within a path as the delays change.
+                    arrived[down][path] = max(arrived[down][path], due)
+                    heapq.heappush(pending, (arrived[down][path], serial, tx, data, dst))
+                elif mode == "swap":
                     serial += 1
                     free[down] = max(free[down], time.monotonic()) + len(data)/4_000_000
                     heapq.heappush(pending, (free[down]+.004, serial, tx, data, dst))
@@ -124,21 +140,32 @@ def trial(client, server, mode, run=1):
             raise RuntimeError(("first outage not observed", first_stats, cut))
         if mode in ("cut", "swap") and (min(after) < 512 or not sum(lost) or gap is None):
             raise RuntimeError(("insufficient traffic after interruption", large, lost, after, gap))
+        helper = ["", ""]
+        if mode == "flip" and client == "Rust":
+            helper = list(map(int, line[3:5]))
+            del line[3:5]
         us = int(line[3])
         result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
                   *large[0], *large[1], cut, *lost, *after, gap, int(line[4]) / 1000, *counters(client, line[5:])]
         result.extend(first_stats)
+        if mode == "flip":
+            for rows in coverage:
+                for entries in rows:
+                    if len(entries) != 1024:
+                        raise RuntimeError(("short change window", large, len(entries)))
+                    result.append(sum(entries))
+            result.extend(helper)
         print(*result, flush=True)
         return result
 
 
 if __name__ == "__main__":
     scenarios = sys.argv[3:] or ["clean", "skew", "cut"]
-    if scenarios != ["swap"] and not set(scenarios) <= {"clean", "skew", "cut"}:
+    if scenarios not in (["swap"], ["flip"]) and not set(scenarios) <= {"clean", "skew", "cut"}:
         raise ValueError(scenarios)
     with open(sys.argv[1], "w") as out:
         w = csv.writer(out, lineterminator="\n")
-        w.writerow(FIELDS + (SWAP if scenarios == ["swap"] else []))
+        w.writerow(FIELDS + (SWAP if scenarios == ["swap"] else FLIP + ["helper_sources", "helper_repairs"] if scenarios == ["flip"] else []))
         for it in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for case in scenarios:
                 for pair in PAIRS:

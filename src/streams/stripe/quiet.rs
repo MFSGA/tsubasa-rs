@@ -72,15 +72,20 @@ impl Block {
 }
 
 impl Encoder {
-    pub(super) fn next_repair(&self) -> Option<&Block> {
+    pub(super) fn next_repair(&self, avoid: u16) -> Option<&Block> {
         self.blocks
             .values()
-            .filter(|b| b.due > 0)
+            .filter(|b| b.due > 0 && avoid & (1 << b.lane) == 0)
             .min_by_key(|b| (b.brief.is_none(), !b.sooner && b.size > 512))
     }
 
+    pub(in crate::streams) fn bulk_owed(&self) -> bool {
+        self.next_repair(0)
+            .is_some_and(|b| b.brief.is_none() && !b.sooner && b.size > 512)
+    }
+
     pub(in crate::streams) fn prompt(&self) -> Option<bool> {
-        self.next_repair().map(|b| b.tail)
+        self.next_repair(0).map(|b| b.tail)
     }
 
     pub(in crate::streams) fn stop(&mut self, now: Instant, held: bool, size: usize) {

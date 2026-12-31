@@ -356,9 +356,13 @@ impl Encoder {
             self.expire_stop(lane, now, mtu);
         }
     }
+    #[cfg(test)]
     pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize, head: usize) -> Option<Vec<u8>> {
         self.expire(pn, now, mtu);
-        let first = self.next_repair()?.members[0].0;
+        self.repair_on(pn, mtu, head, 0)
+    }
+    pub fn repair_on(&mut self, pn: u64, mtu: usize, head: usize, avoid: u16) -> Option<Vec<u8>> {
+        let first = self.next_repair(avoid)?.members[0].0;
         let b = self.blocks.get_mut(&first).unwrap();
         self.stats.interactive_repairs += u64::from(b.interactive);
         // The watermark can be in an older stripe than the one we

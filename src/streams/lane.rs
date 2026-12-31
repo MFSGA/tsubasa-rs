@@ -215,11 +215,12 @@ impl Picker {
         demand: Demand,
         now: Instant,
         alternate: bool,
-    ) -> View {
+    ) -> (View, bool) {
         let Demand {
             size,
             all,
             ready: _,
+            bulk_repair: _,
             short,
             windows,
             left,
@@ -251,6 +252,10 @@ impl Picker {
                 }
             }
             self.quick = Some(best.path.id);
+            // Avoid shifting a bulk repair to a fast but unmeasured path.
+            if demand.bulk_repair && !best.path.policy.loss.sampled() {
+                best = main;
+            }
         } else if left <= window {
             let mut soon = main
                 .arrival(size, windows, now)
@@ -269,7 +274,8 @@ impl Picker {
                 }
             }
         }
-        if alternate && all > 0 && best.blocked(size, windows, now) {
+        let mut helper = false;
+        if alternate && all > 0 && best.blocked(size + best.path.budget.overhead, windows, now) {
             let other = views
                 .iter()
                 .map(|p| lane(clock, p))
@@ -278,10 +284,11 @@ impl Picker {
                 })
                 .min_by_key(|p| p.arrival(size, 1, now));
             if let Some(alternative) = other {
+                helper = true;
                 best = alternative
             }
         }
-        self.search.adjust(best.path, main.path)
+        (self.search.adjust(best.path, main.path), helper)
     }
     fn eligible(
         &self,
@@ -315,6 +322,7 @@ struct Demand {
     size: usize,
     all: usize,
     short: bool,
+    bulk_repair: bool,
     ready: usize,
     windows: usize,
     left: usize,
@@ -403,7 +411,7 @@ impl Connection {
         let long = self.steady_demand(&m);
         self.clock.long = long;
         let d = self.demand();
-        let first = self.picker.first(views, &self.clock, d, now, false);
+        let (first, _) = self.picker.first(views, &self.clock, d, now, false);
         let mut offers = [None; crate::auth::PATHS];
         for v in views {
             let l = lane(&self.clock, v);
@@ -436,24 +444,22 @@ impl Connection {
     fn demand(&self) -> Demand {
         let id = self.choose().map(|n| self.scheduled[n]);
         let first = id.and_then(|id| self.pending.get(&id));
-        let short = self.encoder.owed()
+        let repair = self.encoder.owed() && !self.defer_bulk_repair();
+        let short = repair
             || self.moved
             || self.announce
             || first.is_none_or(|q| q.front().is_some_and(|p| p.tag() == 10));
         let left = id
             .and_then(|id| self.streams.get(&id))
             .map_or(0, |s| s.waiting_bytes);
-        let windows = if self.encoder.prompt().unwrap_or_else(|| self.waiting()) {
-            2
-        } else {
-            1
-        };
+        let windows = if self.prompt_send() { 2 } else { 1 };
         Demand {
             ready: self.scheduled.len(),
             size: self.mtu,
             all: self.queued,
             left,
             short,
+            bulk_repair: repair && self.encoder.bulk_owed(),
             windows,
         }
     }
@@ -467,7 +473,17 @@ impl Connection {
         reports: usize,
     ) -> R<Option<Transmission>> {
         let demand = self.demand();
-        let view = self.picker.first(views, &self.clock, demand, now, true);
+        let alternate = !self.moved
+            && !self.announce
+            && self.clock.forced == 0
+            && self.behind().is_some()
+            && !self.datagram_waits()
+            && !self.encoder.owes_brief()
+            && !(self.needs_probe() && self.clock.deadline().is_some_and(|at| at <= now));
+        let (view, helper) = self
+            .picker
+            .first(views, &self.clock, demand, now, alternate);
+        let avoid = helper.then_some(self.picker.present & !(1 << view.id));
         self.clock.lane = view.id;
         self.clock.slow = views
             .iter()
@@ -478,12 +494,14 @@ impl Connection {
         self.install_budget(view.budget)?;
         self.set_policy(view.policy);
         let before = self.pn;
-        let duplicate = remaining > 1
+        let duplicate = !helper
+            && remaining > 1
             && views.len() > 1
             && view.policy.compact
             && !self.encoder.owed()
             && (self.waiting() || self.queued > 0 && self.queued <= 4 * self.mtu);
-        let Some(data) = self.poll_reserved(now, if duplicate { copy::ROOM } else { 0 }, reports)
+        let Some(data) =
+            self.poll_reserved(now, if duplicate { copy::ROOM } else { 0 }, reports, avoid)
         else {
             if self.queued > 0 {
                 for other in views {
@@ -501,6 +519,13 @@ impl Connection {
             }
             return Ok(None);
         };
+        if helper && before != self.pn {
+            if self.sent.contains_key(&self.pn) {
+                self.encoder.stats.helper_sources += 1;
+            } else if wire::carries(&data) {
+                self.encoder.stats.helper_repairs += 1;
+            }
+        }
         if before != self.pn
             && let Some(main) = views.iter().find(|p| Some(p.id) == self.picker.main)
         {
@@ -677,4 +702,76 @@ fn path_reports_share_the_packet_but_are_charged_outside_the_stream() {
             tx.data.len() + reserved + views[0].budget.overhead
         );
     }
+}
+
+#[test]
+fn choice_trace() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    for i in 0..1024usize {
+        let n = 1 + i * 353 % 70000;
+        let mut clock = Clock::default();
+        let mut picker = Picker {
+            main: Some(0),
+            ..Default::default()
+        };
+        let mut views = [example(0), example(1), example(2)];
+        for (j, v) in views.iter_mut().enumerate() {
+            if j != 0 {
+                picker.search.allow_helper(j);
+            }
+            v.budget.window = 26000 + j * 4000;
+            v.budget.srtt = ms((12 + j * 7) as u64);
+            v.budget.variation = ms(((i + 3 * j) % 5) as u64);
+            v.bandwidth = 1e6 + ((i * 43 + 129 * j) % 665) as f64 * 1e4;
+            v.filled = i % 4 != 0;
+            v.low = (((i * 7 + j * 3) % 17) as i64 - 5) * 1_000_000;
+            v.out = v.low + ((i + j * 7) % 11) as i64 * 1_000_000;
+            v.own_loss = ((i + j) % 5) as f64 / 100.;
+            clock.ticks[j].bytes = (i * 257 + j * 4571) % 41000;
+            clock.ticks[j].next = Some(now + ms(((i + 3 * j) % 8) as u64));
+        }
+        let two = i % 3 > 0;
+        let d = Demand {
+            size: 1400,
+            left: n,
+            ready: if two { 2 } else { 1 },
+            all: n + if two { 56000 } else { 0 },
+            windows: if two && n <= 5600 { 2 } else { 1 },
+            short: false,
+            bulk_repair: false,
+        };
+        let m = picker.main(&views, &clock, 1400, d.all, now);
+        let (first, _) = picker.first(&views, &clock, d, now, false);
+        let (best, behind) = picker.first(&views, &clock, d, now, true);
+        println!("pick {i} {} {} {} {behind}", m.id, first.id, best.id);
+    }
+}
+
+#[test]
+fn helper_takes_bulk_bytes_and_leaves_control_and_short_work_for_first() {
+    let mut c = Connection::new(9, true);
+    let bulk = c.open("bulk").unwrap();
+    c.write(bulk, &[5; 12000]).unwrap();
+    let short = c.open("reply").unwrap();
+    c.write(short, &[3; 320]).unwrap();
+    c.streams.get_mut(&bulk).unwrap().lately = 12000;
+    let t = Instant::now();
+    let mut views = [example(0), example(1)];
+    views[1].low += 11_000_000;
+    views[1].out = views[1].low;
+    c.prepare_paths(&views, 2, t);
+    c.picker.search.allow_helper(1);
+    c.clock.ticks[0].next = Some(t + Duration::from_millis(8));
+    c.feedback.received(t, true, true);
+    let before = c.streams[&short].waiting_bytes;
+    let tx = c.poll_on(&views, t, 2, 21).unwrap().unwrap();
+    assert_eq!(tx.id, 1);
+    assert!(tx.copies.is_empty());
+    assert_eq!(c.feedback.due, Some(t));
+    assert_ne!(tx.data[0], 0);
+    assert_eq!(c.streams[&short].waiting_bytes, before);
+    assert!(c.streams[&bulk].waiting_bytes < 12000);
+    assert_eq!(c.encoder.stats.interactive_sources, 0);
+    assert_eq!(c.encoder.stats.helper_sources, 1);
 }

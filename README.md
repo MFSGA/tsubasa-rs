@@ -295,6 +295,12 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
+When the preferred path is paced or has a full send window, a helper
+path can take bytes from a busy stream. Short responses and feedback can
+then wait for the preferred path. The sender also accounts for repairs
+sent on a helper. Inspect `CodingStats::helper_sources` and
+`CodingStats::helper_repairs` to see how often this happens.
+
 For concurrent reliable streams, a stream sending less than half the
 recent maximum can have its replies protected separately on Cap312.
 The budget begins at one bandwidth-delay product. Incoming data resets

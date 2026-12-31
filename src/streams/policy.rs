@@ -19,6 +19,9 @@ pub(crate) struct Loss {
 }
 
 impl Loss {
+    pub(super) fn sampled(&self) -> bool {
+        self.seen >= 64
+    }
     pub fn remember(&mut self, p: f64) {
         if p > 0. && self.seen == 0 {
             self.seen = 64;

@@ -381,6 +381,22 @@ impl Connection {
             .min_by_key(|&(_, id)| self.priority(*id))
             .map(|(i, _)| i)
     }
+    // A helper has room while the preferred path is pacing. Keep the
+    // short reply, control frames and feedback on the preferred path.
+    pub(super) fn behind(&self) -> Option<usize> {
+        self.scheduled
+            .iter()
+            .enumerate()
+            .filter(|&(_, id)| matches!(self.pending[id][0].tag(), 1 | 5))
+            .max_by_key(|&(_, id)| self.streams.get(id).map_or(0, |s| s.lately))
+            .map(|(index, _)| index)
+    }
+    pub(super) fn defer_bulk_repair(&self) -> bool {
+        self.encoder.bulk_owed() && self.waiting()
+    }
+    pub(super) fn prompt_send(&self) -> bool {
+        self.defer_bulk_repair() || self.encoder.prompt().unwrap_or_else(|| self.waiting())
+    }
     pub(super) fn datagram_waits(&self) -> bool {
         self.clock.budget.is_some()
             && self.encoder.policy.compact
@@ -394,7 +410,7 @@ impl Connection {
             && (datagram || self.encoder.owes_brief())
         {
             Service::Brief(self.encoder.brief_flight(b.overhead))
-        } else if self.encoder.prompt().unwrap_or_else(|| self.waiting()) {
+        } else if self.prompt_send() {
             Service::Prompt
         } else {
             Service::Ordinary
@@ -433,21 +449,28 @@ impl Connection {
     }
     // Only the last frame can omit its data length and include the
     // membership in a fixed three-byte trailer.
-    pub(super) fn take_frames(&mut self, packet: &mut Vec<u8>, room: usize) -> Option<Packing> {
+    pub(super) fn take_frames(
+        &mut self,
+        packet: &mut Vec<u8>,
+        room: usize,
+        helper: bool,
+    ) -> Option<Packing> {
         let begin = packet.len();
         let mut last = false;
         let mut class = None;
         let busiest = self.streams.values().map(|s| s.lately).max().unwrap_or(0);
         let worth = self.worth();
         for _ in 0..64 {
-            let Some(index) = self.choose() else { break };
+            let Some(index) = (if helper { self.behind() } else { self.choose() }) else {
+                break;
+            };
             let id = self.scheduled[index];
             let available = room.saturating_sub(packet.len());
             let next = self.pending.get_mut(&id)?.front_mut()?;
             let old = next.len();
             // Control frames can ride with either class. Once stream
             // content starts, keep the two recovery deadlines separate.
-            let kind = if matches!(next.tag(), 1 | 5) {
+            let kind = if !helper && matches!(next.tag(), 1 | 5) {
                 self.streams.get(&id).map(|s| s.class(busiest, worth))
             } else {
                 None

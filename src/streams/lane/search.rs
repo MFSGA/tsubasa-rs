@@ -212,6 +212,10 @@ impl Search {
             self.tracks[id].helps = helped;
         }
     }
+    #[cfg(test)]
+    pub(super) fn allow_helper(&mut self, id: usize) {
+        self.tracks[id].helps = true;
+    }
     pub fn uses(&self, id: usize) -> bool {
         self.tracks[id].helps || self.trial.as_ref().is_some_and(|t| t.id == id)
     }

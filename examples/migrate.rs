@@ -187,7 +187,7 @@ fn server(addr: SocketAddr, expected: usize, mode: Option<&str>) -> R<()> {
 }
 
 fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
-    let two_paths = mode == Some("lanes");
+    let two_paths = matches!(mode, Some("lanes" | "flip"));
     let rpc = mode == Some("rpc");
     let moving = !rpc && !two_paths;
     let count = if rpc { 4 } else { N };
@@ -362,6 +362,9 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
             }
             if two_paths {
                 print!("lanes {N} {got} ");
+                if mode == Some("flip") {
+                    print!("{} {} ", stats.helper_sources, stats.helper_repairs);
+                }
             } else {
                 print!("migrated {N} {got} ");
                 for offset in at {
