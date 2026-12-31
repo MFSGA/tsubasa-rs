@@ -314,6 +314,19 @@ the peer size declaration. A temporary padding exclusion or FEC reserve
 only reduces the packet payload. Refreshing the stream estimate mutates the
 session because the controller needs the connection's current backlog.
 
+### Startup and loss below capacity
+
+`PathMetrics::phase` exposes `CongestionPhase` when the controller is
+enabled. If a startup ends with loss and no clear queue growth, the
+sender lets its queue drain. It then measures loss below the estimated
+capacity, initially at 0.75 of that rate. After at least 32 packets'
+worth of feedback it compares that sample to the last two startup
+rounds. A significant loss excess during startup can establish a rate
+ceiling. Similar loss at both rates can restart growth. `line_loss`
+reports the current below-capacity estimate, including any seed from
+a successful handover. The loss allowance stops when steady traffic
+loses substantially more than that baseline.
+
 ## Path selection
 
 Call `Session::add_path` with a connected socket per extra path. The

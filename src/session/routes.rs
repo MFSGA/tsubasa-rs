@@ -276,6 +276,11 @@ pub struct PathMetrics {
     /// Delivery model in bytes per second. Zero before the first rate sample.
     pub bandwidth: f64,
     pub congestion_window: u64,
+    /// No phase until congestion control is enabled on this path.
+    pub phase: Option<CongestionPhase>,
+    /// Loss estimate below capacity. None until the first measurement
+    /// or an accepted estimate from the previous session.
+    pub line_loss: Option<f64>,
     /// Application supply is currently limiting delivery measurements.
     pub application_limited: bool,
     /// Estimated scheduling delay to keep in reserve while pacing Streams.
@@ -346,6 +351,8 @@ impl Session {
                 own_samples: r.path.rates.selection().1,
                 bandwidth: r.path.pacer.as_ref().map_or(0., |p| p.bandwidth()),
                 mss,
+                phase: r.path.pacer.as_ref().map(|p| p.phase()),
+                line_loss: r.path.pacer.as_ref().and_then(|p| p.random_loss()),
                 congestion_window: r.path.pacer.as_ref().map_or(0, |p| p.window()),
                 resume: r
                     .path

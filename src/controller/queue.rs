@@ -10,7 +10,7 @@ pub(super) struct Trend {
     mean: Duration,
     dev: Duration,
     peak: Duration,
-    queued: bool,
+    pub(super) queued: bool,
 }
 impl Controller {
     pub(crate) fn gap(&mut self, delay: Duration) {

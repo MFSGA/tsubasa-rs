@@ -324,12 +324,15 @@ pub(super) fn streams_pair() -> (Session, Session) {
                 b.send(&p).unwrap();
             }
             if let Some(link) = peer {
-                return link;
+                // The initiator transmits redundant pieces before reading
+                // any reply. Retain its peer until that flight has finished.
+                return (link, b);
             }
         }
     });
     let client = HybridCache::default().dial_streams(&a, &[9; 32]).unwrap();
-    (client, worker.join().unwrap())
+    let (server, _socket) = worker.join().unwrap();
+    (client, server)
 }
 
 #[cfg(test)]

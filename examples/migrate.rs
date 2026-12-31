@@ -212,9 +212,13 @@ fn server(addr: SocketAddr, expected: usize, mode: Option<&str>) -> R<()> {
 }
 
 fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
-    let two_paths = matches!(mode, Some("lanes" | "flip" | "gaps"));
+    let two_paths = matches!(mode, Some("lanes" | "flip" | "gaps" | "rate"));
     let rpc = mode == Some("rpc");
     let moving = !rpc && !two_paths;
+    let mut drain = None;
+    let mut restarted = false;
+    let mut known = None;
+    let mut below = None;
     let count = if rpc { 4 } else { N };
     let (milestones, limits): (&[usize], &[usize]) = if mode == Some("series") {
         (
@@ -369,6 +373,21 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
             }
         }
         work |= active.flush(&sockets.last().unwrap().1, addr)? != 0;
+        if mode == Some("rate") {
+            use tsubasa_wire_research::session::CongestionPhase;
+            let path = active.session().paths().next().ok_or("missing path")?;
+            match path.phase {
+                Some(CongestionPhase::Drain) => {
+                    drain.get_or_insert_with(|| start.elapsed().as_micros());
+                }
+                Some(CongestionPhase::Startup) if drain.is_some() => restarted = true,
+                _ => {}
+            }
+            if let Some(loss) = path.line_loss {
+                known.get_or_insert_with(|| start.elapsed().as_micros());
+                below = Some(loss);
+            }
+        }
         if finished[..count + usize::from(rpc)].iter().all(|v| *v)
             && (!moving || switch.is_none() && at.len() == milestones.len())
         {
@@ -389,6 +408,15 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
                 print!("lanes {N} {got} ");
                 if mode == Some("gaps") {
                     print!("{} ", stats.gap_groups);
+                }
+                if mode == Some("rate") {
+                    print!(
+                        "{} {} {} {:.6} ",
+                        drain.unwrap_or_default(),
+                        u8::from(restarted),
+                        known.unwrap_or_default(),
+                        below.unwrap_or(-1.)
+                    );
                 }
                 if mode == Some("flip") {
                     print!("{} {} ", stats.helper_sources, stats.helper_repairs);

@@ -23,11 +23,11 @@ impl Fate {
     pub fn loss(self) -> f64 {
         self.lost / self.sent.max(1.)
     }
-    fn add(&mut self, other: Self) {
+    pub(super) fn add(&mut self, other: Self) {
         self.sent += other.sent;
         self.lost += other.lost;
     }
-    fn age(&mut self, by: f64) {
+    pub(super) fn age(&mut self, by: f64) {
         self.sent *= by;
         self.lost *= by;
     }
@@ -53,7 +53,6 @@ pub(super) struct History {
     raised: bool,
     wait: u32,
     clean: u32,
-    quiet: [Fate; 2],
 }
 impl Controller {
     pub fn origin(&mut self, limited: bool) -> Origin {
@@ -70,6 +69,7 @@ impl Controller {
         let phase = match self.mode {
             Mode::Startup => None,
             _ if limited && gain <= 1. => Some(0),
+            Mode::Drain if self.line.drained => Some(0),
             Mode::ProbeBw => Some(if gain < 1. {
                 0
             } else if gain > 1. {
@@ -102,10 +102,10 @@ impl Controller {
         };
         self.round_fate.add(fate);
         let Some(phase) = origin.phase else { return };
-        let h = &mut self.history;
         if phase < 2 {
-            h.quiet[phase].add(fate);
+            self.record_line(phase, fate);
         }
+        let h = &mut self.history;
         if phase == 1 {
             h.cruise.add(fate);
         }
@@ -125,34 +125,8 @@ impl Controller {
             h.variance = (1. - weight) * (h.variance + weight * delta * delta);
             h.cruise = Fate::default();
         }
-        if h.quiet[0].sent * 0.875 >= 64. * mss {
-            for f in &mut h.quiet {
-                f.age(0.875);
-            }
-        }
     }
-    pub fn random_loss(&self) -> Option<f64> {
-        let low = self.history.quiet[0];
-        (low.sent >= self.first()).then(|| low.loss())
-    }
-    pub(super) fn seed_loss(&mut self, loss: f64) {
-        if loss > 0. && self.random_loss().is_none() {
-            self.history.quiet[0] = Fate {
-                sent: 65536.,
-                lost: loss * 65536.,
-            };
-        }
-    }
-    pub(super) fn loss_factor(&self) -> f64 {
-        let [low, steady] = self.history.quiet;
-        let loss = low.loss();
-        if low.sent < self.first() || loss >= 1. || steady.loss() > loss + 0.02f64.max(loss / 2.) {
-            1.
-        } else {
-            1. / (1. - loss)
-        }
-    }
-    fn reset_ceiling(&mut self, value: f64) {
+    pub(super) fn reset_ceiling(&mut self, value: f64) {
         self.ceiling = Some(value);
         self.rates.clear();
         self.rates.push_back((self.bw_round, value));

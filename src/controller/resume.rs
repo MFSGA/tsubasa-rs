@@ -63,6 +63,9 @@ impl Controller {
             ResumeStatus::Trial | ResumeStatus::Validating
         )
     }
+    pub(super) fn has_resume_ceiling(&self) -> bool {
+        self.resume.filled_at.is_some()
+    }
     pub(super) fn reached_previous_rate(&self) -> bool {
         self.resume
             .filled_at

@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from collections import deque
 import csv
 import heapq
+import random
 import select
 import socket
 import subprocess
@@ -23,6 +24,11 @@ START = ("open_ms reply_ms first_up_bytes first_down_bytes first_bulk_up_ms "
 SWAP = "first_cut first_lost_up first_lost_down first_after_up first_after_down first_gap_ms".split()
 
 
+RATES = {"clear", "line", "fifo"}
+TRAFFIC = ("wire_up wire_down peak_up_ms peak_down_ms rust_drain_us "
+           "rust_restarted rust_measured_us rust_line_loss").split()
+
+
 def trial(client, server, mode, run=1):
     if HOST != "127.0.0.1":
         raise ValueError("local fixture")
@@ -35,6 +41,8 @@ def trial(client, server, mode, run=1):
         def launch(lang, role, addr):
             exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
             name = mode if mode in ("flip", "gaps") and lang == "Rust" and role == "client" else "lanes"
+            if mode in RATES and lang == "Rust" and role == "client":
+                name = "rate"
             p = subprocess.Popen([exe, role, addr, name], stdout=subprocess.PIPE, text=True)
             resources.callback(stop, p)
             return p
@@ -62,6 +70,9 @@ def trial(client, server, mode, run=1):
         free = [0., 0.]
         arrived = [[0., 0.], [0., 0.]]
         coverage = [[deque(maxlen=1024) for _ in range(2)] for _ in range(2)]
+        rng = [random.Random(run * 10 + i) for i in range(2)]
+        wire_bytes = [0, 0]
+        peak = [0., 0.]
         start = time.monotonic()
         while c.poll() is None:
             now = time.monotonic()
@@ -151,7 +162,23 @@ def trial(client, server, mode, run=1):
                         after[down] += 1
                         if down and gap is None:
                             gap = round(1000 * (time.monotonic()-cut_at), 3)
-                if mode == "flip":
+                if mode in RATES:
+                    # Both paths share service in each direction. No
+                    # artificial reordering, even on the loss-only run.
+                    wire_bytes[down] += len(data)
+                    now = time.monotonic()
+                    free[down] = max(now, free[down])
+                    if mode == "fifo" and free[down] - now + len(data)/8_000_000 > 32768/8_000_000:
+                        lost[down] += 1
+                        continue
+                    free[down] += len(data)/8_000_000
+                    peak[down] = max(peak[down], free[down] - now)
+                    if mode == "line" and len(data) >= 800 and rng[down].randrange(23) == 0:
+                        lost[down] += 1
+                        continue
+                    serial += 1
+                    heapq.heappush(pending, (free[down]+.004, serial, tx, data, dst))
+                elif mode == "flip":
                     serial += 1
                     free[down] = max(free[down], time.monotonic()) + len(data)/6_000_000
                     due = free[down] + (.002 if faster else .014)
@@ -192,12 +219,23 @@ def trial(client, server, mode, run=1):
             if min(lost) < 40 or min(held) < 20:
                 raise ValueError(("missing gaps", lost, held))
             closed = int(line.pop(3)) if client == "Rust" else ""
+        model = [""] * 4
+        if mode in RATES and client == "Rust":
+            model = line[3:7]
+            del line[3:7]
         us = int(line[3])
         result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
                   *large[0], *large[1], cut, *lost, *after, gap, int(line[4]) / 1000, *counters(client, line[5:])]
         result.extend(first_stats)
         if mode == "gaps":
             result.extend([*skipped[0], *skipped[1], *held, closed])
+        if mode in RATES:
+            if (min(wire_bytes) < SIZE or min(map(sum, large)) < 1000
+                    or mode == "line" and min(lost) < 100
+                    or mode == "fifo" and (sum(lost) == 0 or max(peak) > .004097)
+                    or mode == "clear" and sum(lost)):
+                raise RuntimeError(("traffic profile missing", mode, wire_bytes, large, peak, lost))
+            result.extend([*wire_bytes, *(round(d * 1000, 3) for d in peak), *model])
         if opened:
             # Contact is bidirectional on both sockets. The scheduler can
             # keep the secondary for reports alone after the opening loss.
@@ -224,7 +262,9 @@ def trial(client, server, mode, run=1):
 if __name__ == "__main__":
     scenarios = sys.argv[3:] or ["clean", "skew", "cut"]
     joining = set(scenarios) <= {"start", "start_loss"}
-    if scenarios not in (["swap"], ["flip"], ["gaps"]) and not joining and not set(scenarios) <= {"clean", "skew", "cut", "cut0", "cut1"}:
+    rates = set(scenarios) <= RATES
+    if (scenarios not in (["swap"], ["flip"], ["gaps"]) and not joining and not rates
+            and not set(scenarios) <= {"clean", "skew", "cut", "cut0", "cut1"}):
         raise ValueError(scenarios)
     with open(sys.argv[1], "w") as out:
         w = csv.writer(out, lineterminator="\n")
@@ -233,7 +273,7 @@ if __name__ == "__main__":
             "swap": SWAP,
             "gaps": "lost_up0 lost_up1 lost_down0 lost_down1 held_up held_down rust_gap_groups".split(),
         }
-        w.writerow(FIELDS + (START if joining else columns.get(scenarios[0], [])))
+        w.writerow(FIELDS + (TRAFFIC if rates else START if joining else columns.get(scenarios[0], [])))
         for it in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for case in scenarios:
                 for pair in PAIRS:

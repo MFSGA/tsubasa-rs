@@ -140,6 +140,9 @@ impl Pacer {
     pub fn status(&self) -> ResumeStatus {
         self.model.resume_status()
     }
+    pub fn phase(&self) -> crate::controller::Mode {
+        self.model.phase()
+    }
     pub fn random_loss(&self) -> Option<f64> {
         self.model.random_loss()
     }

@@ -522,6 +522,16 @@ finding stalls and regressions. They do not characterize a physical link.
   Repeated profiles and both regular discovery cases passed. The separate
   [dense test](paired/dense.csv) took 16.424, 16.474 and 43.909 s and
   Rust→Rust timed out after 90 s (3,980/8,752 search responses).
+- [Checking startup loss](line/summary.csv) matched 12,288 Go transitions
+  across 1,024 histories, including 5,051 differences in the preceding
+  build. The 60 [stress transfers](line/rate.csv) delivered 480 MiB.
+  Median goodput was 56.128 / 57.115 / 56.872 / 57.613 Mbit/s without
+  loss, 38.842 / 36.050 / 34.290 / 30.845 under random loss, and
+  48.193 / 44.549 / 48.539 / 46.943 with a 32 KiB FIFO. The preceding
+  [36 runs](line/before.csv) lack the new controller fields.
+  [UDP overload](line/load.csv) returned 4,500 of 4,500 payloads per
+  pairing. Rust to Rust again timed out on the separate [dense size
+  filter](line/dense.csv) at 90 s with 3,985 of 8,766 replies.
 
 ## Migration fixture
 
@@ -841,6 +851,25 @@ of inverted replies and EOF across sixteen streams on one session.
 `up0` through `down1` count packets before these losses. `held_up` and
 `held_down` count delayed packets. `rust_gap_groups` counts groups
 closed early by a selective report at the Rust client.
+
+## Congestion with and without a loss-free queue
+
+Run `python3 -B interop/lanes.py out.csv 5 clear line fifo` for two paths
+sharing an 8,000,000 B/s service rate in each direction, plus 4 ms delay.
+All cases use 16 reliable streams and verify every one of the 8 MiB of
+complemented bytes and all stream ends. The clear case has no deliberate
+drops. The line case uses separate seeded draws in each direction to
+discard one in 23 packets of at least 800 bytes on average, after service.
+The FIFO case instead drops arrivals that would exceed 32 KiB queued
+for service. It includes short packets in the queue. Peak time includes
+the serialization of the current packet. Wire bytes include drops.
+
+The Rust client also samples the primary path's controller after each
+flush. The drain and measurement columns record the first observations
+in microseconds. Zero means the phase was not observed. The restart flag
+records a return to startup, and -1 for line loss means the model never
+published a low-rate sample. These snapshots can miss transitions within
+a flush. The deterministic loss comparison checks each transition.
 
 ## Changing the reverse path limit
 

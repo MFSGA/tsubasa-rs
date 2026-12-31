@@ -1,5 +1,6 @@
 //! Per-path delivery model. Its clock is passed in by the report consumer.
 mod cycle;
+mod line;
 mod queue;
 mod resume;
 pub(crate) use cycle::Origin;
@@ -19,8 +20,10 @@ const MSS: f64 = crate::DEFAULT_WIRE as f64;
 const FIRST: f64 = 32. * MSS;
 const HORIZON: Duration = Duration::from_secs(10);
 
+/// Phase of the delivery-rate controller on one path.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+#[non_exhaustive]
+pub enum Mode {
     #[default]
     Startup,
     Drain,
@@ -90,6 +93,7 @@ pub(crate) struct Controller {
     probe_from: Option<u64>,
     probe_min: Option<Duration>,
     history: History,
+    line: line::Line,
     round_fate: Fate,
     round_at: Option<Instant>,
     delivered_rate: f64,
@@ -136,6 +140,9 @@ impl Controller {
     }
     fn first(&self) -> f64 {
         crate::INITIAL_PACKETS as f64 * self.mss()
+    }
+    pub(crate) fn phase(&self) -> Mode {
+        self.mode
     }
     // Packets sent while probing for extra capacity cannot be used to
     // judge the underlying path against a lightly loaded alternative.
@@ -209,6 +216,7 @@ impl Controller {
         match self.mode {
             Mode::Startup if self.holding() => 1.,
             Mode::Startup => START,
+            Mode::Drain if self.line.drained => 0.75,
             Mode::Drain => 1. / START,
             Mode::ProbeBw if !self.skip && self.phase == 0 => 1. + self.gain_delta,
             Mode::ProbeBw if !self.skip && self.phase == 1 => (1. - self.gain_delta).max(0.25),
@@ -347,49 +355,44 @@ impl Controller {
         } else {
             (fate.sent - fate.lost) / elapsed.as_secs_f64()
         };
+        self.line_round(fate);
         self.finish_round();
         let growth = queue.unwrap_or_default().saturating_sub(self.last_queue);
         if let Some(value) = queue {
             self.last_queue = value;
         }
-        if self.mode != Mode::Startup || self.holding() || s.limited {
-            return;
-        }
-        if self.reached_previous_rate() {
-            self.filled = true;
+        if self.mode != Mode::Startup || self.holding() {
             return;
         }
         let peak = self.bandwidth();
-        if peak >= 1.25 * self.growth {
-            self.growth = peak;
-            self.flat = 0;
-        } else {
-            self.flat += 1;
-        }
-        self.filled = self.flat >= 3
-            || !elapsed.is_zero()
+        if !s.limited && !self.filled {
+            if self.reached_previous_rate() {
+                self.filled = true;
+            } else if peak >= 1.25 * self.growth {
+                self.growth = peak;
+                self.flat = 0;
+            } else {
+                self.flat += 1;
+                self.filled = self.flat >= 3;
+            }
+            self.filled |= !elapsed.is_zero()
                 && growth > elapsed / 2
                 && growth > self.min_rtt / 4
                 && self.delivered_rate <= 1.25 * prior;
-        if queue.is_some()
-            && !self.min_rtt.is_zero()
-            && self.trip > self.min_rtt * 5 / 4 + Duration::from_millis(2)
-        {
-            if self.inflated == 0 {
-                self.inflated_rate = peak;
+            if !self.filled && queue.is_some() && !self.min_rtt.is_zero() {
+                if self.trip > self.min_rtt * 5 / 4 + Duration::from_millis(2) {
+                    if self.inflated == 0 {
+                        self.inflated_rate = peak;
+                    }
+                    self.inflated += 1;
+                    if self.inflated >= 3 {
+                        self.filled = peak <= 1.25 * self.inflated_rate;
+                        self.inflated = 0;
+                    }
+                } else {
+                    self.inflated = 0;
+                }
             }
-            self.inflated += 1;
-            if self.inflated >= 3 {
-                self.filled |= peak <= 1.25 * self.inflated_rate;
-                self.inflated = 0;
-            }
-        } else {
-            self.inflated = 0;
-        }
-        if fate.sent >= 32. * self.mss() && fate.loss() > 0.5 {
-            self.losses += 1;
-        } else {
-            self.losses = 0;
         }
         let top = prior.max(self.delivered_rate);
         if self.losses >= 2 && top > 0. && prior.min(self.delivered_rate) >= 0.6 * top {
@@ -460,13 +463,16 @@ impl Controller {
             self.min_at = Some(now);
         }
         match self.mode {
-            Mode::Startup if self.filled => self.mode = Mode::Drain,
+            Mode::Startup if self.filled => self.begin_drain(),
             Mode::Startup => {}
             Mode::Drain => {
-                if s.inflight as f64 <= self.bdp() * self.loss_factor() {
-                    self.enter_bw(now);
-                    if !s.limited && self.held(self.trip) {
-                        self.probe_rtt(1.);
+                if s.inflight as f64 <= self.bdp().floor() * self.loss_factor() {
+                    self.line.drained = true;
+                    if !self.line.pending {
+                        self.enter_bw(now);
+                        if !s.limited && self.held(self.trip) {
+                            self.probe_rtt(1.);
+                        }
                     }
                 }
             }

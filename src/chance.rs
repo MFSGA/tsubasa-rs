@@ -67,6 +67,8 @@ pub(crate) fn at_least(n: usize, k: usize, p: f64) -> f64 {
     if complement { 1. - tail } else { tail }
 }
 
+const LOSS_ALARM: f64 = 0.0005;
+
 pub(crate) fn unusual(n: usize, k: usize, p: f64) -> bool {
     let mean = n as f64 * p;
     let delta = k as f64 - mean;
@@ -78,5 +80,37 @@ pub(crate) fn unusual(n: usize, k: usize, p: f64) -> bool {
     } else {
         at_least(n, k, p)
     };
-    tail < 0.0005
+    tail < LOSS_ALARM
+}
+
+// One-sided Fisher exact test on two groups of packets. Walk the upper
+// hypergeometric tail, stopping once the alarm can no longer fire.
+pub(crate) fn higher_loss(n: usize, k: usize, other: usize, lost: usize) -> bool {
+    if k == 0 || k as f64 * other as f64 <= lost as f64 * n as f64 {
+        return false;
+    }
+    let choose = |a, b| log_factorial(a) - log_factorial(b) - log_factorial(a - b);
+    let total = n + other;
+    let losses = k + lost;
+    let mut term = (choose(losses, k) + choose(total - losses, n - k) - choose(total, n)).exp();
+    let mut tail = term;
+    for x in k..losses.min(n) {
+        if tail >= LOSS_ALARM || term <= tail * 1e-12 {
+            break;
+        }
+        term *= (losses - x) as f64 / (x + 1) as f64 * (n - x) as f64
+            / (other - (losses - x) + 1) as f64;
+        tail += term;
+    }
+    tail < LOSS_ALARM
+}
+
+#[test]
+fn different_sample_sizes_and_nearly_equal_counts() {
+    assert!(!higher_loss(0, 0, 32, 1));
+    assert!(!higher_loss(200, 100, 1, 0));
+    assert!(!higher_loss(50, 4, 1000, 80));
+    assert!(higher_loss(200, 100, 32, 0));
+    assert!(higher_loss(40_000, 1000, 4_000, 20));
+    assert!(!higher_loss(4000, 20, 40_000, 1000));
 }
