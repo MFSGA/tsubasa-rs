@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 pub(super) struct Packets {
     sent: VecDeque<u32>,
     heard: VecDeque<u32>,
-    queue: VecDeque<(u32, Vec<u8>)>,
+    queue: VecDeque<(u32, u8, Vec<u8>)>,
 }
 fn remember(list: &mut VecDeque<u32>, token: u32) {
     list.retain(|&n| n != token);
@@ -15,7 +15,7 @@ fn remember(list: &mut VecDeque<u32>, token: u32) {
     list.truncate(8);
 }
 impl Packets {
-    pub(super) fn receive(&mut self, kind: u8, body: &[u8]) -> R<()> {
+    pub(super) fn receive(&mut self, id: usize, kind: u8, body: &[u8]) -> R<()> {
         let (token, data) = if kind == 19 {
             let (&low, data) = body.split_first().ok_or("missing short token")?;
             let &token = self
@@ -36,25 +36,22 @@ impl Packets {
             return Err("stream packet bounds".into());
         }
         remember(&mut self.heard, token);
-        self.queue.push_back((token, data.to_vec()));
+        self.queue.push_back((token, id as u8, data.to_vec()));
         Ok(())
     }
 }
 impl Session {
-    /// Refresh stream sizing from the authenticated delivery reports.
-    /// Call before draining the connection. The application still owns I/O.
-    pub fn update_stream(&mut self, conn: &mut crate::streams::Connection) -> R<()> {
-        let overhead = self.overhead() + 7;
+    fn policy(
+        &mut self,
+        id: usize,
+        waiting: usize,
+        now: Instant,
+    ) -> crate::streams::policy::Policy {
         let mss = self.wire_limit();
-        let path = &mut self.routes.entries[0].path;
-        let mut limited = false;
-        if let Some(p) = &mut path.pacer {
-            limited = p.offer(conn.backlog(), Instant::now());
-            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, overhead))?;
-        } else {
-            conn.set_rtt(path.srtt);
-        }
-        conn.set_policy(crate::streams::policy::Policy {
+        let overhead = self.overhead() + 7;
+        let path = &mut self.routes.entries[id].path;
+        let limited = path.pacer.as_mut().is_some_and(|p| p.offer(waiting, now));
+        crate::streams::policy::Policy {
             loss: path.stream_loss,
             bdp: path.pacer.as_ref().map_or(0, |p| p.bdp()),
             mss,
@@ -63,8 +60,66 @@ impl Session {
             passed: path.passed.saturating_sub(overhead),
             compact: self.tx.short,
             ..Default::default()
-        });
+        }
+    }
+    /// Refresh delivery estimates on the steady path. Use flush_stream for
+    /// path-aware scheduling when multiple sockets are available.
+    pub fn update_stream(&mut self, conn: &mut crate::streams::Connection) -> R<()> {
+        let id = self.routes.steady();
+        let policy = self.policy(id, conn.backlog(), Instant::now());
+        let path = &self.routes.entries[id].path;
+        if let Some(p) = &path.pacer {
+            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, self.overhead() + 7))?;
+        } else {
+            conn.set_rtt(path.srtt);
+        }
+        conn.set_policy(policy);
         Ok(())
+    }
+    /// Drain a bounded number of stream packets. The caller still handles
+    /// received data, session timers and authenticated tunnel replies.
+    pub fn flush_stream(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        conn: &mut crate::streams::Connection,
+    ) -> R<usize> {
+        let mut count = 0;
+        if self.routes.entries.len() == 1 || self.routes.entries[0].path.pacer.is_none() {
+            self.update_stream(conn)?;
+            while count < 64 {
+                let Some(data) = conn.poll_transmit(Instant::now()) else {
+                    break;
+                };
+                self.send_stream_packet(sock, peer, conn.token(), &data)?;
+                count += 1;
+            }
+            return Ok(count);
+        }
+        let now = Instant::now();
+        let waiting = conn.backlog();
+        let (ids, limit) = self.routes.stream_paths(now, waiting > 0);
+        let mut views = Vec::with_capacity(ids.len());
+        for id in ids {
+            let policy = self.policy(id, waiting, now);
+            let path = &self.routes.entries[id].path;
+            let pacer = path.pacer.as_ref().ok_or("unconfigured path")?;
+            views.push(pacer.stream_view(id, path, policy, self.overhead() + 7));
+        }
+        conn.prepare_paths(&views, limit, now);
+        for v in &views {
+            if let Some(p) = &mut self.routes.entries[v.id].path.pacer {
+                p.path_action(conn.path_action(v.id), now);
+            }
+        }
+        while count < 64 {
+            let Some((id, data)) = conn.poll_on(&views, Instant::now())? else {
+                break;
+            };
+            self.send_stream_on(id, sock, peer, conn.token(), &data)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn separate_datagrams(&self) -> bool {
@@ -96,9 +151,14 @@ impl Session {
         self.caps & STREAM != 0
     }
     pub fn pending_stream_token(&self) -> Option<u32> {
-        self.streams.queue.front().map(|(token, _)| *token)
+        self.streams.queue.front().map(|(token, ..)| *token)
     }
     pub fn take_stream_packet(&mut self) -> Option<(u32, Vec<u8>)> {
+        self.take_stream_packet_on()
+            .map(|(token, _, data)| (token, data))
+    }
+    /// Return token, authenticated path ID and stream packet.
+    pub fn take_stream_packet_on(&mut self) -> Option<(u32, u8, Vec<u8>)> {
         self.streams.queue.pop_front()
     }
     pub fn stream_payload_limit(&self) -> usize {
@@ -106,6 +166,17 @@ impl Session {
     }
     pub fn send_stream_packet(
         &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        token: u32,
+        data: &[u8],
+    ) -> R<()> {
+        let id = self.routes.steady();
+        self.send_stream_on(id, sock, peer, token, data)
+    }
+    fn send_stream_on(
+        &mut self,
+        id: usize,
         sock: &UdpSocket,
         peer: SocketAddr,
         token: u32,
@@ -128,7 +199,6 @@ impl Session {
         frame.extend(data);
         // The upstream stream sender paces from tunnel reports. Include
         // the delivery sample in the same datagram as the stream TALLY.
-        let id = self.routes.pick(Instant::now());
         if data[0] == 0 && self.routes.entries[id].stats.packets > 0 {
             let (tag, value) = self.report_value(id);
             if frame.len() + value.len() + 4 + self.overhead() <= self.wire_limit() {
@@ -150,9 +220,9 @@ impl Session {
 #[test]
 fn require_known_token() {
     let mut packets = Packets::default();
-    assert!(packets.receive(19, &[1, 5]).is_err());
+    assert!(packets.receive(3, 19, &[1, 5]).is_err());
     remember(&mut packets.sent, 0x101);
-    packets.receive(19, &[1, 5]).unwrap();
-    assert_eq!(packets.queue.pop_front(), Some((0x101, vec![5])));
-    assert!(packets.receive(15, &[0, 2, 0, 0, 0, 0, 1]).is_err());
+    packets.receive(3, 19, &[1, 5]).unwrap();
+    assert_eq!(packets.queue.pop_front(), Some((0x101, 3, vec![5])));
+    assert!(packets.receive(3, 15, &[0, 2, 0, 0, 0, 0, 1]).is_err());
 }

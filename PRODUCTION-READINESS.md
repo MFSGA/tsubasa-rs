@@ -38,7 +38,9 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   pacing and feedback timers. [Same-peer session replacement](interop/results/align/README.md#migration-fixture)
   preserves stream state under load with a two-second receive grace period
   for up to eight previous sessions. Replacement with a smaller packet
-  limit is rejected. Learned burst speeds and multipath lane selection
+  limit is rejected. Multipath Streams have independent repair groups,
+  pacing and reorder feedback. Learned burst speeds and long-running tests
+  on physically distinct networks
   still need work.
   The embedding application must implement target policy and connections.
   Chimera Client and Server have not been linked or deployed.

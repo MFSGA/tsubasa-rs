@@ -1,0 +1,117 @@
+"""Drive one session's Streams over two real UDP sockets, including a permanent path cut."""
+from contextlib import ExitStack
+import csv
+import heapq
+import select
+import socket
+import subprocess
+import sys
+import time
+
+from matrix import HOST, address, stop, udp
+from measure import PAIRS
+from migrate import SIZE
+
+FIELDS = ("client server run case flows echo_bytes elapsed_us echo_mbps ports sids "
+          "up0 up1 down0 down1 cut_path lost_up lost_down after_up after_down first_reply_ms").split()
+
+
+def trial(client, server, mode, run=1):
+    if HOST != "127.0.0.1":
+        raise ValueError("local fixture")
+    with ExitStack() as resources:
+        def bind():
+            s = resources.enter_context(udp())
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+            return s
+
+        def launch(lang, role, addr):
+            exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
+            p = subprocess.Popen([exe, role, addr, "lanes"], stdout=subprocess.PIPE, text=True)
+            resources.callback(stop, p)
+            return p
+
+        front, reserve = bind(), bind()
+        server_addr, wire = reserve.getsockname(), address(reserve)
+        reserve.close()
+        s = launch(server, "server", wire)
+        time.sleep(.15)
+        c = launch(client, "client", address(front))
+        backs, sources, ports = {}, {}, {}
+        large, lost, after = [[0, 0], [0, 0]], [0, 0], [0, 0]
+        sid, cut, cut_at, gap = None, None, None, None
+        pending, serial = [], 0
+        start = time.monotonic()
+        while c.poll() is None:
+            now = time.monotonic()
+            if s.poll() is not None or now - start > 52:
+                raise TimeoutError((client, server, mode, large, lost, after, s.poll()))
+            while pending and pending[0][0] <= now:
+                _, _, tx, data, dst = heapq.heappop(pending)
+                tx.sendto(data, dst)
+            delay = min(.01, max(0, pending[0][0] - now)) if pending else .01
+            for rx in select.select([front, *sources], [], [], delay)[0]:
+                data, addr = rx.recvfrom(65536)
+                down = rx != front
+                if down:
+                    if addr != server_addr:
+                        raise RuntimeError("unexpected server")
+                    tx, port, dst = front, sources[rx], sources[rx]
+                else:
+                    if addr not in backs:
+                        back = bind()
+                        backs[addr], sources[back] = back, addr
+                    tx, port, dst = backs[addr], addr, server_addr
+                    if sid is None and data[:4] != bytes(4):
+                        sid = data[:4]
+                if sid is None or data[:4] != sid:
+                    if sid is not None and data[:4] != bytes(4):
+                        raise RuntimeError("session changed")
+                    tx.sendto(data, dst)
+                    continue
+                path = data[4] & 127
+                if path > 1 or not (data[4] & 128) or ports.setdefault(path, port) != port:
+                    raise RuntimeError(("unexpected path", path, down))
+                if mode == "cut" and cut is None and sum(large[1]) >= 1024:
+                    cut = int(large[0][1] > large[0][0])
+                    cut_at = time.monotonic()
+                if path == cut:
+                    lost[down] += 1
+                    continue
+                if len(data) >= 800:
+                    large[down][path] += 1
+                    if cut is not None:
+                        after[down] += 1
+                        if down and gap is None:
+                            gap = round(1000 * (time.monotonic()-cut_at), 3)
+                if mode == "skew" and path != int(down):
+                    serial += 1
+                    heapq.heappush(pending, (time.monotonic()+.012, serial, tx, data, dst))
+                else:
+                    tx.sendto(data, dst)
+        line = c.stdout.read().split()
+        if c.returncode or line[:3] != ["lanes", "16", str(SIZE)] or s.poll() is not None:
+            raise RuntimeError((client, server, mode, line, c.returncode, s.poll(), large, lost, after))
+        if len(set(ports.values())) != 2 or sid is None:
+            raise RuntimeError(("expected two active paths", ports, large))
+        if mode == "cut" and (min(after) < 512 or not sum(lost) or gap is None):
+            raise RuntimeError(("insufficient traffic after interruption", large, lost, after, gap))
+        us = int(line[3])
+        result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
+                  *large[0], *large[1], cut, *lost, *after, gap]
+        print(*result, flush=True)
+        return result
+
+
+if __name__ == "__main__":
+    scenarios = sys.argv[3:] or ["clean", "skew", "cut"]
+    if not set(scenarios) <= {"clean", "skew", "cut"}:
+        raise ValueError(scenarios)
+    with open(sys.argv[1], "w") as out:
+        w = csv.writer(out, lineterminator="\n")
+        w.writerow(FIELDS)
+        for it in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
+            for case in scenarios:
+                for pair in PAIRS:
+                    w.writerow(trial(*pair, case, it + 1))
+                    out.flush()

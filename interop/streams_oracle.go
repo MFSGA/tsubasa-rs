@@ -36,7 +36,10 @@ func main() {
 	check(err)
 	defer sock.Close()
 	cfg := relay.Config{PSK: bytes.Repeat([]byte{42}, 32), MaxWire: 1452, Streams: true}
-	if len(os.Args) > 3 && os.Args[3] == "migrate" {
+	if len(os.Args) > 3 && os.Args[3] == "lanes" {
+		cfg.Paths = 2
+	}
+	if len(os.Args) > 3 && (os.Args[3] == "migrate" || cfg.Paths == 2) {
 		runMigration(ctx, server, sock, addr, cfg)
 		return
 	}

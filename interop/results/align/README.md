@@ -73,6 +73,21 @@ finding stalls and regressions. They do not characterize a physical link.
   361 and 385. All pairs delivered the final 100 requests during the
   outage and 600/600 after recovery. The simulated paths share a host.
   For details see [the relay procedure](../../README.md#directional-path-delays).
+- [Multipath Streams](lanes/summary.csv) passed the [36 trial
+  batch](lanes/lanes.csv) after fixing a stall in an earlier Rust → Go
+  interruption. A ping advanced the retention watermark past the start
+  of an incomplete stripe. The receiver had discarded the prefix needed
+  to solve for the missing members. A regression test keeps this prefix
+  even when earlier non-member packets are lost. Expanded reports can
+  also name up to 400 stripes every eighth of a trip. The fixed-clock
+  reference check matched 9,532 results. The clean 8 MiB trials returned
+  269.833, 217.281, 276.474 and 342.307 Mbit/s. The three-run medians
+  under permanent interruption fell to 118.247, 209.626, 81.949 and
+  277.962 Mbit/s. A [30-run repeat per pair](lanes/stress.csv) delivered
+  960 MiB with 45,535 deliberate drops. Medians were 270.111, 204.326,
+  247.420 and 257.005 Mbit/s. The p95 gaps to the first surviving large
+  reply were 9.297, 8.168, 0.562 and 13.556 ms (nearest rank). Small
+  samples vary markedly with the timing of the interruption.
 
 ## Migration fixture
 

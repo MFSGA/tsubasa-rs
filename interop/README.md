@@ -373,3 +373,27 @@ The second experiment uses source IPs 127.0.0.1 and 127.0.0.2. It drops
 all of path 0 for four seconds. Application loss during failover is
 recorded. At least 95 of the final 100 requests per stage must be echoed
 and both paths must carry data before and after the interruption.
+
+### Two-path Streams
+
+After the Go fixture and Rust migration example are built, run
+`python3 -B interop/lanes.py target/lanes.csv`. Each trial verifies the
+same sixteen full-duplex 512 KiB flows as the migration case, on one
+session and two distinct UDP sockets. The test runs each scenario three
+times for each client/server pairing.
+
+- The clean relay adds no deliberate impairment.
+- The skew case adds 12 ms to uploads on path 1 and downloads on path 0.
+- The cut starts after 1,024 large reply packets. Whichever path has
+  carried more large uploads is interrupted in both directions for the
+  rest of the transfer. At least 512 large packets must pass on the
+  surviving path in each direction. The last column measures the time
+  to its first large reply at the relay, even if it was already in flight.
+
+Run `./interop/compare-lanes.sh` to compare the scheduler and feedback
+calculations on fixed input clocks. The script builds a temporary test
+in the pinned Go tree and checks its output byte for byte.
+
+Use `python3 -B interop/lanes.py target/stress.csv 30 cut` for thirty
+interruption trials per pair. To exercise all three scenarios, omit
+the last argument.

@@ -18,7 +18,7 @@ pub struct SendBudget {
 }
 
 impl SendBudget {
-    fn trip(self) -> Duration {
+    pub(super) fn trip(self) -> Duration {
         if self.srtt.is_zero() {
             Duration::from_millis(300)
         } else {
@@ -39,30 +39,50 @@ impl SendBudget {
 }
 
 #[derive(Default)]
+pub(super) struct Tick {
+    pub next: Option<Instant>,
+    flight: VecDeque<(u64, usize, Instant)>,
+    pub bytes: usize,
+    spoken: usize,
+    pub last: Option<Instant>,
+    burst: Option<(Instant, f64)>,
+}
+impl Tick {
+    pub fn since(&self) -> Option<Instant> {
+        self.flight.front().map(|f| f.2)
+    }
+    pub fn pace(&mut self, bytes: usize, rate: f64, now: Instant) {
+        let begin = now.checked_sub(2 * QUANTUM).unwrap_or(now);
+        let charge = Duration::from_secs_f64(bytes as f64 / rate);
+        self.next = Some(self.next.unwrap_or(begin).max(begin) + charge);
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Clock {
     pub budget: Option<SendBudget>,
-    next: Option<Instant>,
-    flight: VecDeque<(u64, usize)>,
-    bytes: usize,
-    spoken: usize,
+    pub lane: usize,
+    pub ticks: [Tick; crate::auth::PATHS],
     pub wake: Option<Instant>,
     pub halve: Option<Instant>,
     pub repeat: Option<Instant>,
     pub probes: u32,
-    pub last: Option<Instant>,
-    burst: Option<(Instant, f64)>,
 }
 
 impl Clock {
     pub fn in_flight(&self) -> bool {
-        !self.flight.is_empty()
+        self.ticks.iter().any(|t| t.bytes != 0)
     }
-    pub fn progress(&mut self, reported: u64, now: Instant) {
-        let before = self.bytes;
-        while self.flight.front().is_some_and(|(pn, _)| *pn < reported) {
-            self.bytes -= self.flight.pop_front().unwrap().1;
+    pub fn progress(&mut self, reported: u64, ways: &[u64; crate::auth::PATHS], now: Instant) {
+        let mut progress = false;
+        for (t, way) in self.ticks.iter_mut().zip(ways) {
+            let reported = reported.max(*way);
+            while t.flight.front().is_some_and(|(pn, ..)| *pn < reported) {
+                t.bytes -= t.flight.pop_front().unwrap().1;
+                progress = true;
+            }
         }
-        if self.bytes < before {
+        if progress {
             self.probes = 0;
             self.repeat = self.budget.map(|b| now + b.probe_timeout());
         }
@@ -70,42 +90,41 @@ impl Clock {
     pub fn open(&mut self, now: Instant, size: usize, urgent: bool) -> bool {
         self.wake = None;
         let Some(b) = self.budget else { return true };
-        if self.next.is_some_and(|at| at > now + 2 * QUANTUM) {
-            self.wake = self.next.map(|at| at - QUANTUM);
+        let tick = &self.ticks[self.lane];
+        if tick.next.is_some_and(|at| at > now + 2 * QUANTUM) {
+            self.wake = tick.next.map(|at| at - QUANTUM);
             return false;
         }
         let windows = if urgent && !b.probing_rtt { 2 } else { 1 };
-        self.bytes + size + b.overhead <= b.window.saturating_mul(windows)
+        tick.bytes + size + b.overhead <= b.window.saturating_mul(windows)
     }
     pub fn charge(&mut self, pn: u64, size: usize, queued: usize, now: Instant) {
         let Some(b) = self.budget else { return };
         let wire = size + b.overhead;
+        let t = &mut self.ticks[self.lane];
         if pn == 0 {
-            self.spoken = self.spoken.saturating_add(wire);
+            t.spoken = t.spoken.saturating_add(wire);
             return;
         }
-        if self
-            .last
+        if t.last
             .is_none_or(|at| now.saturating_duration_since(at) > b.trip())
-            && self.bytes < b.window / 8
+            && t.bytes < b.window / 8
         {
             let first = (queued + size).min(256 << 10) as f64 * 4. / b.trip().as_secs_f64();
-            self.burst = Some((now, first));
+            t.burst = Some((now, first));
         }
-        self.last = Some(now);
-        let rate = self
+        t.last = Some(now);
+        let rate = t
             .burst
             .filter(|(at, _)| now.saturating_duration_since(*at) < b.trip())
             .map_or(b.bytes_per_second, |(_, first)| {
                 first.max(b.bytes_per_second)
             });
-        let cost = wire + self.spoken.min(wire);
-        self.spoken = 0;
-        let begin = now.checked_sub(2 * QUANTUM).unwrap_or(now);
-        let charge = Duration::from_secs_f64(cost as f64 / rate);
-        self.next = Some(self.next.unwrap_or(begin).max(begin) + charge);
-        self.flight.push_back((pn, wire));
-        self.bytes += wire;
+        let cost = wire + t.spoken.min(wire);
+        t.spoken = 0;
+        t.pace(cost, rate, now);
+        t.flight.push_back((pn, wire, now));
+        t.bytes += wire;
         if self.probes == 0 {
             self.repeat = Some(now + b.probe_timeout());
         }
@@ -129,6 +148,7 @@ pub(super) struct Feedback {
     count: u64,
     sequence: u64,
     max_delay: Option<Duration>,
+    expanded: Option<Instant>,
     every: Option<u64>,
 }
 impl Feedback {
@@ -151,7 +171,14 @@ impl Feedback {
         };
         self.due = Some(self.due.map_or(due, |at| at.min(due)));
     }
-    pub fn clear(&mut self) {
+    pub fn can_expand(&self, now: Instant, trip: Duration) -> bool {
+        self.expanded
+            .is_none_or(|at| now.saturating_duration_since(at) >= trip / 8)
+    }
+    pub fn clear(&mut self, now: Instant, expanded: bool) {
+        if expanded {
+            self.expanded = Some(now);
+        }
         self.count = 0;
         self.due = None;
     }
@@ -229,6 +256,9 @@ impl Connection {
             }
             self.frames -= 1;
             self.queued -= frame.len();
+            if let Some(s) = self.streams.get_mut(&id) {
+                s.waiting_bytes = s.waiting_bytes.saturating_sub(frame.len());
+            }
             if frame[0] == 1
                 && frame[1] == 0
                 && let Some(s) = self.streams.get_mut(&id)
@@ -311,14 +341,14 @@ mod tests {
         let start = Instant::now();
         let mut c = Clock {
             budget: Some(example()),
-            last: Some(start),
             ..Default::default()
         };
+        c.ticks[0].last = Some(start);
         for i in 0..64 {
             let now = start + Duration::from_micros(i * 200);
             let size = 900 + (i % 5) * 40;
             c.charge(i + 1, size as usize, 0, now);
-            let at = c
+            let at = c.ticks[0]
                 .next
                 .unwrap()
                 .duration_since(start - Duration::from_millis(2))
@@ -341,7 +371,7 @@ mod tests {
         assert!(clock.open(now + MAX_ACK, 1100, true));
         clock.budget.as_mut().unwrap().probing_rtt = true;
         assert!(!clock.open(now + MAX_ACK, 1100, true));
-        clock.progress(2, now + MAX_ACK);
+        clock.progress(2, &Default::default(), now + MAX_ACK);
         assert!(clock.open(now + MAX_ACK, 1100, false));
         let mut f = Feedback::default();
         f.request(2, 3, 1500);

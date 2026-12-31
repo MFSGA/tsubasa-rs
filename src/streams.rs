@@ -4,6 +4,8 @@
 //! Deliver packets from Session::take_stream_packet to receive, drain events,
 //! then send poll_transmit output with Session::send_stream_packet. The
 //! application decides which targets to accept and owns its sockets.
+mod arrival;
+pub(crate) mod lane;
 pub(crate) mod policy;
 mod schedule;
 pub use schedule::SendBudget;
@@ -22,6 +24,7 @@ const WINDOW: u64 = 8 << 20;
 const CONNECTION: u64 = 32 << 20;
 const MAX_STREAMS: usize = 256;
 const MAX_PACKETS: usize = 4096;
+const RECEIVE_SPAN: u64 = 1 << 18;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -36,6 +39,7 @@ struct Stream {
     opened: bool,
     sending: u64,
     lately: u64,
+    waiting_bytes: usize,
     finished: bool,
     offset: u64,
     end: Option<u64>,
@@ -51,6 +55,7 @@ impl Stream {
             opened,
             sending: 0,
             lately: 0,
+            waiting_bytes: 0,
             finished: false,
             offset: 0,
             end: None,
@@ -116,10 +121,13 @@ pub struct Connection {
     pn: u64,
     next: u64,
     high: u64,
+    retained: u64,
     seen: BTreeSet<u64>,
     stripes: BTreeMap<u64, Stripe>,
     feedback: schedule::Feedback,
+    arrivals: arrival::Arrivals,
     clock: schedule::Clock,
+    picker: lane::Picker,
     requested_every: u64,
     desired_every: u64,
     announce: bool,
@@ -154,10 +162,13 @@ impl Connection {
             pn: 0,
             next: 1,
             high: 0,
+            retained: 1,
             seen: BTreeSet::new(),
             stripes: BTreeMap::new(),
             feedback: Default::default(),
+            arrivals: Default::default(),
             clock: Default::default(),
+            picker: Default::default(),
             requested_every: 0,
             desired_every: 8,
             announce: false,
@@ -186,6 +197,8 @@ impl Connection {
         self.requested_delay = 0;
         self.requested_every = 0;
         self.clock = Default::default();
+        self.picker = Default::default();
+        self.encoder.lane = 0;
         self.announced = 0;
         self.announce = false;
         if self.high != 0 {
@@ -266,6 +279,9 @@ impl Connection {
     }
     fn enqueue(&mut self, id: u64, frame: Vec<u8>) {
         self.queued += frame.len();
+        if let Some(s) = self.streams.get_mut(&id) {
+            s.waiting_bytes += frame.len();
+        }
         self.frames += 1;
         let q = self.pending.entry(id).or_default();
         if q.is_empty() {
@@ -485,12 +501,21 @@ impl Connection {
         self.receive_at(packet, Instant::now())
     }
     pub fn receive_at(&mut self, packet: &[u8], now: Instant) -> R<()> {
-        if self.closed {
-            return Err("connection closed".into());
-        }
-        self.process(packet, false, now)
+        self.receive_on(0, packet, now)
     }
-    fn process(&mut self, bytes: &[u8], rebuilt: bool, now: Instant) -> R<()> {
+    /// Pass the path ID returned by Session::take_stream_packet_on.
+    pub fn receive_on(&mut self, path: u8, packet: &[u8], now: Instant) -> R<()> {
+        if self.closed || path as usize >= crate::auth::PATHS {
+            return Err("connection closed or invalid path".into());
+        }
+        self.process(path as usize, packet, false, now)
+    }
+    fn trip(&self) -> Duration {
+        self.clock
+            .budget
+            .map_or(Duration::from_millis(300), |b| b.trip())
+    }
+    fn process(&mut self, id: usize, bytes: &[u8], rebuilt: bool, now: Instant) -> R<()> {
         let packet = wire::parse(bytes)?;
         if !rebuilt {
             if packet.gone {
@@ -504,14 +529,14 @@ impl Connection {
                     return Err("ack beyond sent packets".into());
                 }
                 if self.encoder.reported(tally, &mut self.sent, self.mtu) {
-                    self.clock.progress(tally.settled.max(tally.next), now);
-                    // An untracked DATAGRAM or repair can leave a hole before
-                    // reliable packets. Tell the peer how far it can now skip.
-                    if high > next
-                        && self
-                            .sent
-                            .first_key_value()
-                            .is_some_and(|(&pn, _)| next < pn && pn <= high && pn > self.announced)
+                    self.clock
+                        .progress(tally.settled.max(tally.next), &self.encoder.ways, now);
+                    // An untracked repair or datagram can leave a hole.
+                    // Even a reported prefix is needed to decode the rest
+                    // of its stripe. Never release just that prefix.
+                    let keep = self.encoder.earliest().unwrap_or(self.pn + 1);
+                    if (next < keep && keep <= high && keep > self.announced)
+                        || tally.more && tally.stripes.keys().next().is_some_and(|&x| x < keep)
                     {
                         self.announce = true;
                     }
@@ -531,28 +556,48 @@ impl Connection {
         if pn == 0 {
             return Ok(());
         }
-        self.feedback.received(
-            now,
-            rebuilt || pn != self.next || self.high == 0,
-            self.clock.budget.is_some(),
-        );
         if pn < self.next || self.seen.contains(&pn) {
+            self.feedback
+                .received(now, true, self.clock.budget.is_some());
             return Ok(());
         }
         if self.buffered + bytes.len() > CONNECTION as usize || self.events.len() >= MAX_PACKETS {
             return Err("stream reader backpressure".into());
         }
         if !rebuilt {
-            if packet.watermark == 0 || pn - packet.watermark > MAX_PACKETS as u64 {
+            if packet.watermark == 0 || pn - packet.watermark > RECEIVE_SPAN {
                 return Err("invalid stream retention window".into());
             }
-            self.next = self.next.max(packet.watermark);
-            self.seen.retain(|&n| n >= self.next);
-            self.stripes.retain(|&n, _| n >= packet.watermark);
+            self.retained = self.retained.max(packet.watermark);
+            self.next = self.next.max(self.retained);
+            while self.seen.first().is_some_and(|&n| n < self.next) {
+                self.seen.pop_first();
+            }
+            while self
+                .stripes
+                .first_key_value()
+                .is_some_and(|(&n, _)| n < self.retained)
+            {
+                self.stripes.pop_first();
+            }
         }
-        if pn - self.next > MAX_PACKETS as u64 {
+        if pn - self.next > RECEIVE_SPAN {
             return Err("packet window".into());
         }
+        let gap = packet.member.is_some_and(|(first, index)| {
+            let expected = self
+                .stripes
+                .get(&first)
+                .and_then(|b| b.members.keys().next_back())
+                .map_or(0, |i| i + 1);
+            index > expected
+        });
+        let immediate = rebuilt || self.arrivals.note(id, pn, now, gap, self.trip());
+        self.feedback.received(
+            now,
+            immediate || self.high == 0,
+            self.clock.budget.is_some(),
+        );
         self.high = self.high.max(pn);
         self.seen.insert(pn);
         while self.seen.remove(&self.next) {
@@ -561,7 +606,7 @@ impl Connection {
         let mut touched = BTreeSet::new();
         if let Some((first, index)) = packet.member
             && !rebuilt
-            && first >= packet.watermark
+            && first >= self.retained
         {
             let set = self.stripes.entry(first).or_default();
             if !set.whole {
@@ -623,7 +668,7 @@ impl Connection {
                     }
                 }
                 Item::Repair(r) => {
-                    if rebuilt || r.first == 0 || r.first >= pn || r.first < packet.watermark {
+                    if rebuilt || r.first == 0 || r.first >= pn || r.first < self.retained {
                         continue;
                     }
                     if self.stripes.len() > MAX_PACKETS {
@@ -637,23 +682,31 @@ impl Connection {
         for first in touched {
             let set = self.stripes.get_mut(&first).unwrap();
             for p in set.rebuild()? {
-                self.process(&p, true, now)?;
+                self.process(id, &p, true, now)?;
                 self.repaired += 1;
             }
         }
         Ok(())
     }
-    fn tally(&self) -> Vec<u8> {
+    fn tally(&self, now: Instant) -> (Vec<u8>, bool) {
+        let expanded = self.encoder.policy.compact
+            && self.stripes.len() > 32
+            && self.feedback.can_expand(now, self.trip());
+        let mut room = self.mtu.saturating_sub(84);
         let mut v = vec![13];
         let mut selected = vec![];
         let mut previous = self.high;
         let mut count = 0;
         let mut more = false;
         for (&first, s) in &self.stripes {
-            if selected.len() + 36 > self.mtu || count == 32 {
+            let cost = if s.whole { 3 } else { 6 };
+            if selected.len() + 108 > self.mtu
+                || count >= 32 && (!expanded || cost > room || count >= 400)
+            {
                 more = true;
                 break;
             }
+            room = room.saturating_sub(cost);
             put(&mut selected, first.abs_diff(previous));
             if s.whole {
                 selected.push(0);
@@ -670,22 +723,29 @@ impl Connection {
             &mut v,
             &[
                 self.high,
-                0,
+                self.high + 1 - self.arrivals.settled(),
                 self.high + 1 - self.next,
                 2 * count + u64::from(more),
             ],
         );
         v.extend(selected);
+        if self.encoder.policy.compact {
+            self.arrivals.append(&mut v, self.high);
+        }
         let mut p = vec![0];
         put(&mut p, v.len() as u64);
         p.extend(v);
-        p
+        (p, expanded)
     }
     /// Drain until None on input, writes and timer expiry. A retransmission uses
     /// a fresh authenticated tunnel counter and retains its stream packet number.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
         if self.closed {
             return None;
+        }
+        if self.arrivals.expire(now, self.trip()) {
+            self.feedback
+                .received(now, true, self.clock.budget.is_some());
         }
         let trips = self.clock.trips(now);
         if trips > 0 {
@@ -695,9 +755,9 @@ impl Connection {
         }
         let report = self.feedback.due.is_some();
         if self.feedback.due.is_some_and(|at| at <= now) {
-            let ack = self.tally();
+            let (ack, expanded) = self.tally(now);
             if ack.len() > 32 {
-                self.feedback.clear();
+                self.feedback.clear(now, expanded);
                 self.clock.charge(0, ack.len(), 0, now);
                 return Some(ack);
             }
@@ -711,15 +771,15 @@ impl Connection {
             .is_some_and(|at| self.clock.budget.is_none() || at <= now)
             || carries
         {
-            let mut ack = self.tally();
+            let (mut ack, expanded) = self.tally(now);
             if let Some(ref packet) = data {
                 if ack.len() + packet.len() <= self.mtu {
                     ack.extend(packet);
                     data = Some(ack);
-                    self.feedback.clear();
+                    self.feedback.clear(now, expanded);
                 }
             } else {
-                self.feedback.clear();
+                self.feedback.clear(now, expanded);
                 self.clock.charge(0, ack.len(), 0, now);
                 return Some(ack);
             }
@@ -735,20 +795,12 @@ impl Connection {
         !self.sent.is_empty() || self.clock.in_flight() && !self.pending.is_empty()
     }
     fn poll_numbered(&mut self, now: Instant) -> Option<Vec<u8>> {
-        if std::mem::take(&mut self.moved) {
+        if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
             let first = self.encoder.earliest().unwrap_or(self.pn);
+            self.announced = first;
             let mut ping = Vec::new();
             numbers(&mut ping, &[self.pn, self.pn - first, 6]);
-            return Some(ping);
-        }
-        if std::mem::take(&mut self.announce)
-            && let Some((&oldest, _)) = self.sent.first_key_value()
-        {
-            self.announced = oldest;
-            self.pn += 1;
-            let mut ping = vec![];
-            numbers(&mut ping, &[self.pn, self.pn - oldest, 6]);
             return Some(ping);
         }
         let probe = self.clock.budget.is_some()
@@ -758,13 +810,13 @@ impl Connection {
             let b = self.clock.budget.unwrap();
             self.clock.probes = (self.clock.probes + 1).min(6);
             self.clock.repeat = Some(now + b.probe_timeout() * (1 << self.clock.probes));
-            if self.sent.is_empty() {
+            self.encoder.probe(self.mtu);
+            if !self.encoder.owed() {
                 self.pn += 1;
                 let mut p = vec![];
                 numbers(&mut p, &[self.pn, 0, 6]);
                 return Some(p);
             }
-            self.encoder.probe(self.mtu);
         }
         if self.clock.budget.is_none() {
             for sent in self.sent.values_mut() {
@@ -778,14 +830,19 @@ impl Connection {
                 }
             }
         }
-        if self
-            .encoder
-            .earliest()
-            .is_some_and(|pn| self.pn - pn >= MAX_PACKETS as u64 - 2)
+        self.encoder.expire(self.pn + 1, now, self.mtu);
+        // Limit new source data separately from the wire's far larger
+        // retention span. Repairs must still be able to close the gap.
+        if !self.encoder.owed()
+            && (self.sent.len() >= MAX_PACKETS
+                || self
+                    .encoder
+                    .earliest()
+                    .is_some_and(|first| self.pn + 1 - first >= RECEIVE_SPAN - 1024))
         {
+            self.clock.wake = None;
             return None;
         }
-        self.encoder.expire(self.pn + 1, now, self.mtu);
         if !self.encoder.owed() && self.pending.is_empty() {
             self.clock.wake = None;
             return None;
@@ -887,9 +944,10 @@ impl Connection {
         };
         [
             retry,
-            self.encoder.quiet,
+            self.encoder.quiet(),
             self.clock.wake,
             self.feedback.due,
+            self.arrivals.due(),
         ]
         .into_iter()
         .flatten()

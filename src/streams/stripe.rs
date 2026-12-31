@@ -95,13 +95,15 @@ const QUIET: Duration = Duration::from_millis(2);
 
 #[derive(Default)]
 struct Block {
+    lane: usize,
+    policy: Policy,
     members: Vec<(u64, Vec<u8>)>,
     longest: usize,
     size: usize,
     // Zero while adding members. Closed groups code either halves or wholes.
     cut: usize,
     received: usize,
-    repairs: VecDeque<u64>,
+    repairs: VecDeque<(u64, usize)>,
     sent: u32,
     due: usize,
     last_missing: usize,
@@ -131,7 +133,7 @@ impl Block {
         }
     }
 
-    fn repair(&mut self, pn: u64) -> Vec<u8> {
+    fn repair(&mut self, pn: u64, lane: usize) -> Vec<u8> {
         let k = self.members.len();
         let first = self.members[0].0;
         let last = self.members[k - 1].0;
@@ -155,7 +157,7 @@ impl Block {
         }
         self.due -= 1;
         self.sent += 1;
-        self.repairs.push_back(pn);
+        self.repairs.push_back((pn, lane));
         f
     }
 }
@@ -164,28 +166,36 @@ impl Block {
 pub(super) struct Encoder {
     pub policy: Policy,
     blocks: BTreeMap<u64, Block>,
-    open: Option<u64>,
-    pub quiet: Option<Instant>,
+    pub lane: usize,
+    open: [Option<(u64, Instant)>; crate::auth::PATHS],
     pub stats: CodingStats,
     pub far: (u64, u64, u64),
+    pub ways: [u64; crate::auth::PATHS],
 }
 impl Encoder {
     pub fn active(&self) -> bool {
         !self.blocks.is_empty()
     }
     pub fn repairing(&self, pn: u64) -> bool {
-        self.blocks.range(..=pn).next_back().is_some_and(|(_, b)| {
-            (b.due > 0 || !b.repairs.is_empty()) && b.members.last().is_some_and(|m| pn <= m.0)
-        })
+        self.blocks
+            .range(..=pn)
+            .rev()
+            .take_while(|(start, _)| pn - **start < 1024)
+            .any(|(_, b)| {
+                (b.due > 0 || !b.repairs.is_empty())
+                    && b.members.binary_search_by_key(&pn, |m| m.0).is_ok()
+            })
     }
     pub fn earliest(&self) -> Option<u64> {
         self.blocks.keys().next().copied()
     }
-    fn close(&mut self, mtu: usize, tail: bool, ahead: bool) {
-        if let Some(first) = self.open.take() {
-            self.quiet = None;
+    pub fn quiet(&self) -> Option<Instant> {
+        self.open.iter().flatten().map(|v| v.1).min()
+    }
+    fn close(&mut self, lane: usize, mtu: usize, tail: bool, ahead: bool) {
+        if let Some((first, _)) = self.open[lane].take() {
             let b = self.blocks.get_mut(&first).unwrap();
-            b.close(self.policy, mtu, tail, ahead);
+            b.close(b.policy, mtu, tail, ahead);
             self.stats.groups += 1;
             self.stats.largest_group = self.stats.largest_group.max(b.members.len());
             if b.received == b.members.len() {
@@ -200,16 +210,18 @@ impl Encoder {
         self.blocks.values().any(|b| b.due > 0)
     }
     pub fn probe(&mut self, mtu: usize) {
-        self.close(mtu, false, false);
+        for lane in 0..self.open.len() {
+            self.close(lane, mtu, false, false);
+        }
         if let Some(b) = self.blocks.values_mut().next() {
             b.due = b.due.max(2 * b.cut);
         }
     }
     pub fn expire(&mut self, pn: u64, now: Instant, mtu: usize) {
-        if self.quiet.is_some_and(|at| at <= now)
-            || self.open.is_some_and(|first| pn - first >= 1024)
-        {
-            self.close(mtu, true, true);
+        for lane in 0..self.open.len() {
+            if self.open[lane].is_some_and(|(first, at)| at <= now || pn - first >= 1024) {
+                self.close(lane, mtu, true, true);
+            }
         }
     }
     pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize) -> Option<Vec<u8>> {
@@ -219,7 +231,7 @@ impl Encoder {
         if b.cut == 1 {
             self.stats.whole_repairs += 1;
         }
-        Some(b.repair(pn))
+        Some(b.repair(pn, self.lane))
     }
     pub fn member(
         &mut self,
@@ -229,17 +241,20 @@ impl Encoder {
         mtu: usize,
         boundary: bool,
     ) {
-        let first = *self.open.get_or_insert(pn);
+        let slot = self.open[self.lane].get_or_insert((pn, now + QUIET));
+        slot.1 = now + QUIET;
+        let first = slot.0;
         let b = self.blocks.entry(first).or_default();
+        b.policy = self.policy;
+        b.lane = self.lane;
         packet.push(11);
         numbers(packet, &[b.members.len() as u64, pn - first]);
         b.longest = b.longest.max(packet.len());
         b.size += packet.len();
         b.members.push((pn, packet.clone()));
         self.stats.sources += 1;
-        self.quiet = Some(now + QUIET);
         if boundary || b.members.len() >= self.policy.group() || pn + 1 - first >= 1024 {
-            self.close(mtu, boundary, true);
+            self.close(self.lane, mtu, boundary, true);
         }
     }
 
@@ -250,17 +265,27 @@ impl Encoder {
             return false;
         }
         self.far = (t.high, t.settled, t.next);
+        for (old, new) in self.ways.iter_mut().zip(t.ways) {
+            *old = (*old).max(new);
+        }
+        let ways = self.ways;
+        let limit = |lane: usize| t.settled.max(ways[lane]);
         sent.retain(|&pn, _| pn >= t.next);
         let named = t.stripes.keys().next_back().copied().unwrap_or(0);
-        if let Some(first) = self.open
-            && first <= t.next
-            && t.next < t.settled
-            && t.high >= t.next + 3
-            && sent.contains_key(&t.next)
-        {
-            self.close(mtu, false, false);
+        if t.high >= t.next + 3 && sent.contains_key(&t.next) {
+            for lane in 0..self.open.len() {
+                if let Some((first, _)) = self.open[lane]
+                    && t.next < limit(lane)
+                    && self.blocks[&first]
+                        .members
+                        .binary_search_by_key(&t.next, |m| m.0)
+                        .is_ok()
+                {
+                    self.close(lane, mtu, false, false);
+                    break;
+                }
+            }
         }
-        let policy = self.policy;
         self.blocks.retain(|&first, b| {
             let k = b.members.len();
             let below = b.members.partition_point(|(n, _)| *n < t.next);
@@ -270,28 +295,27 @@ impl Encoder {
                     ((*packets).min(k).max(below), *repairs)
                 }
                 _ if below == k => (k, 0),
-                _ if first < t.settled && (!t.more || first < named) => (below, 0),
+                _ if first < limit(b.lane) && (!t.more || first < named) => (below, 0),
                 _ => return true,
             };
             b.received = got;
-            if b.cut == 0 {
-                return true;
-            }
             if got == k {
                 for (pn, _) in &b.members {
                     sent.remove(pn);
                 }
-                return false;
+                // The next member may extend a fully received open stripe.
+                return b.cut == 0;
             }
-            let passed = b.members.partition_point(|(pn, _)| *pn < t.settled);
+            if b.cut == 0 {
+                return true;
+            }
+            let passed = b.members.partition_point(|(pn, _)| *pn < limit(b.lane));
             let missing = passed.saturating_sub(got);
-            while b.repairs.front().is_some_and(|&n| n < t.settled) {
-                b.repairs.pop_front();
-            }
+            b.repairs.retain(|&(pn, lane)| pn >= limit(lane));
             if missing != 0 && (missing != b.last_missing || b.repairs.is_empty() && b.due == 0) {
                 let need = (missing * b.cut).saturating_sub(reps);
                 let small = b.size <= 512;
-                let requested = policy.budget(&Demand {
+                let requested = b.policy.budget(&Demand {
                     k,
                     cut: b.cut,
                     flying: 0,
@@ -363,5 +387,137 @@ mod tests {
             }
             assert_eq!(rebuilt, lost);
         }
+    }
+}
+
+#[test]
+fn interleaved_gaps_settle_on_their_own_path() {
+    let mut encoder = Encoder::default();
+    let mut flight = BTreeMap::new();
+    let now = Instant::now();
+    for pn in 1..=8 {
+        encoder.lane = (pn as usize - 1) % 2;
+        let mut packet = Vec::new();
+        numbers(&mut packet, &[pn, pn - 1, 6]);
+        encoder.member(pn, &mut packet, now, 1100, pn >= 7);
+        flight.insert(
+            pn,
+            Sent {
+                at: now,
+                packet,
+                tries: 0,
+                fast: false,
+            },
+        );
+    }
+    assert_eq!(encoder.stats.groups, 2);
+    let mut report = Tally {
+        high: 8,
+        settled: 1,
+        next: 1,
+        ..Default::default()
+    };
+    report.ways[1] = 9;
+    report.stripes.insert(
+        2,
+        Held::Partial {
+            packets: 3,
+            repairs: 0,
+        },
+    );
+    assert!(encoder.reported(&report, &mut flight, 1100));
+    assert_eq!(encoder.blocks[&1].due, 0);
+    assert_eq!(encoder.blocks[&2].due, 2);
+    assert!(!encoder.repairing(3));
+    assert!(encoder.repairing(4));
+    report.stripes.insert(2, Held::Whole);
+    report.ways[0] = 9;
+    report.stripes.insert(
+        1,
+        Held::Partial {
+            packets: 3,
+            repairs: 0,
+        },
+    );
+    assert!(encoder.reported(&report, &mut flight, 1100));
+    assert_eq!(encoder.blocks[&1].due, 2);
+    assert_eq!(flight.keys().copied().collect::<Vec<_>>(), [1, 3, 5, 7]);
+    report.stripes.insert(1, Held::Whole);
+    assert!(encoder.reported(&report, &mut flight, 1100));
+    assert!(flight.is_empty() && !encoder.active());
+}
+
+#[test]
+fn stalled_gap_can_still_emit_repairs_past_queue_limit() {
+    let mut c = Connection::new(5, true);
+    let now = Instant::now();
+    let mut member = vec![1, 0, 6];
+    c.encoder.member(1, &mut member, now, c.mtu, true);
+    c.encoder.probe(c.mtu);
+    c.pn = MAX_PACKETS as u64;
+    let data = c.poll_transmit(now).unwrap();
+    assert!(matches!(
+        wire::parse(&data).unwrap().items[0],
+        Item::Repair(_)
+    ));
+    assert_eq!(c.pn, 4097);
+}
+
+#[test]
+fn lost_repair_before_lost_member_keeps_the_received_prefix() {
+    let now = Instant::now();
+    let mut a = Connection::new(7, true);
+    let mut b = Connection::new(7, false);
+    // A gap at 2 is not a member. Packet 1 has reached the receiver,
+    // which still needs it to decode 3 from a repair of the same stripe.
+    for pn in [1, 3, 4] {
+        let mut bytes = vec![];
+        numbers(&mut bytes, &[pn, pn - 1, 6]);
+        a.encoder.member(pn, &mut bytes, now, a.mtu, pn == 4);
+        a.sent.insert(
+            pn,
+            Sent {
+                at: now,
+                packet: bytes.clone(),
+                tries: 0,
+                fast: false,
+            },
+        );
+        a.pn = pn;
+        if pn != 3 {
+            b.receive_at(&bytes, now).unwrap();
+        }
+    }
+    let report = b.poll_transmit(now).unwrap();
+    a.receive_at(&report, now).unwrap();
+    assert_eq!(a.sent.keys().next(), Some(&3));
+    assert_eq!(a.encoder.earliest(), Some(1));
+    for _ in 0..4 {
+        let Some(p) = a.poll_transmit(now) else { break };
+        assert_eq!(wire::parse(&p).unwrap().watermark, 1);
+        b.receive_at(&p, now).unwrap();
+    }
+    assert_eq!(b.rebuilt_packets(), 1);
+    a.receive_at(&b.poll_transmit(now).unwrap(), now).unwrap();
+    assert!(a.sent.is_empty() && !a.encoder.active());
+}
+
+#[test]
+fn expanded_reports_fit_and_follow_the_eighth_trip_clock() {
+    let now = Instant::now();
+    let mut c = Connection::new(3, true);
+    c.encoder.policy.compact = true;
+    c.set_packet_limit(384).unwrap();
+    c.high = 768;
+    for first in 1..=768 {
+        c.stripes.entry(first).or_default();
+    }
+    for (at, expected) in [(now, 50), (now, 32), (now + c.trip() / 8, 50)] {
+        c.feedback.received(at, true, false);
+        let p = c.poll_transmit(at).unwrap();
+        assert!(p.len() <= c.mtu);
+        let ack = wire::parse(&p).unwrap().ack.unwrap();
+        assert_eq!(ack.stripes.len(), expected);
+        assert!(ack.more);
     }
 }

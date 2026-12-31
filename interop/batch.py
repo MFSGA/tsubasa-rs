@@ -65,6 +65,22 @@ def summarize(root):
                     check(item["echo_bytes"] == "8388608" and item["sids"] == item["ports"] == "3"
                           and item["flows"] == "16", item)
                 row.append(median(float(item["echo_mbps"]) for item in subset))
+    if (root / "lanes.csv").exists():
+        with (root / "lanes.csv").open() as f:
+            lanes = list(csv.DictReader(f))
+        check(len(lanes) == 36, "incomplete multipath stream set")
+        for row in rows:
+            for scenario in ("clean", "skew", "cut"):
+                subset = [r for r in lanes if [r["client"], r["server"]] == row[:2]
+                          and r["case"] == scenario]
+                check(sorted(r["run"] for r in subset) == ["1", "2", "3"], subset)
+                for item in subset:
+                    check(item["echo_bytes"] == "8388608" and item["sids"] == "1"
+                          and item["ports"] == "2" and item["flows"] == "16", item)
+                    if scenario == "cut":
+                        check(min(int(item[v]) for v in ("after_up","after_down")) >= 512
+                              and int(item["lost_up"])+int(item["lost_down"]) > 0, item)
+                row.append(median(float(item["echo_mbps"]) for item in subset))
     with (root / "udp.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow("client server run ping_echoes bulk_echoes p50_ms p95_ms bulk_mbps".split())
@@ -74,6 +90,8 @@ def summarize(root):
         columns = "client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
         if (root / "migration.csv").exists():
             columns += " migration_mbps migration_loss_mbps"
+        if (root / "lanes.csv").exists():
+            columns += " dual_mbps dual_skew_mbps dual_cut_mbps"
         w.writerow(columns.split())
         w.writerows(rows)
     for row in rows:

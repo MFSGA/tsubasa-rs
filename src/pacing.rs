@@ -64,6 +64,42 @@ impl Pacer {
     pub fn bdp(&self) -> usize {
         self.model.bdp() as usize
     }
+    pub fn path_action(&mut self, action: crate::streams::lane::Action, now: Instant) {
+        use crate::streams::lane::Action;
+        self.model.pause_probe(match action {
+            Action::Hold(d) => Some(now + d),
+            _ => None,
+        });
+        match action {
+            Action::Seek => self.model.seek(now, false),
+            Action::Reach => self.model.seek(now, true),
+            _ => {}
+        }
+    }
+    pub fn stream_view(
+        &self,
+        id: usize,
+        path: &crate::path::Path,
+        policy: crate::streams::policy::Policy,
+        overhead: usize,
+    ) -> crate::streams::lane::View {
+        crate::streams::lane::View {
+            id,
+            budget: self.stream_budget(path.srtt, path.variance, overhead),
+            policy,
+            bandwidth: self.bandwidth(),
+            filled: self.model.filled(),
+            steady: self.model.steady(),
+            min_rtt: self.model.min_rtt(),
+            low: path.direction.limits().map_or(0, |v| v.0),
+            out: path.direction.mean,
+            heard: path.last_answer,
+            delivered: self.baseline.bytes,
+            receiver_at: self.baseline.received,
+            keep: self.model.keep(),
+            stood: self.model.stood(),
+        }
+    }
     pub fn filling(&self) -> bool {
         self.offered
             && self.limited_until.is_none()
@@ -123,7 +159,8 @@ impl Pacer {
         }
         self.sent += bytes as u64;
         self.number += 1;
-        let limited = self.model.probing_rtt()
+        let limited = self.model.paused(now)
+            || self.model.probing_rtt()
             || if self.offered {
                 self.limited_until.is_some()
             } else {

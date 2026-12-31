@@ -685,7 +685,7 @@ impl Session {
                 body,
             } = packet.frame
         {
-            self.streams.receive(kind, body)?;
+            self.streams.receive(id, kind, body)?;
             return Ok(vec![]);
         }
         let mut ready = Vec::new();

@@ -115,6 +115,28 @@ impl Default for Routes {
     }
 }
 impl Routes {
+    pub(super) fn stream_paths(&mut self, now: Instant, busy: bool) -> (Vec<usize>, usize) {
+        if busy {
+            self.busy = Some(now);
+        }
+        self.evaluate(now);
+        let mut ids: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.open && r.path.direction.limits().is_some() && !r.silent(now))
+            .map(|(id, _)| id)
+            .collect();
+        if ids.is_empty() {
+            let fallback = self
+                .entries
+                .iter()
+                .position(|r| r.open && !r.silent(now))
+                .unwrap_or(self.steady);
+            ids.push(fallback);
+        }
+        (ids, self.carry)
+    }
     pub(super) fn steady(&self) -> usize {
         self.steady
     }

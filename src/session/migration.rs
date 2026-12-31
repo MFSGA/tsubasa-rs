@@ -222,14 +222,14 @@ impl<K: Eq> StreamPeer<K> {
         Self::drain(&mut self.live, &mut self.connection, false, now)
     }
     fn drain(session: &mut Session, conn: &mut Connection, late: bool, now: Instant) -> R<()> {
-        while let Some((token, p)) = session.take_stream_packet() {
+        while let Some((token, path, p)) = session.take_stream_packet_on() {
             if token != conn.token() {
                 return Err("unexpected token on dedicated stream session".into());
             }
             if late {
                 conn.receive_late(&p, now)?;
             } else {
-                conn.receive_at(&p, now)?;
+                conn.receive_on(path, &p, now)?;
             }
         }
         Ok(())
@@ -265,17 +265,7 @@ impl<K: Eq> StreamPeer<K> {
         self.retire(Instant::now());
         self.live.flush(socket, peer)?;
         self.live.answer(socket, peer)?;
-        self.live.update_stream(&mut self.connection)?;
-        let mut count = 0;
-        while count < 64 {
-            let Some(data) = self.connection.poll_transmit(Instant::now()) else {
-                break;
-            };
-            self.live
-                .send_stream_packet(socket, peer, self.connection.token(), &data)?;
-            count += 1;
-        }
-        Ok(count)
+        self.live.flush_stream(socket, peer, &mut self.connection)
     }
 }
 

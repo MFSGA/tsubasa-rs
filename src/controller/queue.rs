@@ -23,7 +23,7 @@ impl Controller {
             t.mean = (7 * t.mean + delay) / 8;
         }
     }
-    pub(super) fn keep(&self) -> Duration {
+    pub(crate) fn keep(&self) -> Duration {
         self.trend.mean + 2 * self.trend.dev
     }
     pub(super) fn effective_gain(&self) -> f64 {

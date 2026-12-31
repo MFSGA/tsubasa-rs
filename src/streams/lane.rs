@@ -1,0 +1,411 @@
+//! Compare the predicted arrival of a packet and of a whole queued write.
+//! Arrival clocks are signed and relative to the same pair of session epochs.
+use super::{
+    policy::Policy,
+    schedule::{Clock, Tick},
+    *,
+};
+
+const FIRST: usize = 32 * 1452;
+const INIT: f64 = 2.885;
+const SLACK: Duration = Duration::from_millis(2);
+
+fn nanos(d: Duration) -> i64 {
+    d.as_nanos().min(i64::MAX as u128) as i64
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct View {
+    pub id: usize,
+    pub budget: SendBudget,
+    pub policy: Policy,
+    pub bandwidth: f64,
+    pub filled: bool,
+    pub steady: bool,
+    pub min_rtt: Duration,
+    pub low: i64,
+    pub out: i64,
+    pub heard: Option<Instant>,
+    pub delivered: u64,
+    pub receiver_at: u64,
+    pub stood: Duration,
+    pub keep: Duration,
+}
+
+#[derive(Clone, Copy)]
+struct Lane<'a> {
+    path: View,
+    tick: &'a Tick,
+}
+
+impl Lane<'_> {
+    fn rate(&self) -> f64 {
+        let b = self.path.budget;
+        let base = FIRST.min(b.window) as f64 / b.trip().as_secs_f64();
+        self.path.bandwidth.max(base)
+    }
+    fn duration(&self, bytes: usize) -> i64 {
+        (bytes as f64 / self.rate() * 1e9) as i64
+    }
+    fn finish(&self, bytes: usize) -> i64 {
+        let budget = self.path.budget;
+        if self.path.filled || budget.srtt.is_zero() {
+            return self.duration(bytes);
+        }
+        let trip = budget.srtt;
+        let mut rate = budget.bytes_per_second;
+        let mut left = bytes as f64;
+        let mut ns = 0_i64;
+        while left > rate * trip.as_secs_f64() {
+            left -= rate * trip.as_secs_f64();
+            ns = ns.saturating_add(nanos(trip));
+            rate *= INIT;
+        }
+        ns.saturating_add((left / rate * 1e9) as i64)
+    }
+    fn wait_for_report(&self, now: Instant) -> (i64, i64) {
+        let Some(first) = self.tick.since() else {
+            return (0, 0);
+        };
+        let b = self.path.budget;
+        let elapsed = now.saturating_duration_since(first);
+        let expected = b.srtt.saturating_sub(elapsed);
+        let late = elapsed.saturating_sub(b.srtt).min(
+            self.path
+                .heard
+                .map_or(Duration::MAX, |t| now.saturating_duration_since(t)),
+        );
+        (
+            nanos(expected),
+            nanos(late.saturating_sub((b.variation * 4).max(b.srtt / 4))),
+        )
+    }
+    fn full(&self, bytes: usize, windows: usize) -> bool {
+        self.tick.bytes.saturating_add(bytes) > self.path.budget.window.saturating_mul(windows)
+    }
+    fn arrival(&self, size: usize, windows: usize, now: Instant) -> i64 {
+        let (due, late) = self.wait_for_report(now);
+        let p = self.path;
+        let pacing = self
+            .tick
+            .next
+            .map_or(0, |at| nanos(at.saturating_duration_since(now)));
+        let queue = p.out.saturating_sub(p.low);
+        let mut wait = late.max(pacing).max(queue);
+        if self.full(size, windows) {
+            wait = wait.max(due)
+        }
+        let loss = (nanos(p.budget.srtt) as f64 * p.policy.loss.share) as i64;
+        p.low
+            .saturating_add(wait)
+            .saturating_add(self.duration(size))
+            .saturating_add(loss)
+    }
+    fn conservative(&self, size: usize, windows: usize, now: Instant) -> i64 {
+        let t = self.arrival(size, windows, now);
+        if !self.path.filled
+            && let Some(since) = self.tick.since()
+        {
+            let left = self.duration(self.tick.bytes) - nanos(now.saturating_duration_since(since));
+            return t.saturating_add(left.max(0));
+        }
+        t
+    }
+    fn blocked(&self, size: usize, windows: usize, now: Instant) -> bool {
+        self.full(size, windows) || self.tick.next.is_some_and(|at| at > now + SLACK)
+    }
+    fn margin(&self, other: Self) -> i64 {
+        nanos((self.path.budget.variation + other.path.budget.variation) / 2)
+    }
+}
+
+mod search;
+pub(crate) use search::Action;
+use search::Search;
+
+#[derive(Default)]
+pub(super) struct Picker {
+    main: Option<usize>,
+    quick: Option<usize>,
+    search: Search,
+}
+fn lane<'a>(clock: &'a Clock, path: &View) -> Lane<'a> {
+    Lane {
+        path: *path,
+        tick: &clock.ticks[path.id],
+    }
+}
+impl Picker {
+    fn main(
+        &mut self,
+        views: &[View],
+        clock: &Clock,
+        size: usize,
+        all: usize,
+        now: Instant,
+    ) -> View {
+        let old = self.main.and_then(|id| views.iter().find(|p| p.id == id));
+        let mut best = lane(clock, old.unwrap_or(&views[0]));
+        if old.is_none() || all > FIRST {
+            for o in views.iter().map(|p| lane(clock, p)) {
+                if o.path.id == best.path.id {
+                    continue;
+                }
+                let base = best.path.low.min(o.path.low);
+                let t = o
+                    .conservative(size, 1, now)
+                    .saturating_sub(base)
+                    .saturating_add(o.duration(all));
+                let prev = best
+                    .arrival(size, 1, now)
+                    .saturating_sub(base)
+                    .saturating_add(best.finish(all));
+                if t < prev.saturating_mul(3) / 4 {
+                    best = o;
+                }
+            }
+        }
+        if self.main != Some(best.path.id) {
+            self.search.change(self.main, best.path.id);
+            self.main = Some(best.path.id);
+        }
+        best.path
+    }
+    fn first(&mut self, views: &[View], clock: &Clock, demand: Demand, now: Instant) -> View {
+        let Demand {
+            size,
+            all,
+            short,
+            windows,
+            left,
+        } = demand;
+        let main = lane(
+            clock,
+            views
+                .iter()
+                .find(|p| Some(p.id) == self.main)
+                .unwrap_or(&views[0]),
+        );
+        let mut best = main;
+        let window = views
+            .iter()
+            .map(|p| p.budget.window)
+            .max()
+            .unwrap_or_default();
+        if short {
+            if let Some(q) = views.iter().find(|p| Some(p.id) == self.quick) {
+                best = lane(clock, q);
+            }
+            for other in views.iter().map(|p| lane(clock, p)) {
+                if other
+                    .arrival(size, windows, now)
+                    .saturating_add(other.margin(best))
+                    < best.arrival(size, windows, now)
+                {
+                    best = other;
+                }
+            }
+            self.quick = Some(best.path.id);
+        } else if left <= window {
+            let mut soon = main
+                .arrival(size, windows, now)
+                .saturating_add(main.finish(left));
+            for other in views.iter().map(|p| lane(clock, p)) {
+                if other.path.id == main.path.id || other.full(left + size, windows) {
+                    continue;
+                }
+                let next = other
+                    .conservative(size, windows, now)
+                    .saturating_add(other.duration(left))
+                    .saturating_add(other.margin(main));
+                if next < soon {
+                    best = other;
+                    soon = next;
+                }
+            }
+        }
+        if all > 0 && best.blocked(size, windows, now) {
+            let deadline = main.arrival(size, 1, now).saturating_add(main.finish(all));
+            let late = main.wait_for_report(now).1 > 0;
+            let other = views
+                .iter()
+                .map(|p| lane(clock, p))
+                .filter(|o| {
+                    o.path.id != best.path.id
+                        && !o.blocked(size, 1, now)
+                        && (o.path.id == main.path.id
+                            || (self.search.uses(o.path.id) || late)
+                                && o.conservative(size, 1, now) < deadline)
+                })
+                .min_by_key(|p| p.arrival(size, 1, now));
+            if let Some(alternative) = other {
+                best = alternative
+            }
+        }
+        self.search.adjust(best.path, main.path)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Demand {
+    size: usize,
+    all: usize,
+    short: bool,
+    windows: usize,
+    left: usize,
+}
+
+impl Connection {
+    pub(crate) fn prepare_paths(&mut self, views: &[View], count: usize, now: Instant) {
+        let queued = self.backlog();
+        let m = self.picker.main(views, &self.clock, self.mtu, queued, now);
+        self.picker
+            .search
+            .refresh(views, m, &mut self.clock, count, queued, now);
+    }
+    pub(crate) fn path_action(&mut self, id: usize) -> Action {
+        self.picker.search.action(id)
+    }
+    /// Choose before making a packet so pacing, stripe membership and
+    /// tunnel delivery samples all use the same path.
+    pub(crate) fn poll_on(&mut self, views: &[View], now: Instant) -> R<Option<(usize, Vec<u8>)>> {
+        let id = self.choose().map(|n| self.scheduled[n]);
+        let first = id.and_then(|id| self.pending.get(&id));
+        let short = self.encoder.owed()
+            || self.moved
+            || self.announce
+            || first.is_none_or(|q| q.front().is_some_and(|p| p[0] == 10));
+        let left = id
+            .and_then(|id| self.streams.get(&id))
+            .map_or(0, |s| s.waiting_bytes);
+        let windows = if self.waiting() || self.encoder.owed() {
+            2
+        } else {
+            1
+        };
+        let demand = Demand {
+            size: self.mtu,
+            all: self.queued,
+            left,
+            short,
+            windows,
+        };
+        let view = self.picker.first(views, &self.clock, demand, now);
+        self.clock.lane = view.id;
+        self.encoder.lane = view.id;
+        self.set_send_budget(view.budget)?;
+        self.set_policy(view.policy);
+        let before = self.pn;
+        let Some(data) = self.poll_transmit(now) else {
+            if self.queued > 0 {
+                for other in views {
+                    if self.picker.search.uses(other.id) || self.picker.main == Some(other.id) {
+                        let tick = &self.clock.ticks[other.id];
+                        if let Some(depart) = tick.next
+                            && depart > now + SLACK
+                            && tick.bytes + self.mtu <= other.budget.window
+                        {
+                            let at = depart - SLACK / 2;
+                            self.clock.wake = Some(self.clock.wake.map_or(at, |d| d.min(at)));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        };
+        if before != self.pn
+            && let Some(main) = views.iter().find(|p| Some(p.id) == self.picker.main)
+        {
+            self.picker.search.charge(
+                main,
+                view.id,
+                data.len() + view.budget.overhead,
+                &mut self.clock,
+                now,
+            );
+        }
+        Ok(Some((view.id, data)))
+    }
+}
+
+#[cfg(test)]
+fn example(id: usize) -> View {
+    View {
+        id,
+        budget: SendBudget {
+            window: 46464,
+            bytes_per_second: 2e6,
+            overhead: 31,
+            srtt: Duration::from_millis(25),
+            variation: Duration::from_millis(2),
+            probing_rtt: false,
+        },
+        policy: Default::default(),
+        bandwidth: 3e6,
+        filled: true,
+        steady: true,
+        min_rtt: Duration::from_millis(25),
+        low: 10000000,
+        out: 10000000,
+        heard: None,
+        delivered: 0,
+        receiver_at: 0,
+        stood: Duration::ZERO,
+        keep: Duration::ZERO,
+    }
+}
+
+#[test]
+fn lane_trace() {
+    let now = Instant::now();
+    for i in 0_usize..192 {
+        let mut v = example(0);
+        v.bandwidth = [0., 1.5e6, 14e6][i % 3];
+        v.budget.window = if i.is_multiple_of(2) { 20000 } else { 100000 };
+        v.budget.srtt = Duration::from_millis([0, 10, 100, 270][i / 2 % 4]);
+        v.filled = i.is_multiple_of(5);
+        v.low = ((i % 8) as i64 - 3) * 1_000_000;
+        v.out = v.low + (i % 4) as i64 * 1_000_000;
+        v.policy.loss.share = (i % 5) as f64 * 0.05;
+        let mut c = Clock {
+            budget: Some(v.budget),
+            ..Default::default()
+        };
+        let elapsed = Duration::from_millis((i % 23) as u64 * 4);
+        if !i.is_multiple_of(7) {
+            c.charge(1, 22000 - v.budget.overhead, 0, now - elapsed);
+        }
+        c.ticks[0].next = Some(now + Duration::from_millis((i % 3) as u64));
+        v.heard = Some(now - Duration::from_millis((i % 21) as u64));
+        let l = lane(&c, &v);
+        println!(
+            "lane {i} {:.0} {} {} {} {}",
+            l.rate(),
+            l.duration(1200),
+            l.arrival(1200, 1, now),
+            l.conservative(1200, 1, now),
+            l.finish(2 << 20)
+        );
+    }
+}
+
+#[test]
+fn a_full_lane_does_not_charge_another_lanes_window() {
+    let now = Instant::now();
+    let mut c = Clock {
+        budget: Some(example(0).budget),
+        ..Default::default()
+    };
+    c.charge(1, FIRST - 31, 0, now);
+    assert!(!c.open(now, 1100, false));
+    c.lane = 1;
+    assert!(c.open(now, 1100, false));
+    c.charge(2, 1000, 0, now);
+    let mut ways = [0; crate::auth::PATHS];
+    ways[1] = 3;
+    c.progress(1, &ways, now);
+    assert_eq!(c.ticks[1].bytes, 0);
+    assert_eq!(c.ticks[0].bytes, FIRST);
+    c.progress(3, &ways, now);
+    assert!(!c.in_flight());
+}

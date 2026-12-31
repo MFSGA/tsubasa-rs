@@ -67,6 +67,7 @@ pub(super) struct Tally {
     pub next: u64,
     pub more: bool,
     pub stripes: BTreeMap<u64, Held>,
+    pub ways: [u64; crate::auth::PATHS],
 }
 
 pub(super) enum Held {
@@ -134,6 +135,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                         settled,
                         next,
                         stripes,
+                        ways: Default::default(),
                         more: n & 1 != 0,
                     });
                 }
@@ -142,9 +144,17 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                     a.number()?;
                 }
                 19 => {
-                    for _ in 0..a.number()? {
-                        a.byte()?;
-                        a.number()?;
+                    let count = a.number()?;
+                    if count > crate::auth::PATHS as u64 {
+                        return Err("excessive stream paths".into());
+                    }
+                    for _ in 0..count {
+                        let id = usize::from(a.byte()?);
+                        let offset = a.number()?;
+                        let t = ack.as_mut().ok_or("path report without tally")?;
+                        let below = (t.high + 1).checked_sub(offset).ok_or("bad path report")?;
+                        let slot = t.ways.get_mut(id).ok_or("invalid stream path")?;
+                        *slot = (*slot).max(below);
                     }
                 }
                 21 => {}

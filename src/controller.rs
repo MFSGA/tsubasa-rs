@@ -64,6 +64,7 @@ pub(crate) struct Sample {
 #[derive(Default)]
 pub(crate) struct Controller {
     mode: Mode,
+    still: Option<Instant>,
     resume: resume::Resume,
     trend: queue::Trend,
     min_rtt: Duration,
@@ -108,6 +109,34 @@ pub(crate) struct Controller {
     step: f64,
 }
 impl Controller {
+    pub fn steady(&self) -> bool {
+        self.mode == Mode::ProbeBw
+    }
+    pub fn stood(&self) -> Duration {
+        self.last_queue
+    }
+    pub fn pause_probe(&mut self, until: Option<Instant>) {
+        self.still = until;
+    }
+    pub fn paused(&self, now: Instant) -> bool {
+        self.still.is_some_and(|until| now < until)
+    }
+    pub fn seek(&mut self, now: Instant, grow: bool) {
+        if grow {
+            if self.bandwidth() == 0. || self.probing_rtt() || self.holding() {
+                return;
+            }
+            if !self.steady() {
+                self.filled = true;
+                self.enter_bw(now);
+            }
+            self.gain_delta = 1.;
+        } else if !self.steady() || self.phase < 2 || self.assess.is_some() {
+            return;
+        }
+        self.fruitless = 0;
+        self.begin_probe(now, self.last_queue);
+    }
     pub fn filled(&self) -> bool {
         self.filled
     }
@@ -408,6 +437,7 @@ impl Controller {
                     }
                 }
             }
+            Mode::ProbeBw if self.paused(now) => {}
             Mode::ProbeBw => self.advance(now, &s, self.last_queue),
             Mode::ProbeRtt => {
                 if let Some(round) = self.probe_from {
@@ -431,6 +461,7 @@ impl Controller {
             }
         }
         if self.mode != Mode::ProbeRtt
+            && !self.paused(now)
             && (self
                 .min_at
                 .is_some_and(|at| now.duration_since(at) > HORIZON)

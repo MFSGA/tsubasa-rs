@@ -170,9 +170,17 @@ fn server(addr: SocketAddr) -> R<()> {
     Err("server deadline".into())
 }
 
-fn client(addr: SocketAddr) -> R<()> {
-    let (first, link) = dial(addr)?;
-    let mut sockets = vec![(link.id(), first)];
+fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
+    let (first, mut link) = dial(addr)?;
+    let mut sockets = Vec::new();
+    if two_paths {
+        let extra = UdpSocket::bind("127.0.0.1:0")?;
+        extra.connect(addr)?;
+        extra.set_nonblocking(true)?;
+        link.add_path(&extra)?;
+        sockets.push((link.id(), extra));
+    }
+    sockets.push((link.id(), first));
     let mut active = StreamPeer::new(addr, link, 0x7a165782)?;
     let mut reads = [0; N];
     let mut writes = [0; N];
@@ -240,7 +248,11 @@ fn client(addr: SocketAddr) -> R<()> {
             }
         }
         let got = reads.iter().sum::<usize>();
-        if at.len() < 2 && switch.is_none() && got >= [TOTAL / 4, TOTAL * 2 / 3][at.len()] {
+        if !two_paths
+            && at.len() < 2
+            && switch.is_none()
+            && got >= [TOTAL / 4, TOTAL * 2 / 3][at.len()]
+        {
             at.push(got);
             switch = Some(thread::spawn(move || dial(addr)));
         }
@@ -255,6 +267,10 @@ fn client(addr: SocketAddr) -> R<()> {
             }
         }
         work |= active.flush(&sockets.last().unwrap().1, addr)? != 0;
+        if two_paths && finished.iter().all(|v| *v) {
+            println!("lanes {N} {got} {}", start.elapsed().as_micros());
+            return Ok(());
+        }
         if finished.iter().all(|v| *v) && switch.is_none() && at.len() == 2 {
             println!(
                 "migrated {N} {got} {} {} {}",
@@ -278,7 +294,7 @@ fn main() -> R<()> {
         return Err("local fixture".into());
     }
     match mode.as_str() {
-        "client" => client(addr),
+        "client" => client(addr, args.next().as_deref() == Some("lanes")),
         "server" => server(addr),
         _ => Err("role".into()),
     }

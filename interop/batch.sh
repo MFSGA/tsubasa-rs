@@ -20,6 +20,7 @@ cargo build --release --locked --bins --example streams --example migrate
 python3 interop/streams.py "$out/streams.csv"
 python3 interop/streams.py "$out/datagrams.csv" udp
 python3 interop/migrate.py "$out/migration.csv"
+python3 interop/lanes.py "$out/lanes.csv"
 python3 interop/measure.py --handshake hybrid --cc --fec --paths 2 --output "$out/udp.json"
 python3 -c 'import measure,matrix
 for c,s in measure.PAIRS:

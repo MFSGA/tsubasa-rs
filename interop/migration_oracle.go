@@ -65,7 +65,12 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		check(relay.NewServer(sock, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, cfg).Run(ctx))
 		return
 	}
-	c := relay.NewMultiClient(sock, []*net.UDPAddr{addr, addr, addr}, cfg, 0)
+	var c *relay.Client
+	if cfg.Paths == 2 {
+		c = relay.NewClient(sock, addr, cfg, 0)
+	} else {
+		c = relay.NewMultiClient(sock, []*net.UDPAddr{addr, addr, addr}, cfg, 0)
+	}
 	check(c.Start(ctx))
 	if !c.StreamsAvailable() {
 		panic("missing Streams")
@@ -119,6 +124,11 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 				panic("short read")
 			}
 		}()
+	}
+	if cfg.Paths == 2 {
+		wg.Wait()
+		fmt.Println("lanes", flows, received.Load(), time.Since(start).Microseconds())
+		return
 	}
 	var at [2]int64
 	for i, n := range []int64{totalBytes / 4, totalBytes * 2 / 3} {

@@ -159,3 +159,12 @@ remaining sockets take part in probes. Zero removes the cap. Check
 `paths()` for the active set and the more stable `steady` choice.
 The path selector compares one-way arrival times within the session,
 so an asymmetric route can use different paths in either direction.
+
+For multiple Streams paths, enable CC, call `Session::flush` and
+`Session::answer`, then `Session::flush_stream`. That method chooses the
+path before producing each packet and drains at most 64 per call. Each
+path has its own outstanding byte count, pacing clock and open repair
+group. Pass the token, path and payload from `take_stream_packet_on` to
+the appropriate connection's `receive_on`. With `StreamPeer` the
+corresponding calls are `flush` and `receive`. Single-path applications
+can keep using `update_stream` and `poll_transmit`.
