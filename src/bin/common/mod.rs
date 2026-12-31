@@ -48,6 +48,7 @@ pub fn run(role: &str) -> R<()> {
     if !listen.ip().is_loopback() || !dest.ip().is_loopback() || dest.port() == 0 {
         return Err("loopback addresses required".into());
     }
+    let mut paths = 1usize;
     let mut mode = Handshake::Ordinary;
     let mut cc = false;
     let mut fec = false;
@@ -63,6 +64,13 @@ pub fn run(role: &str) -> R<()> {
             } else {
                 Handshake::Hybrid
             };
+            continue;
+        }
+        if client && flag == "-paths" {
+            paths = options.next().ok_or("missing path count")?.parse()?;
+            if !(1..=16).contains(&paths) {
+                return Err("expected 1 to 16 paths".into());
+            }
             continue;
         }
         if flag == "-cc" {
@@ -114,7 +122,15 @@ pub fn run(role: &str) -> R<()> {
                 session.enable_fec()
             }
             wire.set_nonblocking(true)?;
-            if let Err(e) = exchange(&local, &wire, session, interval, &mut connected) {
+            let mut wires = vec![wire];
+            for _ in 1..paths {
+                let extra = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+                extra.connect(dest)?;
+                extra.set_nonblocking(true)?;
+                session.add_path(&extra)?;
+                wires.push(extra);
+            }
+            if let Err(e) = exchange(&local, &wires, session, interval, &mut connected) {
                 eprintln!("session ended: {e}");
             }
         }
@@ -123,11 +139,12 @@ pub fn run(role: &str) -> R<()> {
 
 fn exchange(
     app: &UdpSocket,
-    wire: &UdpSocket,
+    wires: &[UdpSocket],
     mut session: Session,
     interval: Duration,
     connected: &mut bool,
 ) -> R<()> {
+    let wire = &wires[0];
     let addr = wire.peer_addr()?;
     let mut last = Instant::now();
     let mut missed = 0;
@@ -167,34 +184,37 @@ fn exchange(
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }
-        match wire.recv(&mut buf) {
-            Ok(n) => {
-                if let Ok(data) = session.receive(&buf[..n]) {
-                    if session.closed() {
-                        return Ok(());
-                    }
-                    missed = 0;
-                    last = Instant::now();
-                    session.answer(wire, wire.peer_addr()?)?;
-                    if *connected {
-                        for (_, message) in data {
-                            app.send(&message)?;
+        for inbound in wires {
+            match inbound.recv(&mut buf) {
+                Ok(n) => {
+                    if let Ok(data) = session.receive(&buf[..n]) {
+                        if session.closed() {
+                            return Ok(());
+                        }
+                        missed = 0;
+                        last = Instant::now();
+                        session.answer(wire, wire.peer_addr()?)?;
+                        if *connected {
+                            for (_, message) in data {
+                                app.send(&message)?;
+                            }
                         }
                     }
+                    idle = false;
                 }
-                idle = false;
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
         }
         if idle {
-            wait_for_io([app, wire].into_iter(), session.next_send())?;
+            wait_for_io(std::iter::once(app).chain(wires), session.next_send())?;
         }
     }
 }
 
 struct Peer {
     session: Session,
+    initial: std::net::SocketAddr,
     upstream: UdpSocket,
     seq: u32,
     last: std::time::Instant,
@@ -211,8 +231,8 @@ fn serve(
     cc: bool,
     mode: Handshake,
 ) -> R<()> {
-    use std::{collections::HashMap, net::SocketAddr, time::Instant};
-    let mut peers = HashMap::<(SocketAddr, u32), Peer>::new();
+    use std::{collections::HashMap, net::IpAddr, time::Instant};
+    let mut peers = HashMap::<(IpAddr, u32), Peer>::new();
     let mut hybrid = HybridResponder::default();
     let mut seen = HashMap::<[u8; 32], Instant>::new();
     wire.set_nonblocking(true)?;
@@ -227,12 +247,12 @@ fn serve(
                     continue;
                 }
                 let packet = &buf[..n];
-                let key = (addr, u32::from_be_bytes(packet[..4].try_into()?));
+                let key = (addr.ip(), u32::from_be_bytes(packet[..4].try_into()?));
                 if packet.starts_with(&[0; 4]) && (128..=600).contains(&n) {
                     if mode != Handshake::Hybrid
                         && let Some((_, peer)) = peers
                             .iter()
-                            .find(|((ip, _), p)| *ip == addr && p.hello == packet)
+                            .find(|(_, p)| p.initial == addr && p.hello == packet)
                     {
                         wire.send_to(&peer.reply, addr)?;
                         continue;
@@ -253,7 +273,7 @@ fn serve(
                     };
                     let Ok((replies, new)) = result else { continue };
                     if let Some(mut session) = new {
-                        if peers.contains_key(&(addr, session.id())) {
+                        if peers.contains_key(&(addr.ip(), session.id())) {
                             continue;
                         }
                         if cc {
@@ -268,9 +288,10 @@ fn serve(
 
                         seen.insert(public, Instant::now());
                         peers.insert(
-                            (addr, session.id()),
+                            (addr.ip(), session.id()),
                             Peer {
                                 session,
+                                initial: addr,
                                 upstream,
                                 seq: 0,
                                 last: Instant::now(),
@@ -283,14 +304,14 @@ fn serve(
                         wire.send_to(&reply, addr)?;
                     }
                 } else if let Some(peer) = peers.get_mut(&key)
-                    && let Ok(data) = peer.session.receive(packet)
+                    && let Ok(data) = peer.session.receive_from(packet, addr)
                 {
                     peer.last = Instant::now();
                     if peer.session.closed() {
                         peers.remove(&key);
                         continue;
                     }
-                    peer.session.answer(&wire, addr)?;
+                    peer.session.answer(&wire, peer.initial)?;
                     for (_, data) in data {
                         let _ = peer.upstream.send(&data);
                     }
@@ -300,7 +321,8 @@ fn serve(
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }
-        for (&(addr, _), peer) in &mut peers {
+        for peer in peers.values_mut() {
+            let addr = peer.initial;
             peer.session.flush(&wire, addr)?;
             if let Ok(n) = peer.upstream.recv(&mut buf) {
                 peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;

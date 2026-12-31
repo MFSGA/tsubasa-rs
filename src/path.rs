@@ -1,4 +1,4 @@
-//! Single-path timing from authenticated full-size Wire v2 reports.
+//! Per-path timing from authenticated full-size Wire v2 reports.
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -12,6 +12,9 @@ pub(crate) struct Path {
     pub variance: Duration,
     pub pacer: Option<crate::pacing::Pacer>,
     pub minimum: Duration,
+    pub loss: f64,
+    previous: Option<(u64, u64)>,
+    pub last_answer: Option<Instant>,
 }
 impl Path {
     pub fn mark(&mut self, frame: &mut [u8]) {
@@ -48,7 +51,7 @@ impl Path {
         ));
     }
     pub fn report(&mut self, v: &[u8], now: Instant) {
-        if !matches!(v.len(), 37 | 53) || v[0] != 0 {
+        if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
             return;
         }
         let counter = u64::from_be_bytes(v[1..9].try_into().unwrap());
@@ -60,6 +63,20 @@ impl Path {
             return;
         };
         let (_, at, tag) = self.sent.remove(index).unwrap();
+        self.last_answer = Some(now);
+        let packets = u64::from_be_bytes(v[9..17].try_into().unwrap());
+        if let Some((prior, got)) = self.previous
+            && counter > prior
+            && packets >= got
+        {
+            let span = counter - prior;
+            let missing = span.saturating_sub(packets - got);
+            let weight = 1. - (-((span as f64) / 128.)).exp();
+            self.loss += (missing as f64 / span as f64 - self.loss) * weight;
+        }
+        if self.previous.is_none_or(|(p, _)| counter > p) {
+            self.previous = Some((counter, packets));
+        }
         let sample = now
             .duration_since(at)
             .saturating_sub(Duration::from_micros(hold.into()))

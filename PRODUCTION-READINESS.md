@@ -13,16 +13,16 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
 ## Remaining compatibility and release work
 
 - The client serves one local application socket and one server. It retries
-  handshakes and reconnects. Adaptive path selection, automatic selection of thirds
+  handshakes and reconnects. Path selection under mixed delays, automatic selection of thirds
   and long-running session recovery still need implementation and testing.
 - The server caps active peers at 32, expires them after 120 seconds of
   inactivity and tracks up to 4096 recent handshake keys.
   Limits, overload behavior and upstream error handling need load tests.
-- Single-path UDP supports phase zero and both ML-KEM modes. Fragment
+- UDP over 1–16 paths supports phase zero and both ML-KEM modes. Fragment
   reassembly does not reorder complete datagrams. Generation FEC and extra
   repair requests run with `-fec`. Adaptive sizing uses source statistics and packet gaps.
   Congestion control with `-cc` implements delivery estimation and pacing.
-  Loss heuristics, calibration, multipath and stream support remain open.
+  Loss heuristics and path selection still differ. Calibration and streams remain open.
 - The command line accepts only the documented loopback options. Full
   configuration compatibility, TUN, cross-platform testing and real
   network performance have not been validated.

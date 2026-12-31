@@ -5,6 +5,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use std::collections::BTreeSet;
+pub(crate) const PATHS: usize = 16;
 const MAX_NUMBER: u64 = (1u64 << 56) - 1;
 const WINDOW: u64 = 8128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,18 +16,22 @@ pub enum Error {
     Replay,
     Exhausted,
 }
-/// A one-direction, one-path sender. Construct only with a
+/// A one-direction, multipath sender. Construct only with a
 /// fresh direction key; never reuse a key/counter pair across instances.
 pub struct Sender {
     second: bool,
     cipher: Aes256Gcm,
     session: u32,
-    next: Option<u64>,
+    next: [Option<u64>; PATHS],
 }
 pub struct Receiver {
     second: bool,
     cipher: Aes256Gcm,
     session: u32,
+    windows: [Window; PATHS],
+}
+#[derive(Default)]
+struct Window {
     highest: Option<u64>,
     seen: BTreeSet<u64>,
 }
@@ -49,15 +54,18 @@ impl Sender {
             second: false,
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
             session,
-            next: Some(0),
+            next: [Some(0); PATHS],
         })
     }
     pub fn seal(&mut self, plain: &[u8]) -> Result<Vec<u8>, Error> {
-        if plain.is_empty() || plain.len() > 65507 - 28 {
+        self.seal_on(0, plain)
+    }
+    pub(crate) fn seal_on(&mut self, path: usize, plain: &[u8]) -> Result<Vec<u8>, Error> {
+        if path >= PATHS || plain.is_empty() || plain.len() > 65507 - 28 {
             return Err(Error::Bounds);
         }
-        let number = self.next.ok_or(Error::Exhausted)?;
-        let c = number | (u64::from(self.second) << 63);
+        let number = self.next[path].ok_or(Error::Exhausted)?;
+        let c = number | ((path as u64) << 56) | (u64::from(self.second) << 63);
         let mut header = [0; 12];
         header[..4].copy_from_slice(&self.session.to_be_bytes());
         header[4..].copy_from_slice(&c.to_be_bytes());
@@ -71,7 +79,7 @@ impl Sender {
                 },
             )
             .map_err(|_| Error::Authentication)?;
-        self.next = if number < MAX_NUMBER {
+        self.next[path] = if number < MAX_NUMBER {
             Some(number + 1)
         } else {
             None
@@ -95,8 +103,7 @@ impl Receiver {
             second: false,
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
             session,
-            highest: None,
-            seen: BTreeSet::new(),
+            windows: Default::default(),
         })
     }
     pub fn open(&mut self, datagram: &[u8]) -> Result<Vec<u8>, Error> {
@@ -109,7 +116,8 @@ impl Receiver {
             return Err(Error::InvalidSession);
         }
         let counter = u64::from_be_bytes(header[4..].try_into().map_err(|_| Error::Bounds)?);
-        if counter >> 56 != (u64::from(self.second) << 7) {
+        let path = (datagram[4] & 127) as usize;
+        if path >= PATHS || counter >> 63 != u64::from(self.second) {
             return Err(Error::Bounds);
         }
         let plain = self
@@ -122,17 +130,20 @@ impl Receiver {
                 },
             )
             .map_err(|_| Error::Authentication)?;
-        if self
+        let window = &mut self.windows[path];
+        let number = counter & MAX_NUMBER;
+        if window
             .highest
-            .is_some_and(|h| h.saturating_sub(counter) >= WINDOW)
-            || self.seen.contains(&counter)
+            .is_some_and(|h| h.saturating_sub(number) >= WINDOW)
+            || !window.seen.insert(number)
         {
             return Err(Error::Replay);
         }
-        self.highest = Some(self.highest.map_or(counter, |h| h.max(counter)));
-        self.seen.insert(counter);
-        let minimum = self.highest.unwrap_or(0).saturating_sub(WINDOW - 1);
-        self.seen = self.seen.split_off(&minimum);
+        let high = window.highest.unwrap_or(0).max(number);
+        window.highest = Some(high);
+        while window.seen.first().is_some_and(|&v| high - v >= WINDOW) {
+            window.seen.pop_first();
+        }
         Ok(plain)
     }
 }
@@ -149,6 +160,21 @@ mod tests {
         assert_eq!(rx.open(&b).unwrap(), b"two");
         assert_eq!(rx.open(&a).unwrap(), b"one");
         assert_eq!(rx.open(&a), Err(Error::Replay));
+    }
+    #[test]
+    fn paths_have_independent_counters_and_windows() {
+        let mut tx = Sender::second(7, &[11; 32]).unwrap();
+        let mut rx = Receiver::second(7, &[11; 32]).unwrap();
+        let first = tx.seal_on(15, b"data").unwrap();
+        assert_eq!(first[4], 0x8f);
+        tx.next[0] = Some(MAX_NUMBER);
+        let last = tx.seal(b"base").unwrap();
+        assert_eq!(tx.seal(b"base"), Err(Error::Exhausted));
+        assert_eq!(tx.seal_on(16, b"base"), Err(Error::Bounds));
+        assert_eq!(rx.open(&last).unwrap(), b"base");
+        assert_eq!(rx.open(&first).unwrap(), b"data");
+        assert_eq!(rx.open(&first), Err(Error::Replay));
+        assert_eq!(rx.open(&tx.seal_on(15, b"next").unwrap()).unwrap(), b"next");
     }
     #[test]
     fn wrong_auth_does_not_advance() {

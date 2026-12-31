@@ -66,6 +66,7 @@ def run(client, server):
 
 
 if __name__ == "__main__":
+    run("Go", "Go")
     run("Rust", "Go")
     run("Go", "Rust")
     run("Rust", "Rust")

@@ -1,5 +1,6 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod hybrid;
+mod routes;
 mod upgrade;
 use crate::{
     Frame, Packet,
@@ -18,7 +19,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use std::{
     net::{SocketAddr, UdpSocket},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -148,8 +149,7 @@ fn session(
         tx: Sender::new(sid, &send).map_err(|_| "send session")?,
         fragments: Reassembler::new(64),
         id: sid,
-        stats: Stats::default(),
-        path: Default::default(),
+        routes: Default::default(),
         fec: None,
     })
 }
@@ -305,29 +305,28 @@ pub struct Session {
     tx: Sender,
     rx: Receiver,
     fragments: Reassembler,
-    stats: Stats,
-    path: crate::path::Path,
+    routes: routes::Routes,
     fec: Option<crate::generation::Codec>,
 }
 impl Session {
     pub fn smoothed_rtt(&self) -> std::time::Duration {
-        self.path.srtt
+        self.routes.entries[0].path.srtt
     }
-    fn transmit(&mut self, sock: &UdpSocket, peer: SocketAddr, mut frame: Vec<u8>) -> R<()> {
-        if self.chain.is_some() {
-            return Err("upgrade pending".into());
-        }
-        self.path.mark(&mut frame);
-        let wire = self.tx.seal(&frame).map_err(|_| "seal")?;
-        sock.send_to(&wire, peer)?;
-        self.path.record(&wire);
-        Ok(())
+    fn transmit(&mut self, sock: &UdpSocket, peer: SocketAddr, frame: Vec<u8>) -> R<()> {
+        let id = self.routes.pick(Instant::now());
+        self.send_on(id, sock, peer, frame)
     }
-    pub fn next_send(&self) -> Option<std::time::Instant> {
-        self.path.pacer.as_ref()?.pending()
+    pub fn next_send(&self) -> Option<Instant> {
+        self.routes
+            .entries
+            .iter()
+            .filter_map(|r| r.path.pacer.as_ref()?.pending())
+            .min()
     }
     pub fn enable_cc(&mut self) {
-        self.path.pacer.get_or_insert_with(Default::default);
+        for r in &mut self.routes.entries {
+            r.path.pacer.get_or_insert_with(Default::default);
+        }
     }
     pub fn enable_fec(&mut self) {
         self.fec.get_or_insert_with(Default::default);
@@ -342,13 +341,16 @@ impl Session {
         if self.chain.is_some() {
             return Ok(());
         }
-        while let Some((seq, data)) = self
-            .path
-            .pacer
-            .as_mut()
-            .and_then(|p| p.ready(std::time::Instant::now()))
-        {
-            self.emit(sock, peer, seq, &data)?;
+        self.probe_paths(sock, peer)?;
+        for id in 0..self.routes.entries.len() {
+            while let Some((seq, data)) = self.routes.entries[id]
+                .path
+                .pacer
+                .as_mut()
+                .and_then(|p| p.ready(Instant::now()))
+            {
+                self.emit(sock, peer, seq, &data, id)?;
+            }
         }
         if let Some(codec) = &mut self.fec {
             for frame in codec.due()? {
@@ -361,32 +363,35 @@ impl Session {
         self.id
     }
     pub fn closed(&self) -> bool {
-        self.stats.closed
+        self.routes.entries.iter().any(|r| r.stats.closed)
     }
     pub fn probe(&mut self, sock: &UdpSocket) -> R<()> {
         self.transmit(sock, sock.peer_addr()?, vec![0x43])?;
         Ok(())
     }
     pub fn answer(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
-        let s = &mut self.stats;
-        if !std::mem::take(&mut s.requested) {
-            return Ok(());
+        for id in 0..self.routes.entries.len() {
+            let s = &mut self.routes.entries[id].stats;
+            if !std::mem::take(&mut s.requested) {
+                continue;
+            }
+            let mut value = vec![id as u8];
+            for n in [s.highest, s.packets, s.bytes, s.received] {
+                value.extend(n.to_be_bytes())
+            }
+            let now = s.start.unwrap().elapsed().as_micros() as u64;
+            value
+                .extend((now.saturating_sub(s.received).min(u32::MAX as u64) as u32).to_be_bytes());
+            let bytes = encode(&Packet {
+                frame: Frame::Empty,
+                report_requested: false,
+                fields: vec![crate::Field {
+                    tag: 1,
+                    value: &value,
+                }],
+            })?;
+            self.send_on(id, sock, peer, bytes)?;
         }
-        let mut value = vec![0];
-        for n in [s.highest, s.packets, s.bytes, s.received] {
-            value.extend(n.to_be_bytes())
-        }
-        let now = s.start.unwrap().elapsed().as_micros() as u64;
-        value.extend((now.saturating_sub(s.received).min(u32::MAX as u64) as u32).to_be_bytes());
-        let bytes = encode(&Packet {
-            frame: Frame::Empty,
-            report_requested: false,
-            fields: vec![crate::Field {
-                tag: 1,
-                value: &value,
-            }],
-        })?;
-        self.transmit(sock, peer, bytes)?;
         Ok(())
     }
 
@@ -394,13 +399,23 @@ impl Session {
         self.send_to(sock, sock.peer_addr()?, seq, data)
     }
     pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
-        if let Some(pacer) = &mut self.path.pacer {
-            pacer.enqueue(seq, data, self.path.srtt, std::time::Instant::now());
+        let now = Instant::now();
+        let id = self.routes.pick(now);
+        let path = &mut self.routes.entries[id].path;
+        if let Some(pacer) = &mut path.pacer {
+            pacer.enqueue(seq, data, path.srtt, now);
             return self.flush(sock, peer);
         }
-        self.emit(sock, peer, seq, data)
+        self.emit(sock, peer, seq, data, id)
     }
-    fn emit(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
+    fn emit(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        seq: u32,
+        data: &[u8],
+        id: usize,
+    ) -> R<()> {
         const CHUNK: usize = 1200;
         let total = u16::try_from(data.len())?;
         let protect = self
@@ -430,7 +445,11 @@ impl Session {
                 vec![bytes]
             };
             for frame in frames {
-                self.transmit(sock, peer, frame)?;
+                if frame[0] & 63 == 8 {
+                    self.transmit(sock, peer, frame)?
+                } else {
+                    self.send_on(id, sock, peer, frame)?
+                }
             }
         }
         if protect && let Some(codec) = &mut self.fec {
@@ -450,6 +469,15 @@ impl Session {
         Ok(self.receive(wire)?.pop())
     }
     pub fn receive(&mut self, wire: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
+        self.receive_packet(wire, None)
+    }
+    pub fn receive_from(&mut self, wire: &[u8], addr: SocketAddr) -> R<Vec<(u32, Vec<u8>)>> {
+        if !addr.ip().is_loopback() {
+            return Err("local peer required".into());
+        }
+        self.receive_packet(wire, Some(addr))
+    }
+    fn receive_packet(&mut self, wire: &[u8], addr: Option<SocketAddr>) -> R<Vec<(u32, Vec<u8>)>> {
         if wire.get(4).is_some_and(|v| v & 128 == 0)
             && let Some(keys) = &mut self.retry_keys
         {
@@ -466,19 +494,21 @@ impl Session {
             return Err("late KEM frame".into());
         }
         let packet = decode(&bytes)?;
+        let id = (wire[4] & 127) as usize;
+        let ctr = u64::from_be_bytes(wire[4..12].try_into()?);
+        self.routes.learn(id, addr, ctr)?;
         for field in &packet.fields {
             if field.tag == 1 {
-                self.path.report(field.value, std::time::Instant::now());
+                self.routes.report(field.value, Instant::now());
             }
         }
         if let Some(codec) = &mut self.fec {
-            codec.retry =
-                (self.path.srtt + self.path.variance * 4).max(std::time::Duration::from_millis(60));
+            let path = &self.routes.entries[id].path;
+            codec.retry = (path.srtt + path.variance * 4).max(std::time::Duration::from_millis(60));
             codec.control(&packet)?;
-            codec.arrived(u64::from_be_bytes(wire[4..12].try_into()?));
+            codec.arrived(ctr);
         }
-        let s = &mut self.stats;
-        let ctr = u64::from_be_bytes(wire[4..12].try_into()?);
+        let s = &mut self.routes.entries[id].stats;
         if ctr >= s.highest {
             s.highest = ctr;
             s.received = s

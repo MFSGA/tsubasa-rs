@@ -116,6 +116,7 @@ if __name__ == "__main__":
     for client, server in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
         cases.append((client, server, False, False, False, True))
         cases.append((client, server, False, False, False, False, True))
+        cases.append((client, server, False, True, False, True, True, 2))
     for pair in cases:
         try:
             run(*pair)

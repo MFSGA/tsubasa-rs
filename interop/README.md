@@ -84,7 +84,7 @@ during an outage are not guaranteed delivery.
 The Rust client retries a fresh handshake after 250 ms, doubling the wait
 within a five-second attempt window. It keeps the application socket across
 attempts. During that window it accepts a valid reply to any outstanding
-greeting. The server separates sessions by peer address and session ID.
+greeting. The server separates sessions by peer IP and session ID.
 It uses a fixed three unanswered probes for silence detection instead of
 the upstream adaptive path estimate. Authenticated session-end notices
 also trigger reconnect. The client accepts `-keepalive 15s` (0 disables
@@ -154,11 +154,32 @@ binary echo checks.
 
 ## Path timing
 
-Full reports on path 0 match the last 2048 transmitted counters. Each
+Full reports on each path match the last 2048 transmitted counters. Each
 sample subtracts the receiver hold time once. The smoothed RTT and
 variation follow upstream's 1/8 and 1/4 filters. HARQ retries wait at least
 60 ms and otherwise use smoothed RTT plus four variations. Data requests
-a report at most every 50 ms. Short reports are not negotiated.
+a report every 50 ms, or every 2–50 ms with pacing. Short reports are not negotiated.
+
+## Multiple UDP paths
+
+Set `-paths 2` on the client. Rust supports 1–16 sockets to one server.
+Each path has separate counters, replay filtering, RTT, reports, loss
+history and pacing. All paths share a single session, reassembly and FEC.
+Only a newer authenticated counter can change the server's return port.
+Scheduling rotates across usable paths with loss and delay hysteresis.
+The Rust implementation uses a local silence threshold of at least
+300 ms and two unanswered probes, with exponential retries. Upstream
+also takes confidence in loss measurements into account.
+
+`paths.py` preserves the client source-port mapping through a local relay.
+It sends 800-byte requests at 100/s, verifies the two path numbers,
+discards all traffic on path 0 for four seconds, and allows six seconds
+for both paths to carry data again. The first three seconds establish
+the baseline. It checks distinct payloads, one session and no application
+retries, with no FEC or pacing. `request_wires` and `reply_wires` count
+packets at least 800 bytes long on each path before dropping. The
+drop count includes control packets. The benchmark uses real UDP sockets
+on one host, so it does not model independent physical links.
 
 ## Optional congestion control
 
