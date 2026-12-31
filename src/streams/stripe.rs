@@ -193,6 +193,9 @@ impl Encoder {
             }
         }
     }
+    pub fn waiting_groups(&self) -> usize {
+        self.blocks.values().filter(|b| b.due > 0).count()
+    }
     pub fn owed(&self) -> bool {
         self.blocks.values().any(|b| b.due > 0)
     }

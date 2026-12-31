@@ -186,6 +186,23 @@ impl<K: Eq> StreamPeer<K> {
             next.verify_move(old)?;
         }
         next.enable_cc();
+        if let Some(best) = old
+            .routes
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .path
+                    .pacer
+                    .as_ref()?
+                    .estimate(entry.path.stream_loss.share)
+            })
+            .max_by(|a, b| a.rate.total_cmp(&b.rate))
+        {
+            let first = &mut next.routes.entries[0].path;
+            first.pacer.as_mut().unwrap().resume(best);
+            first.stream_loss.remember(best.observed);
+        }
         self.connection.moved(now);
         let retired = std::mem::replace(&mut self.live, next);
         self.retired.push_back((now + GRACE, retired));

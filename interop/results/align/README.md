@@ -50,6 +50,18 @@ finding stalls and regressions. They do not characterize a physical link.
   were 293.309, 237.651, 318.775 and 307.095 Mbit/s in table order.
   The largest gap between large reply packets on successive sessions was
   3.301 ms.
+- [Rate recovery](congestion/summary.csv) tests the previous path's best
+  delivery estimate after a replacement. The reference scripts
+  `./interop/compare-controller.sh` and `./interop/compare-resume.sh`
+  matched 113 ACK samples, four queue trends and 560 states from 140
+  rate recovery cases. The ordinary batch verified 24 migrations with
+  320 drops across the impaired runs. Rust → Rust short clean throughput
+  decreased from 246.985 to 174.952 Mbit/s while migration throughput
+  moved from 307.095 to 305.469. A [separate repeat](congestion/short-repeat.csv)
+  of 12 clean short runs per pair gave medians of 226.800, 241.845,
+  132.977 and 243.036 Mbit/s. Go → Rust showed the largest spread, from
+  65.630 to 248.389 Mbit/s. The original three runs remain in the batch
+  and the repeat does not replace them.
 
 ## Migration fixture
 

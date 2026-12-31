@@ -43,18 +43,24 @@ impl Packets {
 impl Session {
     /// Refresh stream sizing from the authenticated delivery reports.
     /// Call before draining the connection. The application still owns I/O.
-    pub fn update_stream(&self, conn: &mut crate::streams::Connection) -> R<()> {
-        let path = &self.routes.entries[0].path;
-        if let Some(p) = &path.pacer {
-            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, self.overhead() + 7))?;
+    pub fn update_stream(&mut self, conn: &mut crate::streams::Connection) -> R<()> {
+        let overhead = self.overhead() + 7;
+        let mss = self.wire_limit();
+        let path = &mut self.routes.entries[0].path;
+        let mut limited = false;
+        if let Some(p) = &mut path.pacer {
+            limited = p.offer(conn.backlog(), Instant::now());
+            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, overhead))?;
         } else {
             conn.set_rtt(path.srtt);
         }
         conn.set_policy(crate::streams::policy::Policy {
             loss: path.stream_loss,
             bdp: path.pacer.as_ref().map_or(0, |p| p.bdp()),
-            mss: self.wire_limit(),
-            passed: path.passed.saturating_sub(self.overhead() + 7),
+            mss,
+            limited,
+            background: path.pacer.as_ref().and_then(|p| p.random_loss()),
+            passed: path.passed.saturating_sub(overhead),
             compact: self.tx.short,
             ..Default::default()
         });

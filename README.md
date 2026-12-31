@@ -139,3 +139,12 @@ on the current socket and schedule `next_send` even when no application
 writes are pending. [The migration example](examples/migrate.rs) uses
 one dedicated connection with sixteen concurrent streams and switches
 its UDP socket twice.
+
+A replacement takes the largest delivery estimate from the previous
+session. It waits for a new RTT and more than 46,464 queued bytes before
+trying half the remembered bandwidth. A different RTT or an unhelpful
+lower bound skips the trial. The sender counts only bytes sent in the
+trial round when deciding to resume or retreat. Use `Session::paths` to
+inspect each path's `resume` status, delivery rate in bytes per second and
+congestion window in bytes. Refreshing the stream estimate mutates the
+session because the controller needs the connection's current backlog.

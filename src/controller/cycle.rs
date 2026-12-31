@@ -2,7 +2,7 @@
 use super::{Controller, MSS, Mode};
 use std::time::Duration;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Origin {
     cycle: u64,
     phase: Option<usize>,
@@ -93,7 +93,7 @@ impl Controller {
         let h = &mut self.history;
         h.slots[h.current as usize % 4].cruise += elapsed.as_secs_f64();
     }
-    pub(super) fn count(&mut self, origin: Origin, sent: f64, lost: f64) {
+    pub(crate) fn count(&mut self, origin: Origin, sent: f64, lost: f64) {
         let fate = Fate {
             sent,
             lost: lost.min(sent),
@@ -126,6 +126,18 @@ impl Controller {
             for f in &mut h.quiet {
                 f.age(0.875);
             }
+        }
+    }
+    pub fn random_loss(&self) -> Option<f64> {
+        let low = self.history.quiet[0];
+        (low.sent >= 32. * MSS).then(|| low.loss())
+    }
+    pub(super) fn seed_loss(&mut self, loss: f64) {
+        if loss > 0. && self.random_loss().is_none() {
+            self.history.quiet[0] = Fate {
+                sent: 65536.,
+                lost: loss * 65536.,
+            };
         }
     }
     pub(super) fn loss_factor(&self) -> f64 {

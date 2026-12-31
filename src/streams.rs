@@ -205,6 +205,10 @@ impl Connection {
         self.encoder.stats
     }
 
+    pub(crate) fn backlog(&self) -> usize {
+        self.queued + self.mtu * self.encoder.waiting_groups()
+    }
+
     pub(crate) fn set_policy(&mut self, policy: policy::Policy) {
         self.encoder.policy = policy;
     }

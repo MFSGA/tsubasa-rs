@@ -4,15 +4,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::controller::{Controller, Low, Origin, Sample};
+use crate::controller::{Controller, Estimate, Low, Origin, ResumeStatus, Sample};
 #[derive(Clone, Copy, Default)]
 struct Report {
     bytes: u64,
     received: u64,
     packets: u64,
-    counter: u64,
+
     sum: u64,
     sent: Option<Instant>,
+    trial_bytes: u64,
+    number: u64,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Tag {
@@ -20,6 +22,9 @@ pub(crate) struct Tag {
     sum: u64,
     limited: bool,
     origin: Origin,
+    trial_bytes: u64,
+    number: u64,
+    clocked: bool,
 }
 #[derive(Default)]
 pub(crate) struct Pacer {
@@ -28,6 +33,13 @@ pub(crate) struct Pacer {
     one_way: Low<i128>,
     baseline: Report,
     sent: u64,
+    number: u64,
+    trial_bytes: u64,
+    phases: VecDeque<(u64, Origin)>,
+    offset: Option<i128>,
+    burst_start: Option<Instant>,
+    limited_until: Option<u64>,
+    offered: bool,
     confirmed: u64,
     held: Option<Instant>,
     next: Option<Instant>,
@@ -52,48 +64,153 @@ impl Pacer {
     pub fn bdp(&self) -> usize {
         self.model.bdp() as usize
     }
+    pub fn estimate(&self, loss: f64) -> Option<Estimate> {
+        self.model.estimate(loss)
+    }
+    pub fn resume(&mut self, hint: Estimate) {
+        self.model.remember(hint);
+    }
+    pub fn status(&self) -> ResumeStatus {
+        self.model.resume_status()
+    }
+    pub fn random_loss(&self) -> Option<f64> {
+        self.model.random_loss()
+    }
+    pub fn bandwidth(&self) -> f64 {
+        self.model.bandwidth()
+    }
+    pub fn window(&self) -> u64 {
+        self.model.window()
+    }
+    pub fn offer(&mut self, waiting: usize, now: Instant) -> bool {
+        self.offered = true;
+        self.model.offer(now, waiting);
+        let flight = self.sent - self.confirmed;
+        if self.model.short_offer(flight, waiting as u64) {
+            let until = self
+                .baseline
+                .bytes
+                .saturating_add(flight)
+                .saturating_add(waiting as u64)
+                .saturating_add(1);
+            self.limited_until = Some(self.limited_until.unwrap_or_default().max(until));
+        }
+        self.limited_until.is_some()
+    }
     pub fn tag(&mut self, bytes: usize, srtt: Duration, now: Instant) -> Tag {
+        let epoch = *self.epoch.get_or_insert(now);
+        let idle = self.sent == self.confirmed;
+        let mut prior = self.baseline;
+        let mut clocked = prior.sent.is_some();
+        if idle || prior.sent < self.burst_start {
+            if idle {
+                self.burst_start = Some(now);
+            }
+            prior.sent = self.burst_start;
+            clocked = self.offset.is_some();
+            if let Some(offset) = self.offset {
+                prior.received =
+                    ((prior.sent.unwrap_or(now).duration_since(epoch).as_nanos() as i128 + offset)
+                        / 1000)
+                        .clamp(0, u64::MAX as i128) as u64;
+            }
+        }
         self.sent += bytes as u64;
-        let limited = !srtt.is_zero()
-            && self.queue.is_empty()
-            && self.held.is_none_or(|t| now.duration_since(t) >= srtt)
-            && self.sent - self.confirmed < self.model.window();
+        self.number += 1;
+        let limited = self.model.probing_rtt()
+            || if self.offered {
+                self.limited_until.is_some()
+            } else {
+                !srtt.is_zero()
+                    && self.queue.is_empty()
+                    && self.held.is_none_or(|t| now.duration_since(t) >= srtt)
+                    && self.sent - self.confirmed < self.model.window()
+            };
+        if self.model.trial_packet(bytes as u64) {
+            self.trial_bytes += bytes as u64;
+        }
+        let origin = self.model.origin(limited);
+        if let Some((end, _)) = self.phases.back_mut().filter(|(_, o)| *o == origin) {
+            *end = self.sent;
+        } else {
+            if self.phases.len() == 2048 {
+                self.phases.pop_front();
+            }
+            self.phases.push_back((self.sent, origin));
+        }
         Tag {
-            prior: self.baseline,
+            prior,
             sum: self.sent,
             limited,
-            origin: self.model.origin(limited),
+            origin,
+            trial_bytes: self.trial_bytes,
+            number: self.number,
+            clocked,
         }
+    }
+    // The report gives a count for the entire interval, not individual
+    // outcomes. Split its loss share over the phases in which the bytes left.
+    fn settle(&mut self, ack: Report) {
+        let last = self.baseline;
+        let packets = ack.number.saturating_sub(last.number);
+        if packets == 0 {
+            return;
+        }
+        let lost = packets.saturating_sub(ack.packets.saturating_sub(last.packets));
+        let share = lost as f64 / packets as f64;
+        let mut start = last.sum;
+        while start < ack.sum {
+            let Some(&(end, origin)) = self.phases.front() else {
+                break;
+            };
+            let bytes = end.min(ack.sum).saturating_sub(start) as f64;
+            self.model.count(origin, bytes, share * bytes);
+            if end <= ack.sum {
+                self.phases.pop_front();
+            }
+            start = end;
+        }
+        self.model
+            .settle(ack.trial_bytes.saturating_sub(last.trial_bytes), share);
     }
     pub fn report(&mut self, tag: Tag, v: &[u8], sent: Instant, now: Instant, rtt: Duration) {
         let field = |at| u64::from_be_bytes(v[at..at + 8].try_into().unwrap());
         let ack = Report {
-            counter: field(1),
             sum: tag.sum,
             packets: field(9),
             bytes: field(17),
             received: field(25),
             sent: Some(sent),
+            trial_bytes: tag.trial_bytes,
+            number: tag.number,
         };
         let last = self.baseline;
         if last.sent.is_some()
-            && (ack.counter <= last.counter || ack.packets < last.packets || ack.bytes < last.bytes)
+            && (ack.number <= last.number || ack.packets < last.packets || ack.bytes < last.bytes)
         {
             return;
         }
         let prior = tag.prior;
-        let elapsed = if let Some(at) = prior.sent {
-            sent.duration_since(at).max(Duration::from_micros(
+        let base = prior.sent.unwrap_or(sent);
+        let elapsed = if tag.clocked {
+            sent.duration_since(base).max(Duration::from_micros(
                 ack.received.saturating_sub(prior.received),
             ))
         } else {
-            now.duration_since(sent)
+            now.duration_since(base)
         };
-        let rate = ack.bytes.saturating_sub(prior.bytes) as f64
-            / elapsed
-                .max(rtt / 2)
-                .max(Duration::from_micros(1))
-                .as_secs_f64();
+        let floor = match self.model.min_rtt() {
+            Duration::ZERO => Duration::from_millis(1),
+            d => d,
+        };
+        let rate = if elapsed.is_zero() {
+            0.
+        } else {
+            ack.bytes.saturating_sub(prior.bytes) as f64 / elapsed.max(floor / 2).as_secs_f64()
+        };
+        if self.limited_until.is_some_and(|n| ack.bytes > n) {
+            self.limited_until = None;
+        }
         self.confirmed = self.confirmed.max(tag.sum);
         // The two clocks can have arbitrary origins. Only the excess
         // over the minimum offset contributes to the forward queue.
@@ -101,10 +218,14 @@ impl Pacer {
             - sent
                 .duration_since(*self.epoch.get_or_insert(sent))
                 .as_nanos() as i128;
-        let excess = offset - self.one_way.add(now, offset);
+        let low = self.one_way.add(now, offset);
+        self.offset = Some(low);
+        let excess = offset - low;
         let queue = Duration::from_nanos(excess.min(i128::from(u64::MAX)) as u64);
-        let delivered = ack.bytes.saturating_sub(last.bytes);
-        let sent_bytes = tag.sum.saturating_sub(last.sum);
+        let min = self.model.min_rtt();
+        let least = if min.is_zero() { rtt } else { min.min(rtt) };
+        self.model.outbound_rtt(least.saturating_add(queue));
+        self.settle(ack);
         self.model.observe(
             now,
             Sample {
@@ -115,8 +236,9 @@ impl Pacer {
                 rtt,
                 inflight: self.sent - self.confirmed,
                 limited: tag.limited,
-                bytes: sent_bytes,
-                missing: sent_bytes.saturating_sub(delivered),
+                // Already distributed across send phases in settle().
+                bytes: 0,
+                missing: 0,
                 origin: tag.origin,
                 queue: Some(queue),
             },
@@ -168,4 +290,47 @@ fn paced_burst_and_rate_growth() {
     assert!(p.ready(now).is_none());
     assert_eq!(p.ready(now + Duration::from_millis(2)).unwrap().0, 0);
     assert!(p.held.is_some());
+}
+
+#[test]
+fn cross_phase_feedback_settles_only_the_test_interval() {
+    let start = Instant::now();
+    let rtt = Duration::from_millis(40);
+    let mut p = Pacer::default();
+    p.resume(Estimate {
+        rate: 8e6,
+        rtt,
+        ..Default::default()
+    });
+    p.offer(100000, start);
+    let mut v = [0; 37];
+    let tag = p.tag(1000, rtt, start);
+    let mut report = |p: &mut Pacer, tag: Tag, at: Instant, packets: u64| {
+        v[9..17].copy_from_slice(&packets.to_be_bytes());
+        v[17..25].copy_from_slice(&(packets * 1000).to_be_bytes());
+        v[25..33].copy_from_slice(
+            &((at.duration_since(start).as_micros() as u64) + 20000).to_be_bytes(),
+        );
+        p.report(tag, &v, at, at + rtt, rtt);
+    };
+    report(&mut p, tag, start, 1);
+    assert!(!p.offer(1000000, start + rtt));
+    assert_eq!(p.status(), ResumeStatus::Trial);
+    for _ in 0..20 {
+        p.tag(1000, rtt, start + rtt);
+    }
+    p.offer(0, start + rtt * 2);
+    assert_eq!(p.status(), ResumeStatus::Validating);
+    let mixed = p.tag(1000, rtt, start + rtt * 2);
+    assert!(mixed.limited);
+    report(&mut p, mixed, start + rtt * 2, 21);
+    assert_eq!(p.status(), ResumeStatus::Validated);
+    assert!(p.phases.is_empty());
+    assert_eq!(p.confirmed, 22_000);
+    // After a long idle, the interval begins at the first new send.
+    let later = start + Duration::from_secs(5);
+    p.tag(1000, rtt, later);
+    let next = p.tag(1000, rtt, later + Duration::from_millis(2));
+    assert_eq!(next.prior.sent, Some(later));
+    assert!(next.clocked);
 }

@@ -25,6 +25,8 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   repair requests run with `-fec`. Adding `-hybrid` enables sliding repairs
   when negotiated. Adaptive sizing uses source statistics and packet gaps.
   Congestion control with `-cc` implements delivery estimation and pacing.
+  StreamPeer also tests a retained bandwidth estimate on a new connection.
+  The recovery state machine has a synthetic comparison against the Go code.
   Loss heuristics and path selection still differ. Link sizing covers probes, declared limits and a coarse search with
   bisection. A detected loss band can reduce fragment capacity below the
   band. The Go calibrator uses a different statistical confidence test.

@@ -1,9 +1,12 @@
 //! Per-path delivery model. Its clock is passed in by the report consumer.
 mod cycle;
 mod queue;
+mod resume;
 pub(crate) use cycle::Origin;
 use cycle::{Fate, History};
 use rand_core::{OsRng, RngCore};
+pub(crate) use resume::Estimate;
+pub use resume::ResumeStatus;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -61,6 +64,7 @@ pub(crate) struct Sample {
 #[derive(Default)]
 pub(crate) struct Controller {
     mode: Mode,
+    resume: resume::Resume,
     trend: queue::Trend,
     min_rtt: Duration,
     min_at: Option<Instant>,
@@ -110,6 +114,24 @@ impl Controller {
     pub fn bandwidth(&self) -> f64 {
         self.rates.iter().map(|&(_, rate)| rate).fold(0., f64::max)
     }
+    fn record_rate(&mut self, rate: f64) {
+        self.rates.retain(|(r, _)| self.bw_round - r < 10);
+        if let Some((_, v)) = self.rates.back_mut().filter(|(r, _)| *r == self.bw_round) {
+            *v = v.max(rate);
+        } else {
+            self.rates.push_back((self.bw_round, rate));
+        }
+    }
+    pub fn min_rtt(&self) -> Duration {
+        self.min_rtt
+    }
+    pub fn short_offer(&self, inflight: u64, waiting: u64) -> bool {
+        if self.bandwidth() == 0. {
+            waiting < MSS as u64 && inflight < self.window()
+        } else {
+            inflight.saturating_add(waiting) < (self.bdp() as u64).saturating_add(self.unheard())
+        }
+    }
     pub fn bdp(&self) -> f64 {
         let bw = self.bandwidth();
         if bw == 0. || self.min_rtt.is_zero() {
@@ -120,6 +142,7 @@ impl Controller {
     }
     pub fn gain(&self) -> f64 {
         match self.mode {
+            Mode::Startup if self.holding() => 1.,
             Mode::Startup => START,
             Mode::Drain => 1. / START,
             Mode::ProbeBw if !self.skip && self.phase == 0 => 1. + self.gain_delta,
@@ -137,7 +160,7 @@ impl Controller {
             return (self.probe_share * bw * self.recent_min.as_secs_f64() * factor).max(FLOOR)
                 as u64;
         }
-        let gain = if self.mode == Mode::ProbeBw {
+        let gain = if self.mode == Mode::ProbeBw || self.holding() {
             2.
         } else {
             START
@@ -264,7 +287,11 @@ impl Controller {
         if let Some(value) = queue {
             self.last_queue = value;
         }
-        if self.mode != Mode::Startup || s.limited {
+        if self.mode != Mode::Startup || self.holding() || s.limited {
+            return;
+        }
+        if self.reached_previous_rate() {
+            self.filled = true;
             return;
         }
         let peak = self.bandwidth();
@@ -337,12 +364,7 @@ impl Controller {
         }
         if s.rate > 0. && (!s.limited || s.rate > self.bandwidth()) {
             let rate = s.rate.min(self.ceiling.unwrap_or(f64::MAX));
-            self.rates.retain(|(r, _)| self.bw_round - r < 10);
-            if let Some((_, v)) = self.rates.back_mut().filter(|(r, _)| *r == self.bw_round) {
-                *v = v.max(rate);
-            } else {
-                self.rates.push_back((self.bw_round, rate))
-            }
+            self.record_rate(rate);
             self.fed |= !s.limited;
             self.sampled |= !s.limited;
         }
@@ -368,6 +390,8 @@ impl Controller {
                 self.own = s.rtt;
             }
             self.min_rtt = s.rtt;
+            self.min_at = Some(now);
+        } else if s.rtt <= self.min_rtt + self.keep() && self.mode != Mode::ProbeRtt {
             self.min_at = Some(now);
         }
         match self.mode {

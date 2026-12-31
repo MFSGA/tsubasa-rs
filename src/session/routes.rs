@@ -224,6 +224,10 @@ pub struct PathMetrics {
     pub srtt: Duration,
     pub rtt_variance: Duration,
     pub loss: f64,
+    /// Delivery model in bytes per second. Zero before the first rate sample.
+    pub bandwidth: f64,
+    pub congestion_window: u64,
+    pub resume: ResumeStatus,
     pub received_packets: u64,
     pub received_bytes: u64,
 }
@@ -243,6 +247,14 @@ impl Session {
                 srtt: r.path.srtt,
                 rtt_variance: r.path.variance,
                 loss: r.path.loss,
+                bandwidth: r.path.pacer.as_ref().map_or(0., |p| p.bandwidth()),
+                congestion_window: r.path.pacer.as_ref().map_or(0, |p| p.window()),
+                resume: r
+                    .path
+                    .pacer
+                    .as_ref()
+                    .map(|p| p.status())
+                    .unwrap_or_default(),
                 received_packets: r.stats.packets,
                 received_bytes: r.stats.bytes,
             })
