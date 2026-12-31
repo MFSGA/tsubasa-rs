@@ -74,9 +74,10 @@ Cargo 包名为 `tsubasa-wire-research`。启用可选的 `transport` 功能即�
 
 ## 验证互操作性
 
-[Linux 性能报告](interop/results/main/linux-performance/README.md)分别对比了
-v0.1.0 发布后的 Streams 网关和独立 UDP 程序、已发布版本与上游 Go 实现。
-每组配对各测八轮，报告也记录了双路径下 p99 延迟升高的情况。
+[v0.2.0 Linux 性能报告](interop/results/main/v0.2.0/README.md)对比了
+v0.2.0、v0.1.0 和上游 Go。独立 UDP 程序直接使用公开下载包，Streams
+网关从对应标签构建。每组配对各测 32 轮，附原始数据和并发编译期间
+p99 延迟升高的记录。
 
 [当前报告](interop/results/main/README.md)提供 Go → Go、Rust → Go、Go → Rust、
 Rust → Rust 四组原始数据，涵盖有效吞吐量、往返时间分位数、丢包恢复和传输中的会话切换。

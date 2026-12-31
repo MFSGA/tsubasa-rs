@@ -1,5 +1,10 @@
 # Tracking Tsubasa main
 
+The [v0.2.0 release comparison](v0.2.0/README.md) uses the two published
+Linux archives, the tagged Streams gateways and the pinned Go binaries.
+It includes 768 trials with 2,048 latency probes per protocol, host CPU
+pressure, loss recovery and the 16-way application matrix.
+
 The [post-v0.1.0 Linux report](linux-performance/README.md) compares
 the Streams gateway and the downloadable UDP commands against Go in
 192 trials. It includes raw data, CPU placement, archived build hashes

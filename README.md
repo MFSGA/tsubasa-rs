@@ -80,10 +80,10 @@ policy before opening a destination.
 
 ## Verify interoperability
 
-The [Linux performance report](interop/results/main/linux-performance/README.md)
-compares the Streams gateway and standalone UDP commands after v0.1.0
-with the published binaries and upstream Go. It includes eight rounds
-per pairing and the two-path p99 latency tradeoff.
+The [v0.2.0 Linux report](interop/results/main/v0.2.0/README.md) compares
+v0.2.0, v0.1.0 and upstream Go using published UDP commands and Streams
+gateways built from the corresponding tags. It includes 32 rounds per
+pairing, raw data and the p99 latency increase during concurrent builds.
 
 The [current report](interop/results/main/README.md) includes raw results
 for Go → Go, Rust → Go, Go → Rust and Rust → Rust. It measures payload

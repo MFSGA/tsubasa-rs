@@ -81,10 +81,10 @@ Cargo のパッケージ名は `tsubasa-wire-research` です。
 
 ## 相互運用性の検証
 
-[Linux の性能レポート](interop/results/main/linux-performance/README.md)では、
-v0.1.0 公開後の Streams ゲートウェイと単体の UDP コマンドを、公開版および
-上流の Go 実装と比較しています。各組み合わせを 8 回測定し、2 経路で
-p99 遅延が増えたケースも記録しています。
+[v0.2.0 の Linux 性能レポート](interop/results/main/v0.2.0/README.md)では、
+v0.2.0、v0.1.0、上流の Go 実装を比較しています。UDP コマンドには公開版を使い、
+Streams ゲートウェイは対応するタグからビルドしました。各組み合わせを 32 回
+測定したデータと、並行ビルド中に p99 遅延が増えた記録も掲載しています。
 
 [現在のレポート](interop/results/main/README.md)には Go → Go、Rust → Go、
 Go → Rust、Rust → Rust の実測データがあります。ペイロードのスループット、
