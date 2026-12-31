@@ -1,5 +1,8 @@
 # UDP loopback measurements
 
+This baseline predates short headers. See the [incremental report](wire.md)
+for subsequent batches, link probes and the library-level Streams tests.
+
 The [build record](metadata.json) identifies Rust source, the pinned Go
 v314.03 release, toolchains, binary digests and the start time in UTC.
 The binaries ran sequentially by pairing on one Linux x86-64 host. Each

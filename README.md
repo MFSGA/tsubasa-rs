@@ -22,9 +22,10 @@ end for a UDP payload ceiling of 508–2048 bytes (default 1452). Reactive
 size probes can still run after apparent loss of large packets. See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
 
-The [comparison report](interop/results/README.md) includes Go→Go,
+The [incremental comparison](interop/results/wire.md) includes Go→Go,
 Rust→Go, Go→Rust and Rust→Rust. It records RTT, goodput, delivery,
-recovery after a path outage and adaptive FEC wire counts.
+recovery after a path outage, link sizing and Streams. The
+[earlier baseline](interop/results/README.md) predates compact frames.
 
 The upstream project and its source are PolyForm Noncommercial 1.0.0.
 Commercial integration or redistribution requires separate license review.
@@ -49,6 +50,21 @@ on the client and `HybridResponder::with_streams` on the server. Keep one
 delivers targets to the embedding application's routing policy. No target
 is dialed automatically. A target received over the network needs the same
 authorization checks as any other proxy request.
+
+To carry UDP flows too, use `HybridCache::dial_datagrams` and
+`HybridResponder::with_stream_datagrams`. Opt into separate packets only
+when the socket loop handles both session DATA and STREAM frames.
+After `Connection::open_udp`, check `Session::separate_datagrams`.
+
+- If enabled, use `Session::send_stream_datagram` with the next session
+  sequence number. Route received DATA by peer and `streams::datagram_token`
+  to `Connection::receive_datagram_packet`.
+- Otherwise use `Connection::send_datagram` and drain `poll_transmit`
+  as for byte streams.
+
+Both deliver `Event::Datagram`. The application should expect UDP loss
+and reordering. OPEN and FIN still use reliable delivery. Keep reading
+the socket and polling timers while a write is waiting for credit.
 
 [The local example](examples/streams.rs) exercises four streams and
 half-close over UDP. Use fresh PSKs from the host application's configuration

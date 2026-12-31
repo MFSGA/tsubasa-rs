@@ -43,6 +43,7 @@ impl<'a> Reader<'a> {
 }
 
 pub(super) enum Item<'a> {
+    Datagram(u64, &'a [u8]),
     Open(u64, &'a str),
     Data(u64, u64, &'a [u8], bool),
     Reset(u64, u8),
@@ -59,7 +60,7 @@ pub(super) struct Repair<'a> {
     pub data: &'a [u8],
 }
 pub(super) struct Packet<'a> {
-    pub ack: Option<u64>,
+    pub ack: Option<(u64, u64)>,
     pub gone: bool,
     pub pn: u64,
     pub watermark: u64,
@@ -85,7 +86,10 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                     if a.number()? > top {
                         return Err("bad settled value".into());
                     }
-                    ack = Some(top.checked_sub(a.number()?).ok_or("invalid tally")?);
+                    ack = Some((
+                        top - 1,
+                        top.checked_sub(a.number()?).ok_or("invalid tally")?,
+                    ));
                     for _ in 0..a.number()? >> 1 {
                         a.number()?;
                         if a.number()? != 0 {
@@ -166,6 +170,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                 r.number()?;
                 continue;
             }
+            10 => Item::Datagram(r.number()?, r.sized()?),
             11 | 16 => {
                 let i = r.number()?;
                 let back = r.number()?;
@@ -208,4 +213,14 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
         parsed.items.push(item);
     }
     Ok(parsed)
+}
+
+pub(super) fn parse_datagram(packet: &[u8]) -> R<(u32, u64, &[u8])> {
+    let mut r = Reader(packet);
+    if r.byte()? != 1 {
+        return Err("stream packet marker".into());
+    }
+    let token = u32::from_be_bytes(r.take(4)?.try_into()?);
+    let id = r.number()?;
+    Ok((token, id, r.0))
 }

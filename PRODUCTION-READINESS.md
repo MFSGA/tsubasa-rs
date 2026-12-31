@@ -9,8 +9,8 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   fixtures. Tests cover wrong keys, modified handshake responses and replay.
 - Both Rust commands interoperate with their upstream counterparts under
   the [recorded loopback conditions](interop/README.md).
-- The [comparison report](interop/results/README.md) records delivery,
-  path outages and FEC behavior with Go→Go as a control.
+- The [incremental report](interop/results/wire.md) records delivery,
+  path outages, link sizing and Streams with Go→Go as a control.
 
 ## Remaining compatibility and release work
 
@@ -29,7 +29,8 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   bisection. A detected loss band can reduce fragment capacity below the
   band. The Go calibrator uses a different statistical confidence test.
 - Hybrid Streams support byte delivery, half-close, reset, credit updates,
-  stripe repairs and retry timers. The Rust sender uses bounded groups of
+  stripe repairs, gap feedback and retry timers. UDP flows support in-band
+  and separate packets. The Rust sender uses bounded groups of
   eight and up to 32 unacknowledged packets. Adaptive stripe selection,
   session migration under load and the Go stream scheduler still need work.
   The embedding application must implement target policy and connections.

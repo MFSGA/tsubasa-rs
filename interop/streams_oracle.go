@@ -36,7 +36,29 @@ func main() {
 	check(err)
 	defer sock.Close()
 	cfg := relay.Config{PSK: bytes.Repeat([]byte{42}, 32), MaxWire: 1452, Streams: true}
+	udp := len(os.Args) > 3
+	if udp {
+		cfg.CC = os.Args[3] == "inline"
+	}
 	if server {
+		ud, e := net.ListenPacket("udp4", "127.0.0.1:0")
+		check(e)
+		defer ud.Close()
+		go func() {
+			var buf [2048]byte
+			for {
+				n, peer, e := ud.ReadFrom(buf[:])
+				if e != nil {
+					return
+				}
+				for i := range buf[:n] {
+					buf[i] ^= 255
+				}
+				if _, e = ud.WriteTo(buf[:n], peer); e != nil {
+					return
+				}
+			}
+		}()
 		// Route only our fixture address to a local, byte-checking echo service.
 		ep, err := net.Listen("tcp4", "127.0.0.1:0")
 		check(err)
@@ -63,6 +85,9 @@ func main() {
 			}
 		}()
 		cfg.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network == "udp" && addr == "echo.test:7" {
+				return (&net.Dialer{}).DialContext(ctx, "udp4", ud.LocalAddr().String())
+			}
 			if network != "tcp" || addr != "echo.test:7" {
 				return nil, fmt.Errorf("unexpected target %s %s", network, addr)
 			}
@@ -82,6 +107,22 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if udp {
+				st, e := c.OpenUDP("echo.test:7")
+				check(e)
+				defer st.Close()
+				for i := 0; i < 16; i++ {
+					payload := bytes.Repeat([]byte{byte(16*j + i)}, 512)
+					check(st.SendDatagram(payload))
+					check(st.SetReadDeadline(time.Now().Add(4 * time.Second)))
+					data, e := st.ReadDatagram()
+					check(e)
+					if !bytes.Equal(data, bytes.Repeat([]byte{^payload[0]}, 512)) {
+						panic("datagram mismatch")
+					}
+				}
+				return
+			}
 			st, e := c.OpenStream("echo.test:7")
 			check(e)
 			defer st.Close()
@@ -103,5 +144,9 @@ func main() {
 		}()
 	}
 	wg.Wait()
+	if udp {
+		fmt.Println("verified", 4, 4*16*512, time.Since(t).Microseconds())
+		return
+	}
 	fmt.Println("verified", 4, 4*65536, time.Since(t).Microseconds())
 }

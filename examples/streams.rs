@@ -14,8 +14,11 @@ use tsubasa_wire_research::{
 
 const PSK: [u8; 32] = [42; 32];
 const SIZE: usize = 65536;
-fn accept(sock: &UdpSocket) -> R<Session> {
-    let mut responder = HybridResponder::with_streams();
+fn accept(sock: &UdpSocket, mode: Option<bool>) -> R<Session> {
+    let mut responder = mode.map_or_else(
+        HybridResponder::with_streams,
+        HybridResponder::with_stream_datagrams,
+    );
     let mut b = [0; 601];
     loop {
         let (n, addr) = sock.recv_from(&mut b)?;
@@ -40,15 +43,26 @@ fn main() -> R<()> {
         return Err("local fixture".into());
     }
     let sock = UdpSocket::bind(if client { "127.0.0.1:0".parse()? } else { addr })?;
+    let mode = args.get(3).map(|mode| mode == "packet");
     let mut session = if client {
         sock.connect(addr)?;
-        HybridCache::default().dial_streams(&sock, &PSK)?
+        if let Some(separate) = mode {
+            HybridCache::default().dial_datagrams(&sock, &PSK, separate)?
+        } else {
+            HybridCache::default().dial_streams(&sock, &PSK)?
+        }
     } else {
-        accept(&sock)?
+        accept(&sock, mode)?
     };
     let peer = sock.peer_addr()?;
     sock.set_read_timeout(Some(Duration::from_millis(1)))?;
     let mut b = [0; 4096];
+    let mut requests = BTreeMap::<u64, u8>::new();
+    let mut outgoing = vec![];
+    let mut seq = 0;
+    if let Some(packets) = mode {
+        assert_eq!(session.separate_datagrams(), packets);
+    }
     let mut contents = BTreeMap::<u64, Vec<u8>>::new();
     let mut conn = None;
     let mut done = 0;
@@ -56,6 +70,12 @@ fn main() -> R<()> {
     if client {
         let mut c = Connection::new(0x13572468, true);
         for j in 0..4 {
+            if mode.is_some() {
+                let id = c.open_udp("echo.test:7")?;
+                requests.insert(id, (16 * j) as u8);
+                outgoing.push((id, vec![(16 * j) as u8; 512]));
+                continue;
+            }
             let id = c.open("echo.test:7")?;
             contents.insert(id, vec![]);
             assert_eq!(c.write(id, &pattern(j))?, SIZE);
@@ -68,11 +88,32 @@ fn main() -> R<()> {
         if let Some(c) = &mut conn {
             while let Some(e) = c.poll_event() {
                 match e {
+                    Event::Opened { target, .. } if !client && target == "udp:echo.test:7" => {}
+                    Event::Datagram { id, mut bytes } => {
+                        bytes.iter_mut().for_each(|b| *b ^= 255);
+                        if client {
+                            let index = requests.get_mut(&id).ok_or("unknown UDP flow")?;
+                            assert_eq!(bytes, vec![*index; 512]);
+                            *index += 1;
+                            if *index % 16 == 0 {
+                                c.finish(id)?;
+                                done += 1;
+                            } else {
+                                outgoing.push((id, vec![*index; 512]));
+                            }
+                        } else {
+                            outgoing.push((id, bytes));
+                        }
+                    }
                     Event::Opened { id, target } if !client && target == "echo.test:7" => {
                         contents.insert(id, vec![]);
                     }
                     Event::Data { id, bytes } => {
                         contents.get_mut(&id).ok_or("unopened")?.extend(bytes)
+                    }
+                    Event::Finished { id } if mode.is_some() => {
+                        c.finish(id)?;
+                        c.release(id)?;
                     }
                     Event::Finished { id } => {
                         let mut body = contents.remove(&id).ok_or("missing stream")?;
@@ -93,9 +134,22 @@ fn main() -> R<()> {
                     e => return Err(format!("unexpected stream event {e:?}").into()),
                 }
             }
+            if !session.separate_datagrams() {
+                for (id, payload) in outgoing.drain(..) {
+                    c.send_datagram(id, &payload)?;
+                }
+            }
             c.set_rtt(session.smoothed_rtt());
             while let Some(p) = c.poll_transmit(Instant::now()) {
                 session.send_stream_packet(&sock, peer, c.token(), &p)?;
+            }
+            for (id, payload) in outgoing.drain(..) {
+                session.send_stream_datagram(&sock, peer, seq, c.token(), id, &payload)?;
+                seq += 1;
+            }
+            if client && done == 4 && mode.is_some() {
+                println!("verified 4 32768 {}", start.elapsed().as_micros());
+                return Ok(());
             }
             if client && done == 4 {
                 println!("verified 4 {} {}", 4 * SIZE, start.elapsed().as_micros());
@@ -104,7 +158,11 @@ fn main() -> R<()> {
         }
         match sock.recv(&mut b) {
             Ok(n) if n >= 4 && b[..4] == session.id().to_be_bytes() => {
-                session.receive(&b[..n])?;
+                for (_, data) in session.receive(&b[..n])? {
+                    let token = tsubasa_wire_research::streams::datagram_token(&data)?;
+                    conn.get_or_insert_with(|| Connection::new(token, false))
+                        .receive_datagram_packet(&data)?;
+                }
                 session.answer(&sock, peer)?;
                 while let Some((token, p)) = session.take_stream_packet() {
                     let c = conn.get_or_insert_with(|| Connection::new(token, false));

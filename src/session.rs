@@ -2,6 +2,8 @@
 mod brief;
 mod stream;
 const STREAM: u64 = 1 << 3;
+const DATAGRAM: u64 = 1 << 4;
+const PACKET: u64 = 1 << 19;
 mod calibration;
 pub use calibration::Sizes;
 mod hybrid;

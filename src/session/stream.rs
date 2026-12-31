@@ -41,6 +41,31 @@ impl Packets {
     }
 }
 impl Session {
+    pub fn separate_datagrams(&self) -> bool {
+        self.caps & (STREAM | DATAGRAM | PACKET) == STREAM | DATAGRAM | PACKET
+    }
+    /// Send §5.13 application data. The caller assigns the ordinary session sequence number.
+    pub fn send_stream_datagram(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        seq: u32,
+        token: u32,
+        id: u64,
+        data: &[u8],
+    ) -> R<()> {
+        if !self.separate_datagrams() {
+            return Err("separate stream datagrams not negotiated".into());
+        }
+        if data.len() > 1200
+            && data[0] & 64 != 0
+            && data.len() + 28 + self.overhead() + 4 > self.wire_limit()
+        {
+            return Err("QUIC packet would fragment".into());
+        }
+        let packet = crate::streams::datagram_packet(token, id, data)?;
+        self.send_to(sock, peer, seq, &packet)
+    }
     pub fn streams_available(&self) -> bool {
         self.caps & STREAM != 0
     }

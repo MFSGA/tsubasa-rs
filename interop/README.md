@@ -319,6 +319,7 @@ nix develop .#interop -c bash -ec '
   ./interop/build-streams.sh
   cargo build --release --locked --example streams
   python3 -B interop/streams.py target/streams.csv
+  python3 -B interop/streams.py target/datagrams.csv udp
 '
 ```
 
@@ -327,6 +328,17 @@ four streams, writing 65,536 bytes on each, closing the write sides, receiving
 the bytewise complement and verifying EOF. The UDP relay counts encrypted
 packets including handshake and control. The loss run drops large packets
 5 and 71 in each direction (at least 800 bytes), regardless of their role.
-Three fresh runs per pairing are in [the CSV](results/streams.csv).
+Three fresh runs per pairing are in [the first CSV](results/streams.csv)
+and [the rerun with gap feedback](results/streams-flow.csv).
 The short transfers, Python relay and different local echo services limit
 performance comparisons. Read the figures as end-to-end fixture measurements.
+
+The second command tests Go OpenUDP and Rust open_udp on four concurrent
+flows. Each sends sixteen 512-byte messages, one outstanding per flow.
+Every reply must be the bytewise complement of the request for that flow.
+There is no deliberate loss or application retry in this test. The Go
+server maps the same fixture name to a local UDP echo service. The inline
+case uses DATAGRAM frames (Go CC enabled), the packet case uses separate
+DATA (Go CC disabled). The Rust peers assert the negotiated mode. These
+[measurements](results/datagrams.csv) include opening the flows and receiving
+all 64 replies. They exclude the hybrid handshake and do not wait for FIN.

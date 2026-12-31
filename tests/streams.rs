@@ -120,3 +120,96 @@ fn bounded_parser() {
         assert!(Connection::new(3, false).receive(&bad).is_err());
     }
 }
+
+#[test]
+fn datagram_queued_before_open_and_delivered_once() {
+    let mut c = Connection::new(111, true);
+    let mut s = Connection::new(111, false);
+    let id = c.open_udp("echo:7").unwrap();
+    c.send_datagram(id, b"hello").unwrap();
+    let t = Instant::now();
+    let packets = collect(&mut c, t);
+    assert_eq!(packets.len(), 3); // OPEN, repair, datagram
+    s.receive(&packets[2]).unwrap();
+    assert!(s.poll_event().is_none());
+    s.receive(&packets[0]).unwrap();
+    s.receive(&packets[2]).unwrap();
+    assert_eq!(
+        s.poll_event(),
+        Some(Event::Opened {
+            id,
+            target: "udp:echo:7".into()
+        })
+    );
+    assert_eq!(
+        s.poll_event(),
+        Some(Event::Datagram {
+            id,
+            bytes: b"hello".to_vec()
+        })
+    );
+    assert!(s.poll_event().is_none());
+    let retried = collect(&mut c, t + Duration::from_millis(90));
+    assert_eq!(retried, vec![packets[0].clone()]);
+    let external = [1, 0, 0, 0, 111, 1, 11, 22];
+    assert_eq!(
+        tsubasa_wire_research::streams::datagram_token(&external).unwrap(),
+        111
+    );
+    assert!(
+        Connection::new(42, false)
+            .receive_datagram_packet(&external)
+            .is_err()
+    );
+    s.receive_datagram_packet(&external).unwrap();
+    assert_eq!(
+        s.poll_event(),
+        Some(Event::Datagram {
+            id,
+            bytes: vec![11, 22]
+        })
+    );
+}
+#[test]
+fn lost_datagram_and_parity_do_not_block_fin() {
+    let mut c = Connection::new(7, true);
+    let mut s = Connection::new(7, false);
+    let id = c.open_udp("echo:7").unwrap();
+    c.send_datagram(id, b"lost").unwrap();
+    c.finish(id).unwrap();
+    let now = Instant::now();
+    let p = collect(&mut c, now);
+    assert_eq!(p.len(), 5); // OPEN, repair, datagram, FIN, repair
+    s.receive(&p[0]).unwrap();
+    s.receive(&p[3]).unwrap();
+    assert!(matches!(s.poll_event(), Some(Event::Opened { .. })));
+    assert_eq!(s.poll_event(), Some(Event::Finished { id }));
+    assert_eq!(s.poll_event(), None);
+    let report = s.poll_transmit(now).unwrap();
+    c.receive(&report).unwrap();
+    let ping = c.poll_transmit(now).unwrap();
+    assert_eq!(ping, vec![6, 2, 6]);
+    c.receive(&report).unwrap();
+    assert!(c.poll_transmit(now).is_none());
+    s.receive(&ping).unwrap();
+    c.receive(&s.poll_transmit(now).unwrap()).unwrap();
+    assert!(collect(&mut c, now + Duration::from_secs(1)).is_empty());
+    c.set_packet_limit(1200).unwrap();
+}
+#[test]
+fn gap_feedback_retries_before_timer() {
+    let mut a = Connection::new(2, true);
+    let mut b = Connection::new(2, false);
+    let id = a.open("target").unwrap();
+    a.write(id, &[7; 8192]).unwrap();
+    let t = Instant::now();
+    let p = collect(&mut a, t);
+    for pkt in &p[1..5] {
+        b.receive(pkt).unwrap();
+    }
+    let report = b.poll_transmit(t).unwrap();
+    a.receive(&report).unwrap();
+    assert_eq!(a.poll_transmit(t).as_ref(), Some(&p[0]));
+    a.receive(&report).unwrap();
+    assert_eq!(a.poll_transmit(t), None);
+}

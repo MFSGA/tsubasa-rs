@@ -24,6 +24,7 @@ const MAX_PACKETS: usize = 4096;
 pub enum Event {
     Opened { id: u64, target: String },
     Data { id: u64, bytes: Vec<u8> },
+    Datagram { id: u64, bytes: Vec<u8> },
     Finished { id: u64 },
     Reset { id: u64, code: u8 },
     Closed,
@@ -36,6 +37,7 @@ struct Stream {
     end: Option<u64>,
     ended: bool,
     pieces: BTreeMap<u64, Vec<u8>>,
+    early: VecDeque<Vec<u8>>,
     limit: u64,
     consumed: u64,
 }
@@ -49,6 +51,7 @@ impl Stream {
             end: None,
             ended: false,
             pieces: BTreeMap::new(),
+            early: VecDeque::new(),
             limit,
             consumed: 0,
         }
@@ -56,6 +59,9 @@ impl Stream {
     fn drain(&mut self, id: u64, events: &mut VecDeque<Event>) {
         if !self.opened || self.ended {
             return;
+        }
+        for bytes in self.early.drain(..) {
+            events.push_back(Event::Datagram { id, bytes });
         }
         while let Some(bytes) = self.pieces.remove(&self.offset) {
             self.offset += bytes.len() as u64;
@@ -72,6 +78,7 @@ struct Sent {
     at: Instant,
     packet: Vec<u8>,
     tries: u8,
+    fast: bool,
 }
 
 /// A transport-independent stream connection. The initiator selects the token.
@@ -97,6 +104,8 @@ pub struct Connection {
     seen: BTreeSet<u64>,
     stripes: BTreeMap<u64, Stripe>,
     ack: bool,
+    announce: bool,
+    announced: u64,
     closed: bool,
     mtu: usize,
     rto: Duration,
@@ -126,6 +135,8 @@ impl Connection {
             seen: BTreeSet::new(),
             stripes: BTreeMap::new(),
             ack: false,
+            announce: false,
+            announced: 0,
             closed: false,
             mtu: 1100,
             rto: Duration::from_millis(60),
@@ -205,6 +216,62 @@ impl Connection {
         }
         Ok(n)
     }
+    pub fn open_udp(&mut self, target: &str) -> R<u64> {
+        if target.is_empty() {
+            return Err("missing UDP target".into());
+        }
+        self.open(&format!("udp:{target}"))
+    }
+    /// Legacy in-band DATAGRAM. Never retransmit application datagrams.
+    pub fn send_datagram(&mut self, id: u64, data: &[u8]) -> R<()> {
+        let s = self.streams.get(&id).ok_or("unknown stream")?;
+        if self.closed
+            || !s.opened
+            || s.finished
+            || data.len() + 32 > self.mtu
+            || self.frames >= MAX_PACKETS
+        {
+            return Err("datagram unavailable".into());
+        }
+        let mut f = vec![10];
+        numbers(&mut f, &[id, data.len() as u64]);
+        f.extend(data);
+        self.enqueue(id, f);
+        Ok(())
+    }
+    fn datagram(&mut self, id: u64, data: &[u8]) -> R<()> {
+        if self.closed
+            || self.buffered + data.len() > CONNECTION as usize
+            || self.events.len() >= MAX_PACKETS
+        {
+            return Err("datagram buffer full".into());
+        }
+        let s = self.remote(id)?;
+        if s.ended {
+            return Ok(());
+        }
+        if !s.opened {
+            if s.early.len() >= 32 {
+                return Err("too many datagrams before OPEN".into());
+            }
+            s.early.push_back(data.to_vec());
+        } else {
+            self.events.push_back(Event::Datagram {
+                id,
+                bytes: data.to_vec(),
+            });
+        }
+        self.buffered += data.len();
+        Ok(())
+    }
+    /// Accept one ordinary DATA payload when Session::separate_datagrams is true.
+    pub fn receive_datagram_packet(&mut self, packet: &[u8]) -> R<()> {
+        let (token, id, payload) = wire::parse_datagram(packet)?;
+        if token != self.token {
+            return Err("wrong stream token".into());
+        }
+        self.datagram(id, payload)
+    }
     pub fn finish(&mut self, id: u64) -> R<()> {
         let s = self.streams.get_mut(&id).ok_or("unknown stream")?;
         if !s.finished {
@@ -218,8 +285,15 @@ impl Connection {
     /// Release an application handle after consuming its terminal event and
     /// closing both halves. Queued frames retain their own bytes.
     pub fn release(&mut self, id: u64) -> R<()> {
-        if !self.streams.get(&id).is_some_and(|s|s.ended && s.finished)
-           || self.events.iter().any(|e|matches!(e,Event::Data{id:n,..}|Event::Opened{id:n,..}|Event::Finished{id:n}|Event::Reset{id:n,..} if *n==id)){
+        let pending = self.events.iter().any(|event| match event {
+            Event::Datagram { id: n, .. }
+            | Event::Data { id: n, .. }
+            | Event::Opened { id: n, .. }
+            | Event::Finished { id: n }
+            | Event::Reset { id: n, .. } => *n == id,
+            Event::Closed => false,
+        });
+        if pending || !self.streams.get(&id).is_some_and(|s| s.ended && s.finished) {
             return Err("stream still active".into());
         }
         self.streams.remove(&id);
@@ -232,8 +306,14 @@ impl Connection {
         }
         s.finished = true;
         s.ended = true;
-        self.buffered -= s.pieces.values().map(Vec::len).sum::<usize>();
+        self.buffered -= s
+            .pieces
+            .values()
+            .chain(&s.early)
+            .map(Vec::len)
+            .sum::<usize>();
         s.pieces.clear();
+        s.early.clear();
         let mut f = vec![4];
         put(&mut f, id);
         f.push(code);
@@ -242,6 +322,9 @@ impl Connection {
     }
     pub fn poll_event(&mut self) -> Option<Event> {
         let event = self.events.pop_front()?;
+        if let Event::Datagram { bytes, .. } = &event {
+            self.buffered -= bytes.len();
+        }
         if let Event::Data { id, bytes } = &event {
             self.buffered -= bytes.len();
             let n = bytes.len() as u64;
@@ -331,11 +414,29 @@ impl Connection {
                 self.events.push_back(Event::Closed);
                 return Ok(());
             }
-            if let Some(next) = packet.ack {
-                if next > self.pn + 1 {
+            if let Some((high, next)) = packet.ack {
+                if high > self.pn || next > self.pn + 1 {
                     return Err("ack beyond sent packets".into());
                 }
                 self.sent.retain(|&pn, _| pn >= next);
+                // An untracked DATAGRAM or repair can leave a hole before
+                // reliable packets. Tell the peer how far it can now skip.
+                if high > next
+                    && self
+                        .sent
+                        .first_key_value()
+                        .is_some_and(|(&pn, _)| next < pn && pn <= high && pn > self.announced)
+                {
+                    self.announce = true;
+                }
+                // Three later packets are evidence for an early retry. A
+                // reordered report must never initiate a second fast retry.
+                if high >= next + 3
+                    && let Some(missing) = self.sent.get_mut(&next)
+                    && missing.tries == 0
+                {
+                    missing.fast = true;
+                }
             }
         }
         let pn = packet.pn;
@@ -394,14 +495,21 @@ impl Connection {
                             .drain(id, &mut self.events);
                     }
                 }
+                Item::Datagram(id, data) => self.datagram(id, data)?,
                 Item::Data(id, off, data, fin) => self.data(id, off, data, fin)?,
                 Item::Reset(id, code) => {
                     let s = self.remote(id)?;
                     if !s.ended || !s.finished {
                         s.ended = true;
                         s.finished = true;
-                        let released = s.pieces.values().map(Vec::len).sum::<usize>();
+                        let released = s
+                            .pieces
+                            .values()
+                            .chain(&s.early)
+                            .map(Vec::len)
+                            .sum::<usize>();
                         s.pieces.clear();
+                        s.early.clear();
                         self.buffered -= released;
                         self.events.push_back(Event::Reset { id, code });
                     }
@@ -489,14 +597,31 @@ impl Connection {
         if std::mem::take(&mut self.ack) {
             return Some(self.tally());
         }
+        if std::mem::take(&mut self.announce)
+            && let Some((&oldest, _)) = self.sent.first_key_value()
+        {
+            self.announced = oldest;
+            self.pn += 1;
+            let mut ping = vec![];
+            numbers(&mut ping, &[self.pn, self.pn - oldest, 6]);
+            return Some(ping);
+        }
         for sent in self.sent.values_mut() {
-            if now.duration_since(sent.at) >= self.rto * (1 << sent.tries.min(4)) {
+            if std::mem::take(&mut sent.fast)
+                || now.duration_since(sent.at) >= self.rto * (1 << sent.tries.min(4))
+            {
                 sent.at = now;
                 sent.tries = sent.tries.saturating_add(1);
+                self.announced = 0;
                 return Some(sent.packet.clone());
             }
         }
-        if self.sent.len() >= 32 {
+        if self.sent.len() >= 32
+            || self
+                .sent
+                .first_key_value()
+                .is_some_and(|(&pn, _)| self.pn - pn >= MAX_PACKETS as u64 - 2)
+        {
             return None;
         }
         let first = self.encoder.earliest();
@@ -527,17 +652,25 @@ impl Connection {
             .unwrap_or(self.pn);
         let mut p = vec![];
         numbers(&mut p, &[self.pn, self.pn - oldest]);
+        let datagram = f[0] == 10;
         p.extend(f);
-        if !parity {
-            self.encoder
-                .member(self.pn, &mut p, self.pending.is_empty());
+        if datagram || parity {
+            return Some(p);
         }
+        // Keep best-effort packets outside the reliable stripe's span.
+        let boundary = self
+            .scheduled
+            .front()
+            .and_then(|id| self.pending.get(id)?.front())
+            .is_none_or(|next| next[0] == 10);
+        self.encoder.member(self.pn, &mut p, boundary);
         self.sent.insert(
             self.pn,
             Sent {
                 at: now,
                 packet: p.clone(),
                 tries: 0,
+                fast: false,
             },
         );
         Some(p)
@@ -559,4 +692,19 @@ impl Connection {
             .map(|s| s.at + self.rto * (1 << s.tries.min(4)))
             .min()
     }
+}
+
+pub(crate) fn datagram_packet(token: u32, id: u64, data: &[u8]) -> R<Vec<u8>> {
+    if id == 0 || id > i64::MAX as u64 || data.len() > 65507 {
+        return Err("invalid UDP flow".into());
+    }
+    let mut p = vec![1];
+    p.extend(token.to_be_bytes());
+    put(&mut p, id);
+    p.extend(data);
+    Ok(p)
+}
+/// Route a §5.13 DATA payload to its owner's connection before decoding.
+pub fn datagram_token(packet: &[u8]) -> R<u32> {
+    Ok(wire::parse_datagram(packet)?.0)
 }

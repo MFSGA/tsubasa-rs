@@ -268,15 +268,24 @@ struct Response {
 }
 
 #[derive(Default)]
-pub struct HybridResponder(HashMap<[u8; 32], Flight>, bool, bool);
+pub struct HybridResponder(HashMap<[u8; 32], Flight>, bool, u64);
 
 impl HybridResponder {
     pub fn with_fec(enabled: bool) -> Self {
-        Self(HashMap::new(), enabled, false)
+        Self(HashMap::new(), enabled, 0)
     }
     /// Advertise Streams only when the caller will service stream packets.
     pub fn with_streams() -> Self {
-        Self(HashMap::new(), false, true)
+        Self(HashMap::new(), false, STREAM)
+    }
+    /// Accept UDP flows on streams. Enable packet mode only if the application
+    /// also feeds DATA payloads to Connection::receive_datagram_packet.
+    pub fn with_stream_datagrams(packets: bool) -> Self {
+        Self(
+            HashMap::new(),
+            false,
+            STREAM | DATAGRAM | if packets { PACKET } else { 0 },
+        )
     }
 
     // The caller retains completed ephemeral keys for the full replay window.
@@ -298,11 +307,7 @@ impl HybridResponder {
         if !self.0.contains_key(&client) && (completed || self.0.len() >= 256) {
             return Err("expired or full handshake cache".into());
         }
-        let caps = piece.caps
-            & (COMMON
-                | THIRDS
-                | (if self.2 { STREAM } else { 0 })
-                | if self.1 { ALONG | 1 } else { 1 });
+        let caps = piece.caps & (COMMON | THIRDS | self.2 | if self.1 { ALONG | 1 } else { 1 });
         let flight = self.0.entry(client).or_insert_with(|| Flight {
             ip: addr,
             created: Instant::now(),
@@ -389,6 +394,22 @@ impl HybridCache {
         let s = self.connect(sock, psk, STREAM)?;
         if !s.streams_available() {
             return Err("peer did not negotiate streams".into());
+        }
+        Ok(s)
+    }
+    pub fn dial_datagrams(
+        &mut self,
+        sock: &UdpSocket,
+        psk: &[u8; 32],
+        packets: bool,
+    ) -> R<Session> {
+        let s = self.connect(
+            sock,
+            psk,
+            STREAM | DATAGRAM | if packets { PACKET } else { 0 },
+        )?;
+        if s.caps & (STREAM | DATAGRAM) != STREAM | DATAGRAM {
+            return Err("peer does not support stream datagrams".into());
         }
         Ok(s)
     }
