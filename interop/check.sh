@@ -37,3 +37,4 @@ python3 -B interop/lifecycle.py
 python3 -B interop/loss.py
 python3 -B interop/phase.py
 python3 -B interop/paths.py --output target/paths.json
+python3 -B interop/adaptation.py --output target/adaptation.json

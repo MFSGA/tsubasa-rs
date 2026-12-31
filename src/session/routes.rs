@@ -214,6 +214,9 @@ impl Session {
             r.questions = r.questions.saturating_add(1);
             r.last_question = Some(now);
         }
+        if let Some(along) = &mut self.along {
+            along.sent(id, u64::from_be_bytes(wire[4..12].try_into()?));
+        }
         r.path.record(&wire);
         Ok(())
     }

@@ -116,7 +116,10 @@ pub fn respond_with_policy(buf: &[u8], psk: &[u8; 32], pq: bool) -> R<(Vec<u8>, 
     let mut response = srv_public.to_vec();
     response.extend_from_slice(&nonce);
     response.extend_from_slice(&sealed);
-    Ok((response, session(psk, shared, transcript, sid, false, pq)?))
+    Ok((
+        response,
+        session(psk, shared, transcript, sid, false, u64::from(pq))?,
+    ))
 }
 
 fn session(
@@ -125,7 +128,7 @@ fn session(
     mut transcript: Vec<u8>,
     sid: u32,
     client: bool,
-    pq: bool,
+    caps: u64,
 ) -> R<Session> {
     transcript.push(2);
     let (prk, _) = Hkdf::<Sha256>::extract(Some(psk), shared.as_bytes());
@@ -133,8 +136,8 @@ fn session(
     let s2c = expand(&prk, b"tsubasa key s2c v0|", &transcript)?;
 
     let (send, receive) = if client { (c2s, s2c) } else { (s2c, c2s) };
-    let chain = if pq {
-        transcript.extend(1u64.to_le_bytes());
+    let chain = if caps & 1 != 0 {
+        transcript.extend(caps.to_le_bytes());
         Some(expand(&prk, b"tsubasa chain v1|", &transcript)?)
     } else {
         None
@@ -151,6 +154,7 @@ fn session(
         id: sid,
         routes: Default::default(),
         fec: None,
+        along: (caps & (1 << 17) != 0).then(|| Box::new(crate::along::Along::default())),
     })
 }
 pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
@@ -281,12 +285,13 @@ impl Attempt {
         if !shared.was_contributory() {
             return Err("invalid public key".into());
         }
-        session(psk, shared, transcript, sid, true, self.pq)
+        session(psk, shared, transcript, sid, true, u64::from(self.pq))
     }
 }
 #[derive(Default)]
 struct Stats {
     highest: u64,
+    came: u128,
     packets: u64,
     bytes: u64,
     received: u64,
@@ -307,6 +312,7 @@ pub struct Session {
     fragments: Reassembler,
     routes: routes::Routes,
     fec: Option<crate::generation::Codec>,
+    along: Option<Box<crate::along::Along>>,
 }
 impl Session {
     pub fn smoothed_rtt(&self) -> std::time::Duration {
@@ -329,7 +335,9 @@ impl Session {
         }
     }
     pub fn enable_fec(&mut self) {
-        self.fec.get_or_insert_with(Default::default);
+        if self.along.is_none() {
+            self.fec.get_or_insert_with(Default::default);
+        }
     }
     pub fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
         if self.retry_keys.as_ref().is_some_and(|keys| keys.expired()) {
@@ -350,6 +358,11 @@ impl Session {
                 .and_then(|p| p.ready(Instant::now()))
             {
                 self.emit(sock, peer, seq, &data, id)?;
+            }
+        }
+        if let Some(along) = &mut self.along {
+            for frame in along.due(Instant::now())? {
+                self.transmit(sock, peer, frame)?;
             }
         }
         if let Some(codec) = &mut self.fec {
@@ -382,6 +395,10 @@ impl Session {
             let now = s.start.unwrap().elapsed().as_micros() as u64;
             value
                 .extend((now.saturating_sub(s.received).min(u32::MAX as u64) as u32).to_be_bytes());
+            if self.along.is_some() {
+                value.extend((s.came as u64).to_be_bytes());
+                value.extend(((s.came >> 64) as u64).to_be_bytes());
+            }
             let bytes = encode(&Packet {
                 frame: Frame::Empty,
                 report_requested: false,
@@ -439,13 +456,15 @@ impl Session {
                 report_requested: false,
                 fields: vec![],
             })?;
-            let frames = if protect && let Some(codec) = &mut self.fec {
+            let frames = if let Some(along) = &mut self.along {
+                along.push(bytes, Instant::now())?
+            } else if protect && let Some(codec) = &mut self.fec {
                 codec.push(bytes)?
             } else {
                 vec![bytes]
             };
             for frame in frames {
-                if frame[0] & 63 == 8 {
+                if matches!(frame[0] & 63, 8 | 24) {
                     self.transmit(sock, peer, frame)?
                 } else {
                     self.send_on(id, sock, peer, frame)?
@@ -463,7 +482,7 @@ impl Session {
         Ok(self.open_sequenced(wire)?.map(|(_, bytes)| bytes))
     }
     pub fn open_sequenced(&mut self, wire: &[u8]) -> R<Option<(u32, Vec<u8>)>> {
-        if self.fec.is_some() {
+        if self.fec.is_some() || self.along.is_some() {
             return Err("use receive for FEC batches".into());
         }
         Ok(self.receive(wire)?.pop())
@@ -500,6 +519,9 @@ impl Session {
         for field in &packet.fields {
             if field.tag == 1 {
                 self.routes.report(field.value, Instant::now());
+                if let Some(along) = &mut self.along {
+                    along.report(field.value);
+                }
             }
         }
         if let Some(codec) = &mut self.fec {
@@ -510,12 +532,20 @@ impl Session {
         }
         let s = &mut self.routes.entries[id].stats;
         if ctr >= s.highest {
+            let delta = ctr - s.highest;
+            s.came = if delta >= 128 {
+                1
+            } else {
+                (s.came << delta) | 1
+            };
             s.highest = ctr;
             s.received = s
                 .start
                 .get_or_insert_with(std::time::Instant::now)
                 .elapsed()
                 .as_micros() as u64;
+        } else if s.highest - ctr < 128 {
+            s.came |= 1 << (s.highest - ctr);
         }
         s.packets += 1;
         s.bytes += wire.len() as u64;
@@ -528,7 +558,18 @@ impl Session {
             }
         );
         let mut ready = Vec::new();
-        if let Frame::Other {
+        if let Some(along) = &mut self.along
+            && let Frame::Other {
+                kind: kind @ (13 | 23 | 24),
+                body,
+            } = packet.frame
+        {
+            for inner in along.receive(kind, body, Instant::now())? {
+                if let Some(item) = self.deliver(decode(&inner)?.frame)? {
+                    ready.push(item)
+                }
+            }
+        } else if let Frame::Other {
             kind: kind @ (7 | 8),
             body,
         } = packet.frame

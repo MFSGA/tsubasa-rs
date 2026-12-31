@@ -14,6 +14,7 @@ use std::{
 
 const KEY: usize = 1184;
 const CT: usize = 1088;
+const ALONG: u64 = 1 << 17;
 
 // §5.11 generation zero, followed by the §3.7 coefficient stream.
 fn row(n: usize, i: usize) -> Vec<u8> {
@@ -22,21 +23,7 @@ fn row(n: usize, i: usize) -> Vec<u8> {
         unit[i] = 1;
         return unit;
     }
-    let mut seed = (i - n) as u64;
-    for factor in [0xff51afd7ed558ccd, 0xc4ceb9fe1a85ec53] {
-        seed = (seed ^ (seed >> 33)).wrapping_mul(factor);
-    }
-    let step = 0x9e3779b97f4a7c15u64;
-    let mut x = u64::from((seed ^ (seed >> 33)) as u32).wrapping_mul(step);
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        x = x.wrapping_add(step);
-        let a = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        let b = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb);
-        out.extend((b ^ (b >> 31)).to_le_bytes().map(|v| v.max(1)));
-    }
-    out.truncate(n);
-    out
+    crate::fec::mixed(0, (i - n) as u32, n)
 }
 
 struct Split(Vec<Vec<u8>>);
@@ -75,6 +62,7 @@ impl Split {
 }
 
 struct Piece<'a> {
+    caps: u64,
     n: usize,
     index: usize,
     body: &'a [u8],
@@ -82,7 +70,7 @@ struct Piece<'a> {
 fn read_fields(mut fields: &[u8], size: usize) -> R<Piece<'_>> {
     let mut found = None;
     let mut version = false;
-    let mut pq = false;
+    let mut features = 0;
     let mut caps = false;
     while !fields.is_empty() && fields[0] != 0 {
         let &[tag, len, ..] = fields else {
@@ -110,7 +98,10 @@ fn read_fields(mut fields: &[u8], size: usize) -> R<Piece<'_>> {
                     return Err("repeated capabilities".into());
                 }
                 caps = true;
-                pq = v.first().is_some_and(|b| b & 1 != 0);
+                let mut bytes = [0; 8];
+                let n = v.len().min(8);
+                bytes[..n].copy_from_slice(&v[..n]);
+                features = u64::from_le_bytes(bytes);
             }
             5 | 7 => {
                 let &[n, i, ref bytes @ ..] = v else {
@@ -134,15 +125,22 @@ fn read_fields(mut fields: &[u8], size: usize) -> R<Piece<'_>> {
                 if body.len() != width {
                     return Err("piece length".into());
                 }
-                found = Some(Piece { n, index, body });
+                found = Some(Piece {
+                    n,
+                    index,
+                    body,
+                    caps: 0,
+                });
             }
             _ => {}
         }
     }
-    if !version || !pq || fields.iter().any(|&v| v != 0) {
+    if !version || features & 1 == 0 || fields.iter().any(|&v| v != 0) {
         return Err("hybrid fields".into());
     }
-    found.ok_or_else(|| "hybrid piece required".into())
+    let mut piece = found.ok_or("hybrid piece required")?;
+    piece.caps = features;
+    Ok(piece)
 }
 
 struct Assembly {
@@ -200,7 +198,14 @@ fn cipher(psk: &[u8; 32], context: &[u8]) -> R<Aes256Gcm> {
     Aes256Gcm::new_from_slice(&*key).map_err(|_| "key".into())
 }
 
-fn seal(key: &Aes256Gcm, public: &[u8; 32], sid: Option<u32>, parts: &Split, i: u8) -> R<Vec<u8>> {
+fn seal(
+    key: &Aes256Gcm,
+    public: &[u8; 32],
+    sid: Option<u32>,
+    parts: &Split,
+    i: u8,
+    caps: u64,
+) -> R<Vec<u8>> {
     let mut plain = now()?.to_be_bytes().to_vec();
     let mut wire = Vec::new();
     if let Some(sid) = sid {
@@ -211,7 +216,7 @@ fn seal(key: &Aes256Gcm, public: &[u8; 32], sid: Option<u32>, parts: &Split, i: 
         plain.extend([1, 2, 2, 2]);
     }
     plain.extend([2, 8]);
-    plain.extend(1u64.to_le_bytes());
+    plain.extend(caps.to_le_bytes());
     parts.append(&mut plain, i)?;
     let mut nonce = [0; 12];
     OsRng.fill_bytes(&mut nonce);
@@ -252,6 +257,7 @@ struct Flight {
     ip: IpAddr,
     created: Instant,
     input: Assembly,
+    caps: u64,
     response: Option<Response>,
 }
 struct Response {
@@ -262,9 +268,13 @@ struct Response {
 }
 
 #[derive(Default)]
-pub struct HybridResponder(HashMap<[u8; 32], Flight>);
+pub struct HybridResponder(HashMap<[u8; 32], Flight>, bool);
 
 impl HybridResponder {
+    pub fn with_fec(enabled: bool) -> Self {
+        Self(HashMap::new(), enabled)
+    }
+
     // The caller retains completed ephemeral keys for the full replay window.
     pub fn receive(
         &mut self,
@@ -284,13 +294,15 @@ impl HybridResponder {
         if !self.0.contains_key(&client) && (completed || self.0.len() >= 256) {
             return Err("expired or full handshake cache".into());
         }
+        let caps = piece.caps & if self.1 { ALONG | 1 } else { 1 };
         let flight = self.0.entry(client).or_insert_with(|| Flight {
             ip: addr,
             created: Instant::now(),
             input: Assembly::new(piece.n),
+            caps,
             response: None,
         });
-        if flight.ip != addr {
+        if flight.ip != addr || flight.caps != caps {
             return Err("piece address changed".into());
         }
         flight.input.accept(&piece)?;
@@ -314,7 +326,7 @@ impl HybridResponder {
                     break x;
                 }
             };
-            let mut s = session(psk, dh, [client, public].concat(), sid, false, true)?;
+            let mut s = session(psk, dh, [client, public].concat(), sid, false, caps)?;
             s.upgrade(&shared, &ek, &ct, false, true)?;
             established = Some(s);
             flight.response = Some(Response {
@@ -339,6 +351,7 @@ impl HybridResponder {
                 Some(answer.sid),
                 &answer.parts,
                 answer.next.try_into()?,
+                caps,
             )?);
             answer.next += 1;
         }
@@ -346,7 +359,8 @@ impl HybridResponder {
     }
 }
 
-pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
+pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32], fec: bool) -> R<Session> {
+    let offered = if fec { ALONG | 1 } else { 1 };
     if !sock.peer_addr()?.ip().is_loopback() {
         return Err("local peer required".into());
     }
@@ -366,7 +380,7 @@ pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
         let until = end.min(Instant::now() + Duration::from_millis(250));
         let count = if index == 0 { 2 * n + 3 } else { n };
         for _ in 0..count.min(256 - index) {
-            sock.send(&seal(&key, &client, None, &parts, index as u8)?)?;
+            sock.send(&seal(&key, &client, None, &parts, index as u8, offered)?)?;
             index += 1;
         }
         while Instant::now() < until {
@@ -391,13 +405,14 @@ pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
             let Ok(p) = read_fields(&plain[12..], CT) else {
                 continue;
             };
+            let caps = offered & p.caps;
             if sid == 0
-                || identity.is_some_and(|id| id != (server, sid))
+                || identity.is_some_and(|id| id != (server, sid, caps))
                 || incoming.accept(&p).is_err()
             {
                 continue;
             }
-            identity = Some((server, sid));
+            identity = Some((server, sid, caps));
             let Some(bytes) = incoming.assemble(p, CT)? else {
                 continue;
             };
@@ -407,7 +422,7 @@ pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
             if !dh.was_contributory() {
                 return Err("invalid public key".into());
             }
-            let mut s = session(psk, dh, transcript, sid, true, true)?;
+            let mut s = session(psk, dh, transcript, sid, true, caps)?;
             s.upgrade(&shared, &public, &ct, true, true)?;
             return Ok(s);
         }
@@ -453,7 +468,7 @@ mod tests {
         let mut responder = HybridResponder::default();
         let ip = "127.0.0.1".parse().unwrap();
         for i in 0..9 {
-            let packet = seal(&c, &key, None, &s, i).unwrap();
+            let packet = seal(&c, &key, None, &s, i, 1).unwrap();
             let (replies, established) = responder.receive(ip, &packet, &psk, i > 7).unwrap();
             assert_eq!(
                 replies.len(),

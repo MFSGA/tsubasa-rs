@@ -19,12 +19,14 @@ pub(crate) struct Path {
 impl Path {
     pub fn mark(&mut self, frame: &mut [u8]) {
         if frame[0] & 0x40 != 0
-            || matches!(frame[0] & 63, 1 | 2 | 7 | 8)
+            || matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 23 | 24)
                 && self.asked.is_none_or(|at| {
                     at.elapsed()
                         >= if self.pacer.is_some() {
                             self.srtt
                                 .clamp(Duration::from_millis(2), Duration::from_millis(50))
+                        } else if matches!(frame[0] & 63, 23 | 24) {
+                            Duration::from_millis(20)
                         } else {
                             Duration::from_millis(50)
                         }

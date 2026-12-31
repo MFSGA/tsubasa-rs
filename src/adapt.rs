@@ -30,7 +30,7 @@ pub(crate) struct Adapt {
     flags: u8,
 }
 
-fn upper(p: f64, n: f64, z: f64) -> f64 {
+pub(crate) fn upper(p: f64, n: f64, z: f64) -> f64 {
     (p + z * z / (2. * n) + z * ((p * (1. - p) + z * z / (4. * n)) / n).sqrt()) / (1. + z * z / n)
 }
 

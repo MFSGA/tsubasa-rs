@@ -10,7 +10,7 @@ pub enum FecError {
 const MAX_SOURCES: usize = 128;
 const MAX_SYMBOL: usize = 65535;
 
-fn mul(mut a: u8, mut b: u8) -> u8 {
+pub(crate) fn mul(mut a: u8, mut b: u8) -> u8 {
     let mut r = 0;
     while b != 0 {
         if b & 1 != 0 {
@@ -139,6 +139,25 @@ pub fn recover(k: usize, equations: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Vec<u8>
     }
     Ok(rows.into_iter().take(k).map(|(_, s)| s).collect())
 }
+// Mixed repair coefficients for §3.7 and §5.12.
+pub(crate) fn mixed(generation: u32, index: u32, n: usize) -> Vec<u8> {
+    let mut seed = u64::from(generation) << 32 | u64::from(index);
+    for factor in [0xff51afd7ed558ccd, 0xc4ceb9fe1a85ec53] {
+        seed = (seed ^ (seed >> 33)).wrapping_mul(factor);
+    }
+    let step = 0x9e3779b97f4a7c15u64;
+    let mut x = u64::from((seed ^ (seed >> 33)) as u32).wrapping_mul(step);
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        x = x.wrapping_add(step);
+        let a = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        let b = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb);
+        out.extend((b ^ (b >> 31)).to_le_bytes().map(|v| v.max(1)));
+    }
+    out.truncate(n);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

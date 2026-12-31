@@ -110,7 +110,7 @@ pub fn run(role: &str) -> R<()> {
         let wire = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         wire.connect(dest)?;
         let result = if mode == Handshake::Hybrid {
-            dial_hybrid(&wire, &psk)
+            dial_hybrid(&wire, &psk, fec)
         } else {
             dial_with_policy(&wire, &psk, mode == Handshake::Upgrade)
         };
@@ -233,7 +233,7 @@ fn serve(
 ) -> R<()> {
     use std::{collections::HashMap, net::IpAddr, time::Instant};
     let mut peers = HashMap::<(IpAddr, u32), Peer>::new();
-    let mut hybrid = HybridResponder::default();
+    let mut hybrid = HybridResponder::with_fec(fec);
     let mut seen = HashMap::<[u8; 32], Instant>::new();
     wire.set_nonblocking(true)?;
     let mut buf = [0; 65536];

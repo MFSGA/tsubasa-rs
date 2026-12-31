@@ -9,8 +9,8 @@ from contextlib import ExitStack
 from matrix import address, stop, udp
 
 
-def run(client, server, fec=True, losses=1, delayed=False):
-    print(f"loss {client} -> {server} fec={fec} losses={losses} delayed={delayed}", flush=True)
+def run(client, server, fec=True, losses=1, delayed=False, hybrid=False):
+    print(f"loss {client} -> {server} fec={fec} losses={losses} delayed={delayed} hybrid={hybrid}", flush=True)
     env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
     with ExitStack() as stack:
         app, echo, front, back, relay = [stack.enter_context(udp()) for _ in range(5)]
@@ -23,6 +23,8 @@ def run(client, server, fec=True, losses=1, delayed=False):
             cmd = [root + "tsubasa-" + role, "-listen", address(sock), *args]
             if lang == "Go":
                 cmd.extend(flags)
+            elif hybrid:
+                cmd.append("-hybrid")
             if fec:
                 cmd.append("-fec")
             sock.close()
@@ -104,5 +106,6 @@ if __name__ == "__main__":
     for c, s in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
         run(c, s)
         run(c, s, losses=2)
+        run(c, s, losses=2, hybrid=True)
     for c, s in [("Rust", "Rust"), ("Rust", "Go"), ("Go", "Rust"), ("Go", "Go")]:
         run(c, s, fec=False, delayed=True)

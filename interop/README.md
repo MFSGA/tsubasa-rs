@@ -92,7 +92,7 @@ probing) and the server accepts `-idle 120s`. Both also accept milliseconds.
 
 ## Generation FEC and loss
 
-Append `-fec` to both commands. The full-header Wire v2 codec sends each
+Append `-fec` to both commands without `-hybrid` for generation mode. The full-header Wire v2 codec sends each
 DATA or FRAG immediately. The usual limits are 16 sources and 25 ms.
 A gap estimate shortens the deadline on quiet streams. Up to 64 KiB/s
 of small datagrams can close their own group, with an extra repair held
@@ -240,8 +240,8 @@ performed.
 
 Use `-hybrid` on each Rust endpoint for section 3.7. This policy requires
 authenticated pieces. It refuses a reply without them. Go v314.03 uses
-pieces by default. Rust advertises only bit 0, so subsequent traffic
-keeps full headers. The initiator splits the key into 8–10 sources,
+pieces by default. Rust announces bit 0 and optionally bit 17 with
+`-fec`. Subsequent traffic keeps full headers. The initiator splits the key into 8–10 sources,
 sends 2n+3 datagrams and retries with n new equations every 250 ms for
 up to five seconds. The server accepts pieces from one IP per ephemeral
 key and retains up to 256 assemblies for 30 seconds. A duplicate earns
@@ -252,9 +252,31 @@ application delivery uses one session with the phase bit set throughout.
 Tests also cover reordering, duplicate suppression and long pieces in
 thirds. Automatic discovery and selection of thirds are still open.
 
+## Sliding repairs
+
+Combine `-hybrid -fec` on Rust and `-fec` on Go to negotiate bit 17.
+When both endpoints advertise it, sections 5.3 and 5.12 apply. The
+sender sizes repairs over 8 ms and 40 ms windows and can cover up to
+60 ms of prior sources proactively. Reports include a 128-packet bitmap.
+Loss history fades over two seconds. Missing sources trigger requests
+after 12 ms. A late original and a decoded source share one delivery
+record. The receiver accepts full and short inner DATA.
+
+`adaptation.py` counts large wire packets for eight sparse 800-byte
+requests, sends 4096 more, waits for the link to go quiet and repeats the
+sparse workload. Then it drops one large request packet and verifies
+recovery, resumed repairs and byte-for-byte delivery without duplicates.
+The relay counts packets of at least 800 bytes without inspecting their
+plaintext. Go→Go defaults to this sliding mode whenever FEC is enabled.
+
+The local solver retains up to 4096 sources and 64 unresolved equations.
+Its thinning, burst history, repair scheduling, NACK timing and memory
+limits still differ from Go.
+
 ## Repair budget differential test
 
 Run `nix develop .#interop -c ./interop/compare-budget.sh` to compare the
 Rust tail calculation with upstream `fec.RepairsFor` for 7 generation
 sizes and 1001 loss probabilities each. The target is 0.001 and the
-repair bounds are 1 and 16. This isolates sizing from live loss sampling.
+repair bounds are 1 and 16. A further 1008 cases compare sliding repair
+budgets with `fec.Enough`. This isolates sizing from live loss sampling.
