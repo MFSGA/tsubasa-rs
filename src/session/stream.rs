@@ -26,11 +26,18 @@ pub struct StreamQueueStats {
 
 #[derive(Default)]
 pub(super) struct Packets {
+    retold: u16,
     stats: StreamQueueStats,
     limit: Option<usize>,
     sent: VecDeque<u32>,
     heard: VecDeque<u32>,
     queue: VecDeque<(u32, u8, Vec<u8>)>,
+}
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Report {
+    New,
+    Again,
+    Copy,
 }
 fn remember(list: &mut VecDeque<u32>, token: u32) {
     list.retain(|&n| n != token);
@@ -185,12 +192,18 @@ impl Session {
             }
         }
         while count < 64 {
-            let Some(tx) =
-                conn.poll_on(&views, Instant::now(), 64 - count, self.feedback_room())?
+            let again = conn.repeat_report();
+            let report = if again { Report::Again } else { Report::New };
+            let Some(tx) = conn.poll_on(
+                &views,
+                Instant::now(),
+                64 - count,
+                self.feedback_room(again),
+            )?
             else {
                 break;
             };
-            self.send_stream_on(tx.id, sock, peer, conn.token(), &tx.data, false)?;
+            self.send_stream_on(tx.id, sock, peer, conn.token(), &tx.data, report)?;
             if let Some(gap) = conn.take_pacing_gap(tx.id)
                 && let Some(p) = &mut self.routes.entries[tx.id].path.pacer
             {
@@ -198,7 +211,7 @@ impl Session {
             }
             count += 1;
             for (id, data) in tx.copies {
-                self.send_stream_on(id, sock, peer, conn.token(), &data, true)?;
+                self.send_stream_on(id, sock, peer, conn.token(), &data, Report::Copy)?;
                 count += 1;
             }
         }
@@ -294,17 +307,43 @@ impl Session {
         data: &[u8],
     ) -> R<()> {
         let id = self.routes.steady();
-        self.send_stream_on(id, sock, peer, token, data, false)
+        self.send_stream_on(id, sock, peer, token, data, Report::New)
     }
     fn untold(&self, id: usize) -> bool {
         let r = &self.routes.entries[id].stats;
         r.bytes > r.told.map_or(0, |(_, n)| n)
     }
-    fn feedback_room(&self) -> usize {
+    fn report_mask(&mut self, path: usize, again: bool) -> u16 {
+        let enabled = self.every.is_some_and(|(_, period)| !period.is_zero());
+        let mut news = 0;
+        let mut owed = 0;
+        for (id, route) in self.routes.entries.iter().enumerate() {
+            let stats = &route.stats;
+            if stats.requested {
+                owed |= 1 << id;
+            }
+            if self.untold(id) && (id == path || route.data_at >= stats.told.map(|(t, _)| t)) {
+                news |= 1 << id;
+            }
+        }
+        if !enabled {
+            return owed;
+        }
+        if again {
+            news |= self.streams.retold;
+        } else {
+            self.streams.retold = news;
+        }
+        news | owed
+    }
+    fn feedback_room(&self, again: bool) -> usize {
+        let scheduled = self.every.is_some_and(|(_, period)| !period.is_zero());
         let mut count = 0;
         let mut bitmap = self.along.is_some();
         for (id, r) in self.routes.entries.iter().enumerate() {
-            if self.untold(id) {
+            if r.stats.requested
+                || scheduled && (self.untold(id) || again && self.streams.retold & (1 << id) != 0)
+            {
                 count += 1;
                 bitmap |= r.stats.probe;
             }
@@ -321,7 +360,7 @@ impl Session {
         peer: SocketAddr,
         token: u32,
         data: &[u8],
-        copy: bool,
+        report: Report,
     ) -> R<()> {
         let mut shape = self.shape();
         let short = self.short_stream(token);
@@ -343,11 +382,12 @@ impl Session {
         let mut selected = 0u16;
         let mut fields = 0;
         let mut fallback = false;
-        if !copy && data[0] == 0 {
+        if report != Report::Copy && data[0] == 0 {
+            let mask = self.report_mask(id, report == Report::Again);
             let ids =
                 std::iter::once(id).chain((0..self.routes.entries.len()).filter(|&i| i != id));
             for reported in ids {
-                if !self.untold(reported) {
+                if mask & (1 << reported) == 0 {
                     continue;
                 }
                 let stats = &mut self.routes.entries[reported].stats;
@@ -395,7 +435,7 @@ impl Session {
             sock,
             peer,
             frame,
-            !copy && crate::streams::carries(data),
+            report != Report::Copy && crate::streams::carries(data),
         )?;
         remember(&mut self.streams.sent, token);
         Ok(())
@@ -444,6 +484,7 @@ fn padded_stream_packet_can_report_two_paths_without_padding_inside_the_token() 
     let token = 0x12345;
     remember(&mut a.streams.heard, token);
     a.tx.short = true;
+    a.every = Some((1, Duration::from_millis(250)));
     a.routes.entries.resize_with(2, Default::default);
     a.caps |= BRIEF;
     for (i, r) in a.routes.entries.iter_mut().enumerate() {
@@ -451,7 +492,7 @@ fn padded_stream_packet_can_report_two_paths_without_padding_inside_the_token() 
         r.stats.packets = 1;
         r.stats.probe = i == 1;
     }
-    assert_eq!(a.feedback_room(), 72);
+    assert_eq!(a.feedback_room(false), 72);
     let data = vec![0; 349];
     a.send_stream_packet(&socket, dst.local_addr().unwrap(), token, &data)
         .unwrap();
@@ -460,7 +501,7 @@ fn padded_stream_packet_can_report_two_paths_without_padding_inside_the_token() 
     assert_eq!(n, 531);
     let plain = b.rx.open(&buf[..n]).unwrap();
     let packet = decode(&plain).unwrap();
-    assert_eq!(a.feedback_room(), 0);
+    assert_eq!(a.feedback_room(false), 0);
     let Frame::Other { kind: 15, body } = packet.frame else {
         panic!("expected length-bearing frame")
     };
@@ -513,4 +554,25 @@ fn overflow_keeps_the_first_packet_and_releases_capacity_after_dispatch() {
     q.receive(3, 19, &[5, 7]).unwrap();
     assert_eq!(q.take().unwrap(), (5, 3, vec![7]));
     assert!(q.receive(2, 19, &[5; 2050]).is_err());
+}
+
+#[test]
+fn mask_trace() {
+    let (mut s, _) = migration::streams_pair();
+    s.routes
+        .entries
+        .resize_with(crate::auth::PATHS, routes::Route::default);
+    let t = Instant::now();
+    for i in 0..2048usize {
+        s.every = Some((1, std::time::Duration::from_millis((i % 5) as u64)));
+        for (id, r) in s.routes.entries.iter_mut().enumerate() {
+            let x = (i * 37 + id * 71) % 83;
+            r.stats.bytes = 4;
+            r.stats.told = Some((t + std::time::Duration::from_millis(3), (3 + x % 2) as u64));
+            r.data_at = Some(t + std::time::Duration::from_millis((x % 7) as u64));
+            r.stats.requested = (i * 123 + 21) & (1 << id) != 0;
+        }
+        let mask = s.report_mask(i % 16, i % 3 != 0);
+        println!("mask {i} {mask} {}", s.streams.retold);
+    }
 }

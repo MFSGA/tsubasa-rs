@@ -359,14 +359,16 @@ impl Session {
             for id in 0..self.routes.entries.len() {
                 // The sole path has no alternate liveness timer. When a
                 // long report request is lost it needs the short probe most.
-                let r = &self.routes.entries[id];
-                if !r.open || !r.active || self.routes.entries.len() > 1 && r.silent(Instant::now())
-                {
+                let single = self.routes.entries.len() == 1;
+                let r = &mut self.routes.entries[id];
+                let now = Instant::now();
+                if !single {
+                    r.reach.multipath(r.active && r.open);
+                }
+                if !r.open || !r.active || !single && r.silent(now) {
                     continue;
                 }
-                let pending = self.routes.entries[id]
-                    .reach
-                    .due(Instant::now(), max, overhead);
+                let pending = r.reach.due(now, max, overhead);
                 if !pending.is_empty() {
                     for f in pending {
                         self.send_on(id, sock, peer, f)?;

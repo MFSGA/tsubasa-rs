@@ -40,7 +40,10 @@ on the first attempt. A late confirmation cannot cancel a newer version.
 Inspect the per-path `passed`, `drops` and `max_wire` fields in
 `Session::paths` separately from the negotiated `wire_limit()`. A tentative
 ceiling on a spare path does not restrict the active paths. A replacement
-starts with the old path's smaller ceiling and rechecks it.
+starts with the old path's smaller ceiling and rechecks it. Only a
+single path can trigger a size sweep from silence alone. On multiple
+paths a sweep needs evidence from packet lengths or a socket error.
+An inactive path forgets a provisional limit and keeps confirmed ones.
 
 See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
@@ -167,6 +170,14 @@ outstanding path reports before framing data. It prefers the sending
 path when only some reports fit. Feedback shares the wire budget and
 stays outside the numbered payload tracked by Streams.
 
+A completed reliable stripe triggers three reports. The clocked receiver
+uses observed loss to decide how many times to repeat a final report
+(up to 16), falling back to the incoming loss estimate on an unmeasured
+path. The gap is one sixteenth of an RTT, clamped to 2–20 ms. A fresh
+arrival cancels ordinary repeats. A repeated TALLY can include the last
+set of path delivery counters even when no new packets arrived. Use
+`CodingStats::repeated_reports` to count reports with no fresh arrivals.
+
 A pacing delay keeps the current FEC group open. A full congestion
 window starts a separate timer for the affected path, normally 2 ms.
 If the application runs out of work, the sender protects all unconfirmed
@@ -187,6 +198,10 @@ outstanding data can extend the timeout using their smoothed RTT and
 variation. Forward progress resets the backoff without restarting that
 clock. Two packets can bypass a full window at timeout. Additional repair
 symbols depend on the observed loss and whether the packet was split.
+Rust deliberately spreads that pair across two eligible measured paths
+when possible. Go can choose the same path twice. The first probe uses
+the estimated arrival time and the second avoids that first path when a
+current alternative exists. A stale path cannot serve as the alternate.
 
 The default `fast-fec` feature uses safe vector operations from `pulp`
 on x86-64-v3 and AArch64 NEON. All other CPUs use scalar arithmetic.

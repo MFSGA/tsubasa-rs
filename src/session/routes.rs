@@ -15,7 +15,7 @@ pub(super) struct Route {
     pub(super) active: bool,
     pub(super) stale: bool,
     high_at: Option<Instant>,
-    data_at: Option<Instant>,
+    pub(super) data_at: Option<Instant>,
     socket: Option<UdpSocket>,
     peer: Option<SocketAddr>,
     pub(super) path: Path,
@@ -392,6 +392,7 @@ impl Session {
         if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 20..=24) {
             self.ride_reports(id, &mut frame);
         }
+        let single = self.routes.entries.len() == 1;
         let r = &mut self.routes.entries[id];
         if !self.reports.confirmed() || frame[0] & 0x40 != 0 {
             r.path.mark(&mut frame);
@@ -414,7 +415,9 @@ impl Session {
         }
         self.routes.traffic = self.routes.traffic.saturating_add(size as u64);
         self.outgoing.wire = self.outgoing.wire.saturating_add(size as u64);
-        if self.caps & calibration::PROBED != 0 {
+        // Silence alone can start a size sweep only on the sole path.
+        // Multipath requires length evidence or an explicit socket error.
+        if self.caps & calibration::PROBED != 0 && (single || frame[0] & 63 == 5) {
             r.reach.note(ctr, size, &frame);
         }
         let now = Instant::now();

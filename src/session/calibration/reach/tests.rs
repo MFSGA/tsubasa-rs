@@ -171,3 +171,44 @@ fn reach_grid_trace() {
         }
     }
 }
+
+#[test]
+fn a_silent_multihomed_route_is_not_evidence_of_a_packet_size_limit() {
+    let mut r = Reach::default();
+    r.note(1, 1452, &[15]);
+    assert!(r.deadline().is_some());
+    r.multipath(true);
+    assert!(r.due(Instant::now() + WAIT, 1452, 24).is_empty());
+    assert_eq!(r.measured(), None);
+    r.too_big(1401);
+    r.multipath(true);
+    assert!(r.measured().is_some());
+    r.multipath(false);
+    assert_eq!(r.measured(), None);
+    assert!(r.deadline().is_none());
+}
+
+#[test]
+fn active_trace() {
+    let now = Instant::now();
+    for n in 0..256u16 {
+        let mut limit = 1452;
+        let mut mask = 0;
+        for id in 0..8 {
+            let mut r = Reach::default();
+            r.begin(1100 + (id * 83 + n * 17) % 353, now);
+            if (n + id) % 3 == 0 {
+                r.came = r.under;
+            }
+            let active = n & (1 << id) != 0;
+            r.multipath(active);
+            if active {
+                limit = limit.min(r.limit());
+            }
+            if r.measured().is_some() {
+                mask |= 1 << id;
+            }
+        }
+        println!("active {n} {mask} {limit}");
+    }
+}

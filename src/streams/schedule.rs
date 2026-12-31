@@ -5,6 +5,7 @@ use super::*;
 mod flight;
 #[cfg(test)]
 mod probes;
+mod repeat;
 pub(super) use flight::Service;
 const QUANTUM: Duration = Duration::from_millis(1);
 const MAX_ACK: Duration = Duration::from_millis(5);
@@ -78,6 +79,7 @@ pub(super) struct Clock {
     pub eliciting: Option<Instant>,
     pub slow: Option<SendBudget>,
     pub forced: u8,
+    pub first_probe: usize,
     pub probes: u32,
     pub long: bool,
     pub last_rate: f64,
@@ -205,6 +207,9 @@ impl Clock {
         }
         t.bytes += wire;
         self.eliciting = Some(now);
+        if self.forced == 2 {
+            self.first_probe = self.lane;
+        }
         self.forced = self.forced.saturating_sub(1);
     }
     pub fn trips(&mut self, now: Instant) -> u32 {
@@ -222,6 +227,7 @@ impl Clock {
 
 #[derive(Default)]
 pub(super) struct Feedback {
+    pub(super) repeated: repeat::Repeated,
     pub due: Option<Instant>,
     count: u64,
     sequence: u64,
@@ -238,10 +244,13 @@ impl Feedback {
         }
     }
     pub fn received(&mut self, now: Instant, immediate: bool, clocked: bool) {
+        if self.repeated.received() {
+            self.due = None;
+        }
         self.count += 1;
         let due = if immediate
             || !clocked && self.every.is_none()
-            || self.count >= self.every.unwrap_or(8)
+            || self.count >= self.every.unwrap_or(8) && !self.repeated.queued
         {
             now
         } else {

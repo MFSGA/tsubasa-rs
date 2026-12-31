@@ -83,8 +83,8 @@ def trial(client, server, mode, run=1):
                 if path > 1 or not (data[4] & 128) or ports.setdefault(path, port) != port:
                     raise RuntimeError(("unexpected path", client, server, run, mode, path, down,
                                         data[4], len(data), ports, port, large))
-                if mode == "cut" and cut is None and sum(large[1]) >= 1024:
-                    cut = int(large[0][1] > large[0][0])
+                if mode in ("cut", "cut0", "cut1") and cut is None and sum(large[1]) >= 1024:
+                    cut = int(large[0][1] > large[0][0]) if mode == "cut" else int(mode[-1])
                     cut_at = time.monotonic()
                 if mode == "swap":
                     # The first outage cuts the busier upload. Restore it
@@ -138,7 +138,7 @@ def trial(client, server, mode, run=1):
                                or not sum(first_stats[1:3]) or min(first_stats[3:5]) < 512
                                or first_cut == cut):
             raise RuntimeError(("first outage not observed", first_stats, cut))
-        if mode in ("cut", "swap") and (min(after) < 512 or not sum(lost) or gap is None):
+        if mode in ("cut", "cut0", "cut1", "swap") and (min(after) < 512 or not sum(lost) or gap is None):
             raise RuntimeError(("insufficient traffic after interruption", large, lost, after, gap))
         helper = ["", ""]
         if mode == "flip" and client == "Rust":
@@ -161,7 +161,7 @@ def trial(client, server, mode, run=1):
 
 if __name__ == "__main__":
     scenarios = sys.argv[3:] or ["clean", "skew", "cut"]
-    if scenarios not in (["swap"], ["flip"]) and not set(scenarios) <= {"clean", "skew", "cut"}:
+    if scenarios not in (["swap"], ["flip"]) and not set(scenarios) <= {"clean", "skew", "cut", "cut0", "cut1"}:
         raise ValueError(scenarios)
     with open(sys.argv[1], "w") as out:
         w = csv.writer(out, lineterminator="\n")

@@ -49,6 +49,31 @@ import (
     "github.com/AFK-in-RL/tsubasa/sizing"
     "github.com/AFK-in-RL/tsubasa/internal/cc"
 )
+func TestActiveTrace(t *testing.T) {
+    now:=time.Now()
+    for n:=0;n<256;n++ {
+        l,err:=New(&crypto.Session{},sizing.Window{},1452,0)
+        if err!=nil {t.Fatal(err)}
+        ids:=[]uint8{}
+        for id:=0;id<8;id++ {
+            r:=&l.paths[id].reach
+            r.over=1100+(id*83+n*17)%353
+            r.under=r.over/2+48
+            r.most=r.under
+            if (n+id)%3==0 { r.came=r.most }
+            if n&(1<<id)!=0 {ids=append(ids,uint8(id))}
+        }
+        l.ps.active.Store(&ids)
+        l.asking.Store(true)
+        l.lengths(now)
+        mask:=0
+        for id:=0;id<8;id++ {
+            if l.paths[id].reach.most>0 {mask|=1<<id}
+        }
+        limit,_:=l.mostLocked()
+        fmt.Println("active",n,mask,limit)
+    }
+}
 func TestReachTrace(t *testing.T) {
  for c:=0;c<64;c++ {
     l,err:=New(&crypto.Session{},sizing.Window{},1452,0)
@@ -111,7 +136,7 @@ func TestGridTrace(t *testing.T) {
  }
 }
 GO
-(cd "$work" && go test -count=1 -run '^Test(Reach|Grid)Trace$' -v ./link) >"$work/out" || { tail -20 "$work/out"; exit 1; }
+(cd "$work" && go test -count=1 -run '^Test(Reach|Grid|Active)Trace$' -v ./link) >"$work/out" || { tail -20 "$work/out"; exit 1; }
 grep '^reach ' "$work/out" >"$work/go.out"
 cargo test --locked --lib reach::tests::reach_trace -- --nocapture | grep '^reach ' >"$work/rust.out"
 test "$(wc -l <"$work/go.out")" -eq 1280
@@ -124,3 +149,9 @@ test "$(grep -c ' true$' "$work/go.grid")" -eq 253
 diff -u "$work/go.grid" "$work/rust.grid"
 echo "Matched 253 searches for the same ceiling with different starting sizes"
 awk '$NF=="true" { n[$4]++ } END{for (k in n) print "Limit", k, n[k]}' "$work/go.grid" | sort
+
+grep '^active ' "$work/out" >"$work/go.active"
+cargo test --locked --lib reach::tests::active_trace -- --nocapture | grep '^active ' >"$work/rust.active"
+test "$(wc -l <"$work/go.active")" -eq 256
+diff -u "$work/go.active" "$work/rust.active"
+echo "Matched 256 active path sets, provisional ceilings and send limits"

@@ -3,8 +3,9 @@
 Each directory contains [an example summary](baseline/summary.csv), three
 UDP rounds per pairing and the two sets of 24 Streams trials. The first
 name is the client. The baseline is Rust 366f66c. All Go builds come from
-9d262116bb47a0c2b657286ba4baf90e4cadc79c. Throughput tests run
+9d262116bb47a0c2b657286ba4baf90e4cadc79c. Within each matrix throughput tests run
 sequentially on a single x86-64 Linux host using IPv4 loopback.
+Some development matrices overlapped separate diagnostic experiments.
 Low-rate discovery runs the four pairings concurrently on separate
 sockets for each scenario. No change to the Go checkout
 or to the published relay implementations is required.
@@ -419,6 +420,22 @@ finding stalls and regressions. They do not characterize a physical link.
   [Repeated handovers](declare/series.csv) delivered 192 MiB through 120
   replacements with 89 opening drops and no Rust receive queue drops.
   [Additional dense discovery](declare/say-dense.csv) passed all 204 checks.
+- [Repeated reports](repeat/summary.csv) matched 4,096 feedback decisions,
+  2,048 report masks and 256 additional inactive path checks. In an
+  [alternating Rust→Rust test](repeat/alternating-ready-reset.csv), treating
+  silence as MTU evidence only on a single path reduced the median maximum
+  read gap from 336.368 to 139.553 ms and raised the number meeting the
+  post-cut packet minimum from 6/8 to 8/8. The earlier
+  [swap attempt](repeat/initial-swap-incomplete.csv) stopped on the eighth
+  transfer with 348 large uploads after the second cut. The final
+  [swap](repeat/swap.csv) passed 20/20. The [fixed cuts](repeat/fixed.csv)
+  passed 64/64, with 2, 3, 1 and 2 pauses over 100 ms on path 0 and 1, 0, 0
+  and 0 on path 1. The [size steps](repeat/step.csv) passed 32/32.
+  Three earlier lane attempts stopped when Go sent path 1 on port 0
+  (62, 46 and 46 bytes). Another stopped on an unexpected session during
+  Go→Rust startup. See the four lanes CSVs ending in `incomplete`.
+  The same strict lane checks passed on the rerun. A second timeout
+  probe can take another current path in Rust.
 
 ## Migration fixture
 
@@ -700,3 +717,30 @@ a report interval in this fixture, adding eight bytes. Each client
 verifies 12 replies of 4,132 bytes, each triggered by 128 bytes. Reject
 a reply above the ceiling or fewer than 12 packets exactly at the cap.
 The four low-volume trials in a round run on separate ports concurrently.
+
+## Fixed interruptions and retransmission probes
+
+Run `python3 -B interop/lanes.py out.csv 8 cut0 cut1`. In each of these
+variants the proxy cuts the named path, regardless of its share. It uses
+the same strict path and port mapping, 1,024 large reply threshold, 16
+concurrent streams and per-direction minimum after the cut as the
+ordinary cut run. Large means at least 800 bytes. Each trial must lose
+traffic on the selected path and verify 8 MiB. The maximum read gap
+measures a pause across the whole transfer at the client.
+
+[Alternating revisions](repeat/old-watch.csv) compare 7190d76 (old)
+and 63ff2d6 (watch) on the busier path, with 32 Rust→Rust trials each.
+[Fixed paths](repeat/fixed-old-watch-first-quick-both.csv) rotate five
+builds across both interruptions, eight transfers per path per build.
+The first variant asks on the new port immediately, quick replies to
+a KEEP at once, and both combines them. The later
+[Rust→Go](repeat/fixed-Rust-Go-ready-want-want1.csv),
+[Go→Rust](repeat/fixed-Go-Rust-ready-want-want1.csv) and
+[Rust→Rust](repeat/fixed-Rust-Rust-ready-want-want1.csv) comparisons
+alternate three builds, 16 trials per path per build. Ready is this
+batch before restricting the silence timer to single paths. Want also asks for a tunnel report on the probes after a second
+timeout and want1 does it from the first timeout. The variants gave
+inconsistent results. The committed sender uses the original two
+packets and no extra WANT. These experiments used the fixed cut
+fixture with interleaved release builds. They are diagnostic samples
+separate from the four-pair matrix.

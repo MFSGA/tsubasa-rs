@@ -227,6 +227,15 @@ impl Reach {
         false
     }
 
+    pub(super) fn multipath(&mut self, active: bool) {
+        // The first path may already have armed the single-path timer.
+        self.pending = None;
+        // Go drops an unanswered provisional limit when a path leaves
+        // the active set. A confirmed ceiling and its recheck survive.
+        if !active && self.came == 0 && self.limit.is_some() {
+            *self = Self::default();
+        }
+    }
     pub(super) fn due(&mut self, now: Instant, max: u16, overhead: usize) -> Vec<Vec<u8>> {
         if self
             .pending

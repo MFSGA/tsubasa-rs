@@ -79,6 +79,9 @@ pub(super) struct Arrivals {
 }
 
 impl Arrivals {
+    pub fn history(&self) -> (u64, u64) {
+        (self.missing, self.passed)
+    }
     pub fn settled(&self) -> u64 {
         self.first.max(1)
     }

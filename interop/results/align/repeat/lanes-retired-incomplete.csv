@@ -1,0 +1,3 @@
+client,server,run,case,flows,echo_bytes,elapsed_us,echo_mbps,ports,sids,up0,up1,down0,down1,cut_path,lost_up,lost_down,after_up,after_down,first_reply_ms,max_read_gap_ms,rust_sources,rust_groups,rust_max_group,rust_repairs,rust_whole,rust_compact_sources,rust_compact_repairs,rust_halved,rust_departed,rust_rerouted
+Go,Go,1,clean,16,8388608,503301,133.337,2,1,2580,3438,887,5070,,0,0,0,0,,6.076,,,,,,,,,,
+Rust,Go,1,clean,16,8388608,1221336,54.947,2,1,2006,4051,4498,1500,,0,0,0,0,,17.056,5953,220,148,2948,7,5949,2948,0,0,0

@@ -247,6 +247,7 @@ pub(super) enum Item<'a> {
     Repair(Repair<'a>),
 }
 pub(super) struct Repair<'a> {
+    pub brief: bool,
     pub first: u64,
     pub span: u64,
     pub k: u64,
@@ -420,6 +421,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                     first,
                     span,
                     k,
+                    brief: typ == 17,
                     whole,
                     seed,
                     data: r.sized()?,
@@ -459,6 +461,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                     first,
                     span,
                     k: u64::from(h[5]) + 1,
+                    brief: typ & 2 != 0,
                     whole: typ & 1 != 0,
                     seed,
                     data: r.take(r.0.len())?,

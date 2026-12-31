@@ -96,6 +96,8 @@ impl Stream {
 /// Cumulative sender-side coding counters for the current stream token.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodingStats {
+    /// Reports repeated in the absence of fresh packet arrivals.
+    pub repeated_reports: u64,
     /// Numbered PINGs sent during a lull with an open stream.
     pub idle_pings: u64,
     pub sources: u64,
@@ -851,7 +853,12 @@ impl Connection {
                     if self.stripes.len() > MAX_PACKETS {
                         return Err("excessive stripe count".into());
                     }
-                    self.stripes.entry(r.first).or_default().repair(&r)?;
+                    let stripe = self.stripes.entry(r.first).or_default();
+                    if stripe.whole {
+                        self.feedback.complete(now, r.brief, false);
+                        continue;
+                    }
+                    stripe.repair(&r)?;
                     touched.insert(r.first);
                 }
             }
@@ -861,7 +868,12 @@ impl Connection {
         }
         for first in touched {
             let set = self.stripes.get_mut(&first).unwrap();
-            for p in set.rebuild()? {
+            let before = set.whole;
+            let rebuilt = set.rebuild()?;
+            if !before && set.whole {
+                self.feedback.complete(now, set.brief, !rebuilt.is_empty());
+            }
+            for p in rebuilt {
                 self.process(id, &p, true, now)?;
                 self.repaired += 1;
             }
@@ -981,10 +993,10 @@ impl Connection {
                 if ack.len() + packet.len() + room <= self.mtu {
                     ack.extend(packet);
                     data = Some(ack);
-                    self.feedback.clear(now, expanded);
+                    self.report_sent(now, expanded);
                 }
             } else if due {
-                self.feedback.clear(now, expanded);
+                self.report_sent(now, expanded);
                 self.clock
                     .charge(0, ack.len(), link, 0, now, schedule::Kind::Other);
                 return Some(ack);

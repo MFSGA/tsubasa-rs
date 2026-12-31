@@ -22,6 +22,18 @@ impl Loss {
     pub(super) fn sampled(&self) -> bool {
         self.seen >= 64
     }
+    pub fn feedback_loss(self, (missing, passed): (u64, u64)) -> f64 {
+        if self.seen == 0 && passed > 0 {
+            Self {
+                share: missing as f64 / passed as f64,
+                seen: passed.min(512) as usize,
+                ..Default::default()
+            }
+            .estimate(true, false)
+        } else {
+            self.estimate(true, false)
+        }
+    }
     pub fn remember(&mut self, p: f64) {
         if p > 0. && self.seen == 0 {
             self.seen = 64;

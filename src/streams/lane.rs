@@ -486,17 +486,33 @@ impl Connection {
         remaining: usize,
         reports: usize,
     ) -> R<Option<Transmission>> {
-        let demand = self.demand();
+        let mut demand = self.demand();
+        let probing = self.clock.forced != 0
+            || self.needs_probe() && self.clock.deadline().is_some_and(|at| at <= now);
+        demand.short |= probing;
         let alternate = !self.moved
             && !self.announce
-            && self.clock.forced == 0
+            && !probing
             && self.behind().is_some()
             && !self.datagram_waits()
-            && !self.encoder.owes_brief()
-            && !(self.needs_probe() && self.clock.deadline().is_some_and(|at| at <= now));
+            && !self.encoder.owes_brief();
         let (view, helper) = self
             .picker
             .first(views, &self.clock, demand, now, alternate);
+        // During a blackout the two estimates may be equally stale.
+        // A second probe on the same silent route buys no new evidence.
+        // Keep the first ETA choice and spend the second on a different
+        // measured path when one is available. No extra packet is sent.
+        let view = if self.clock.forced == 1 && view.id == self.clock.first_probe {
+            views
+                .iter()
+                .filter(|o| !o.stale && o.id != self.clock.first_probe)
+                .min_by_key(|o| lane(&self.clock, o).arrival(demand.size, demand.windows, now))
+                .copied()
+                .unwrap_or(view)
+        } else {
+            view
+        };
         let avoid = helper.then_some(self.picker.present & !(1 << view.id));
         self.clock.lane = view.id;
         self.clock.slow = views
@@ -507,6 +523,7 @@ impl Connection {
         self.encoder.lane = view.id;
         self.install_budget(view.budget)?;
         self.set_policy(view.policy);
+        self.feedback.repeated.queued = view.queue > view.budget.srtt / 4;
         let before = self.pn;
         let duplicate = !helper
             && remaining > 1
@@ -820,5 +837,39 @@ fn after_a_rest_the_remote_clock_does_not_promote_a_stale_lane() {
             };
             assert_eq!(picker.first(&pair, &clock, d, now, true).0.id, 1);
         }
+    }
+}
+
+#[test]
+fn probe_pair_uses_distinct_current_paths_without_waiting_for_window_space() {
+    let now = Instant::now();
+    for stale in [false, true] {
+        let mut a = example(0);
+        let mut b = example(1);
+        b.stale = stale;
+        b.low += 1_000_000_000;
+        b.out = b.low;
+        let mut c = Connection::new(9, true);
+        c.set_send_budget(a.budget).unwrap();
+        let id = c.open("echo").unwrap();
+        c.write(id, &[42; 70]).unwrap();
+        c.poll_transmit(now).unwrap();
+        let due = c.clock.deadline().unwrap();
+        a.heard = Some(now);
+        b.heard = Some(now);
+        for path in [a, b] {
+            c.tunnel_flight(path.id, 0, path.budget.window, Some(now));
+        }
+        c.prepare_paths(&[a, b], 0, due);
+        assert_eq!(c.poll_on(&[a, b], due, 2, 0).unwrap().unwrap().id, 0);
+        assert_eq!(c.clock.forced, 1);
+        // A pure report in between does not change the first probe.
+        c.clock.lane = 1;
+        c.clock.charge(0, 32, 0, 0, due, schedule::Kind::Other);
+        assert_eq!(
+            c.poll_on(&[a, b], due, 1, 0).unwrap().unwrap().id,
+            usize::from(!stale)
+        );
+        assert_eq!(c.clock.forced, 0);
     }
 }

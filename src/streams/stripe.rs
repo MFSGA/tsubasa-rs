@@ -13,6 +13,7 @@ pub(super) struct Stripe {
     pub members: BTreeMap<usize, Vec<u8>>,
     pub repairs: BTreeMap<u32, Vec<u8>>,
     pub whole: bool,
+    pub brief: bool,
     shape: Option<(usize, usize, usize)>,
 }
 impl Stripe {
@@ -33,6 +34,7 @@ impl Stripe {
             self.repairs.clear();
         }
         self.shape = Some(shape);
+        self.brief = r.brief;
         if self.repairs.len() < shape.0 * shape.1 + 8 {
             self.repairs
                 .entry(r.seed)
