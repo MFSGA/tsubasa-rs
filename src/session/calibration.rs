@@ -14,6 +14,21 @@ pub struct Sizes {
 }
 mod reach;
 pub(super) use reach::Reach;
+#[cfg(target_os = "linux")]
+pub(super) fn delivery_probe(overhead: usize) -> Vec<u8> {
+    let mut frame = reach::probe(u32::MAX, 100 + (OsRng.next_u32() % 100) as u16, overhead);
+    frame[0] |= 0x40;
+    frame
+}
+
+pub(super) fn arrival_bitmap(report: &[u8]) -> u128 {
+    if report.len() != 53 {
+        return 0;
+    }
+    let low = u64::from_be_bytes(report[37..45].try_into().unwrap());
+    let high = u64::from_be_bytes(report[45..53].try_into().unwrap());
+    (u128::from(high) << 64) | u128::from(low)
+}
 mod shape;
 mod survey;
 use survey::Survey;

@@ -395,13 +395,22 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
-On Linux, a single-path Streams sender can submit the datagrams ready
-in one scheduling turn with `sendmmsg`. It never waits for a full batch.
-Each datagram keeps its own counter and packet boundary. A short write
-accounts for the accepted prefix once and sends the remaining datagrams
-individually, preserving MTU error handling. Other platforms and
-multipath sessions use individual writes. The receiver samples arrival
-before decoding. To decide when to defer an acknowledgement, it compares
+On Linux, a single-path Streams sender groups ready datagrams without
+waiting. It uses UDP segmentation for runs of equal-sized packets with
+an optional short tail. Each packet must be at least 1,000 bytes. A run
+holds at most 64 packets and 65,000 bytes. Each packet keeps its own
+counter and authentication tag. The client tries a run with a delivery
+probe and waits for a positive report before using it regularly. Three
+reports showing no arrivals disable segmentation for that path.
+
+For other lengths or when segmentation fails, `sendmmsg` submits
+individual datagrams. A partial write consumes only the accepted prefix.
+The remaining packets keep individual MTU error handling. Other platforms
+and multipath sessions use individual writes. On Linux, the Tokio receiver
+can use UDP GRO. It splits a group using the kernel-provided segment size
+before authenticating each packet and discards truncated reads.
+
+The receiver samples arrival before decoding. To decide when to defer an acknowledgement, it compares
 the smoothed outbound delay above the recent minimum with one quarter
 of the smoothed RTT. See the [Linux measurements](../interop/results/main/README.md#linux-streams-batching).
 

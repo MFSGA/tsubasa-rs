@@ -40,12 +40,15 @@ impl<'a> Burst<'a> {
 
     pub(in crate::session) fn flush(&mut self, session: &mut Session) -> R<()> {
         #[cfg(target_os = "linux")]
+        let mut trial = None;
+        #[cfg(target_os = "linux")]
         if self.queue.len() > 1 {
             let addr = session.routes.entries[0].peer.unwrap_or(self.peer);
             // Measure a common departure time, before the kernel handles
             // the burst. Count only packets accepted by the socket.
             let sent_at = Instant::now();
-            let done = send_many(self.sock, addr, &self.queue);
+            let (done, range) = segments::transmit(session, self.sock, addr, &self.queue, sent_at);
+            trial = range;
             for pkt in self.queue.drain(..done) {
                 session.record_write(0, pkt, sent_at);
             }
@@ -55,14 +58,21 @@ impl<'a> Burst<'a> {
         for pkt in self.queue.drain(..) {
             session.send_one(0, self.sock, self.peer, pkt)?;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(range) = trial {
+            segments::ask(session, self.sock, self.peer, range)?;
+        }
         Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn send_many(sock: &UdpSocket, peer: SocketAddr, packets: &[Sealed]) -> usize {
+pub(super) fn send_many(sock: &UdpSocket, peer: SocketAddr, packets: &[Sealed]) -> usize {
     use rustix::net::{MMsgHdr, SendAncillaryBuffer, SendFlags, addr::SocketAddrArg, sendmmsg};
     use std::io::IoSlice;
+    if let [pkt] = packets {
+        return usize::from(send_wire(sock, peer, &pkt.wire).is_ok());
+    }
     let addr = peer.as_any();
     let iov: Vec<_> = packets.iter().map(|p| [IoSlice::new(&p.wire)]).collect();
     let mut ancillary: [SendAncillaryBuffer; STREAM_BURST] =

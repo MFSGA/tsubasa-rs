@@ -7,6 +7,8 @@ mod keep;
 mod limits;
 #[cfg(test)]
 mod rejoin;
+#[cfg(target_os = "linux")]
+mod segments;
 pub use keep::KeepOpen;
 mod select;
 mod watch;
@@ -25,6 +27,8 @@ pub(super) struct Route {
     peer: Option<SocketAddr>,
     pub(super) path: Path,
     pub(super) reach: calibration::Reach,
+    #[cfg(target_os = "linux")]
+    segments: segments::State,
     pub(super) stats: Stats,
     alarm: alarm::Feedback,
     watch: watch::Watch,
@@ -33,6 +37,8 @@ pub(super) struct Route {
 
 impl Route {
     fn report(&mut self, value: &[u8], now: Instant, epoch: Instant) -> crate::path::Signal {
+        #[cfg(target_os = "linux")]
+        self.segments.report(value);
         let last = self.path.last_answer;
         let returned = self.silent(now);
         self.path.ceiling = self.reach.measured().map(usize::from);

@@ -208,13 +208,7 @@ impl Reach {
             self.next = Some(now);
             return false;
         }
-        let mut map = 0;
-        if v.len() == 53 {
-            for (i, chunk) in v[37..].as_chunks::<8>().0.iter().enumerate() {
-                map |= u128::from(u64::from_be_bytes(*chunk)) << (64 * i);
-            }
-        }
-        let larger = self.mark(ctr, map);
+        let larger = self.mark(ctr, super::arrival_bitmap(v));
         if (larger && self.waiting.is_none()) || asked {
             self.stale = false;
             return self.answer(limits.longest, now, path);

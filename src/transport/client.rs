@@ -44,7 +44,7 @@ impl Client {
                 .map_err(protocol)?;
         let rx = sockets
             .iter()
-            .map(async_socket)
+            .map(Reader::new)
             .collect::<io::Result<Vec<_>>>()?;
         let signal = Arc::new(Notify::new());
         let mut driver = Driver::new(
@@ -120,12 +120,7 @@ fn handshake(
     Ok((StreamPeer::new(0, session, token)?, sockets))
 }
 
-async fn run(
-    mut driver: Driver,
-    sockets: Vec<AsyncSocket>,
-    remote: SocketAddr,
-    signal: Arc<Notify>,
-) {
+async fn run(mut driver: Driver, sockets: Vec<Reader>, remote: SocketAddr, signal: Arc<Notify>) {
     let mut buf = vec![0; 65536];
     let mut start = 0;
     loop {
@@ -142,12 +137,11 @@ async fn run(
             result = readable(&sockets, start) => {
                 let Ok(i) = result else { return };
                 start = (i + 1) % sockets.len();
-                for _ in 0..BATCH {
-                    match sockets[i].try_recv(&mut buf) {
-                        Ok(n) => driver.receive(&buf[..n], remote, Instant::now()),
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(_) => return,
-                    }
+                let read = sockets[i].drain(&mut buf, Some(remote), |bytes, _, now| {
+                    driver.receive(bytes, remote, now);
+                });
+                if read.is_err() {
+                    return;
                 }
             }
             _ = signal.notified() => {}
@@ -156,11 +150,11 @@ async fn run(
     }
 }
 
-async fn readable(sockets: &[AsyncSocket], start: usize) -> io::Result<usize> {
+async fn readable(sockets: &[Reader], start: usize) -> io::Result<usize> {
     std::future::poll_fn(|cx| {
         for n in 0..sockets.len() {
             let i = (start + n) % sockets.len();
-            if let Poll::Ready(result) = sockets[i].poll_recv_ready(cx) {
+            if let Poll::Ready(result) = sockets[i].io.poll_recv_ready(cx) {
                 return Poll::Ready(result.map(|_| i));
             }
         }

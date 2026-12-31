@@ -55,7 +55,7 @@ impl Listener {
         }
         tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         prepare_wire(&socket).map_err(protocol)?;
-        let rx_socket = async_socket(&socket)?;
+        let rx_socket = Reader::new(&socket)?;
         let (tx, rx) = mpsc::channel(256);
         let endpoint = Endpoint {
             socket: Arc::new(socket),
@@ -268,7 +268,7 @@ impl Endpoint {
         Ok(())
     }
 
-    async fn run(mut self, rx: AsyncSocket) -> io::Result<()> {
+    async fn run(mut self, rx: Reader) -> io::Result<()> {
         let mut buf = vec![0; 65536];
         let mut reclaim = Instant::now();
         loop {
@@ -297,19 +297,12 @@ impl Endpoint {
                 true
             });
             tokio::select! {
-                ready = rx.readable() => {
+                ready = rx.io.readable() => {
                     ready?;
-                    for _ in 0..BATCH {
-                        match rx.try_recv_from(&mut buf) {
-                            Ok((n, from)) => {
-                                // Invalid packets cannot tear down the listening socket.
-                                let _ = self.packet(&buf[..n], from, Instant::now());
-                            }
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == ErrorKind::ConnectionRefused => continue,
-                            Err(e) => return Err(e),
-                        }
-                    }
+                    rx.drain(&mut buf, None, |bytes, from, at| {
+                        // Invalid packets cannot tear down the listening socket.
+                        let _ = self.packet(bytes, from, at);
+                    })?;
                 }
                 _ = self.tx.closed() => return Ok(()),
                 _ = self.signal.notified() => {}

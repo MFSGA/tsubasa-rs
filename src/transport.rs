@@ -33,6 +33,8 @@ use zeroize::Zeroizing;
 mod client;
 mod handle;
 mod peer;
+mod receive;
+use receive::Reader;
 mod server;
 pub use client::Client;
 pub use handle::{Datagram, Stream};
@@ -170,10 +172,6 @@ fn protocol(err: Box<dyn std::error::Error + Send + Sync>) -> io::Error {
         Ok(e) => *e,
         Err(err) => io::Error::new(ErrorKind::InvalidData, err),
     }
-}
-fn async_socket(socket: &UdpSocket) -> io::Result<AsyncSocket> {
-    socket.set_nonblocking(true)?;
-    AsyncSocket::from_std(socket.try_clone()?)
 }
 const BATCH: usize = 32;
 
