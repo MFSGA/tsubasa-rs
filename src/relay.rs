@@ -1,7 +1,7 @@
 //! Blocking UDP adapters for embedding. Call on dedicated worker threads.
 //! The caller owns configuration, password derivation, binding and shutdown.
 use crate::session::{
-    HybridResponder, R, Session, dial_hybrid, dial_with_policy, respond_with_policy,
+    HybridCache, HybridResponder, R, Session, dial_with_policy, respond_with_policy,
 };
 use std::{
     io::ErrorKind,
@@ -91,10 +91,11 @@ impl Client {
         }
         local.set_nonblocking(true)?;
         let mut connected = false;
+        let mut cache = HybridCache::default();
         while !stop.load(Ordering::Relaxed) {
             let wire = outbound(dest)?;
             let result = if mode == Handshake::Hybrid {
-                dial_hybrid(&wire, psk, fec)
+                cache.dial(&wire, psk, fec)
             } else {
                 dial_with_policy(&wire, psk, mode == Handshake::Upgrade)
             };
@@ -113,7 +114,8 @@ impl Client {
                     session.add_path(&extra)?;
                     wires.push(extra);
                 }
-                let _ = exchange(&local, &wires, session, interval, &mut connected, stop);
+                let _ = exchange(&local, &wires, &mut session, interval, &mut connected, stop);
+                cache.observe(&wires[0], &session)?;
             }
         }
         Ok(())
@@ -123,7 +125,7 @@ impl Client {
 fn exchange(
     app: &UdpSocket,
     wires: &[UdpSocket],
-    mut session: Session,
+    session: &mut Session,
     interval: Duration,
     connected: &mut bool,
     stop: &AtomicBool,

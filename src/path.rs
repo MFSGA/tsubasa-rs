@@ -8,6 +8,7 @@ use std::{
 pub(crate) struct Path {
     sent: VecDeque<(u64, Instant, crate::pacing::Tag)>,
     asked: Option<Instant>,
+    long: VecDeque<u64>,
     pub srtt: Duration,
     pub variance: Duration,
     pub pacer: Option<crate::pacing::Pacer>,
@@ -36,7 +37,16 @@ impl Path {
             self.asked = Some(Instant::now());
         }
     }
+    pub fn was_long(&self, ctr: u64) -> bool {
+        self.long.contains(&ctr)
+    }
     pub fn record(&mut self, counter: u64, wire: &[u8]) {
+        if wire.len() >= 600 {
+            if self.long.len() >= 128 {
+                self.long.pop_front();
+            }
+            self.long.push_back(counter);
+        }
         if self.sent.len() == 2048 {
             self.sent.pop_front();
         }

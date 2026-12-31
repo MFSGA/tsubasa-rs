@@ -4,6 +4,7 @@ mod hybrid;
 const SHORT: u64 = 1 << 15;
 const BRIEF: u64 = 1 << 25;
 const COMMON: u64 = SHORT | BRIEF;
+const THIRDS: u64 = 1 << 24;
 mod routes;
 mod upgrade;
 use crate::{
@@ -18,7 +19,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
-pub use hybrid::{HybridResponder, dial_hybrid};
+pub use hybrid::{HybridCache, HybridResponder, dial_hybrid};
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use std::{
@@ -153,7 +154,11 @@ fn session(
         caps,
         brief: Default::default(),
         highest_seq: 0,
+        long_received: false,
+        long_confirmed: false,
         started: Instant::now(),
+        every: None,
+        seen: Default::default(),
         chain,
         upgraded: false,
         retry_keys: None,
@@ -313,13 +318,18 @@ struct Stats {
     received: u64,
     requested: bool,
     closed: bool,
+    told: Option<(Instant, u64)>,
 }
 
 pub struct Session {
     caps: u64,
     started: Instant,
+    every: Option<(u16, std::time::Duration)>,
+    seen: std::collections::BTreeMap<u8, u16>,
     brief: brief::Clock,
     highest_seq: u64,
+    long_received: bool,
+    long_confirmed: bool,
     chain: Option<Zeroizing<[u8; 32]>>,
     upgraded: bool,
     retry_keys: Option<Box<upgrade::Retry>>,
@@ -406,11 +416,25 @@ impl Session {
         Ok(())
     }
     pub fn answer(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
+        if !self.seen.is_empty() {
+            let mut v = vec![];
+            for (tag, version) in std::mem::take(&mut self.seen) {
+                v.push(tag);
+                v.extend(version.to_be_bytes());
+            }
+            let frame = encode(&Packet {
+                frame: Frame::Empty,
+                report_requested: false,
+                fields: vec![crate::Field { tag: 2, value: &v }],
+            })?;
+            self.transmit(sock, peer, frame)?;
+        }
         for id in 0..self.routes.entries.len() {
             let s = &mut self.routes.entries[id].stats;
             if !std::mem::take(&mut s.requested) {
                 continue;
             }
+            s.told = Some((Instant::now(), s.bytes));
             let (tag, mut value) = brief::report(
                 id,
                 s,
@@ -538,8 +562,20 @@ impl Session {
         let packet = decode(&bytes)?;
         let id = (wire[4] & 127) as usize;
         self.routes.learn(id, addr, ctr)?;
+        self.long_received |= wire.len() >= 600;
         for field in &packet.fields {
             let now = Instant::now();
+            if field.tag == 0x17 && field.value.len() == 6 {
+                let v = u16::from_be_bytes(field.value[..2].try_into()?);
+                if self
+                    .every
+                    .is_none_or(|(prev, _)| v.wrapping_sub(prev) as i16 > 0)
+                {
+                    let us = u32::from_be_bytes(field.value[2..].try_into()?);
+                    self.every = Some((v, std::time::Duration::from_micros(us.into())));
+                }
+                self.seen.insert(field.tag, self.every.unwrap().0);
+            }
             let full;
             let v = match field.tag {
                 1 => field.value,
@@ -552,6 +588,11 @@ impl Session {
                 }
                 _ => continue,
             };
+            if matches!(v.len(), 37 | 53)
+                && let Some(r) = self.routes.entries.get(v[0] as usize)
+            {
+                self.long_confirmed |= r.path.was_long(u64::from_be_bytes(v[1..9].try_into()?));
+            }
             self.routes.report(v, now);
             if let Some(along) = &mut self.along {
                 along.report(v);
@@ -578,7 +619,17 @@ impl Session {
         }
         s.packets += 1;
         s.bytes += wire.len() as u64;
-        s.requested |= packet.report_requested;
+        s.requested |= packet.report_requested
+            || !matches!(packet.frame, Frame::Empty)
+                && self.every.is_some_and(|(_, period)| {
+                    !period.is_zero()
+                        && s.told.is_none_or(|(at, bytes)| {
+                            let since = at.elapsed();
+                            since >= period
+                                && (s.bytes - bytes >= 3200
+                                    || since >= std::time::Duration::from_millis(250))
+                        })
+                });
         s.closed |= matches!(
             packet.frame,
             Frame::Other {

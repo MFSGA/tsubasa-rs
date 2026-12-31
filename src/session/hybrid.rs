@@ -294,7 +294,7 @@ impl HybridResponder {
         if !self.0.contains_key(&client) && (completed || self.0.len() >= 256) {
             return Err("expired or full handshake cache".into());
         }
-        let caps = piece.caps & (COMMON | if self.1 { ALONG | 1 } else { 1 });
+        let caps = piece.caps & (COMMON | THIRDS | if self.1 { ALONG | 1 } else { 1 });
         let flight = self.0.entry(client).or_insert_with(|| Flight {
             ip: addr,
             created: Instant::now(),
@@ -360,20 +360,52 @@ impl HybridResponder {
 }
 
 pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32], fec: bool) -> R<Session> {
-    let offered = COMMON | if fec { ALONG | 1 } else { 1 };
+    HybridCache::default().dial(sock, psk, fec)
+}
+
+/// Keep one cache per logical client. A change of local IP or server
+/// invalidates the evidence that larger handshake pieces can get through.
+#[derive(Default)]
+pub struct HybridCache(Option<(IpAddr, SocketAddr)>);
+impl HybridCache {
+    pub fn observe(&mut self, sock: &UdpSocket, s: &Session) -> R<()> {
+        if s.caps & THIRDS != 0 && s.long_received && s.long_confirmed {
+            self.0 = Some((sock.local_addr()?.ip(), sock.peer_addr()?));
+        }
+        Ok(())
+    }
+    pub fn dial(&mut self, sock: &UdpSocket, psk: &[u8; 32], fec: bool) -> R<Session> {
+        let endpoint = (sock.local_addr()?.ip(), sock.peer_addr()?);
+        let end = Instant::now() + Duration::from_secs(5);
+        if self.0 == Some(endpoint) {
+            // A new ephemeral key and assembly on fallback keep the flights separate.
+            if let Ok(s) = flight(
+                sock,
+                psk,
+                fec,
+                3,
+                Instant::now() + Duration::from_millis(250),
+            ) {
+                return Ok(s);
+            }
+            self.0 = None;
+        }
+        flight(sock, psk, fec, 8 + OsRng.next_u32() as usize % 3, end)
+    }
+}
+fn flight(sock: &UdpSocket, psk: &[u8; 32], fec: bool, n: usize, end: Instant) -> R<Session> {
+    let offered = COMMON | THIRDS | if fec { ALONG | 1 } else { 1 };
     sock.peer_addr()?;
     let secret = StaticSecret::random_from_rng(OsRng);
     let client = PublicKey::from(&secret).to_bytes();
     let key = cipher(psk, &client)?;
     let (dk, ek) = MlKem768::generate_keypair();
     let public = ek.to_bytes();
-    let n = 8 + OsRng.next_u32() as usize % 3;
     let parts = Split::new(&public, n)?;
     let mut incoming = Assembly::new(n);
     let mut identity = None;
     let mut wire = [0; 601];
     let mut index = 0;
-    let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end && index < 256 {
         let until = end.min(Instant::now() + Duration::from_millis(250));
         let count = if index == 0 { 2 * n + 3 } else { n };

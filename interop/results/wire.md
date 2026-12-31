@@ -25,3 +25,4 @@ for c,s in measure.PAIRS:
   (set TSUBASA_TEST_HOST to a local address before both commands). This tests
   non-loopback routing and binding on the host. No WAN or physical link was traversed.
 - **compact** passed the loopback matrix above. All four pairs also passed with generation FEC, a forced single loss in each direction, and hybrid handshake erasures of two pieces per direction.
+- **thirds** passed the matrix and `python3 -B interop/link_checks.py`. The relay cut the old session after 960-byte traffic. The first new greeting measured 496, 501, 540 and 511 bytes in CSV pair order. With all long greetings dropped the clients retried at 246, 246, 222 and 279 bytes and received echoes. Sizes vary with padding. The initial Go→Rust trial stayed at 263 bytes because requested periodic reports were missing. Handling the reports-wanted declaration fixed that case.
