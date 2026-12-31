@@ -15,7 +15,8 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
 ## Remaining compatibility and release work
 
 - The client serves one local application socket and one server. It retries
-  handshakes and reconnects. Path selection under mixed delays, persistent path history
+  handshakes and reconnects. It compares one-way delays under mixed path
+  delays. Persistent path history
   and long-running session recovery still need implementation and testing.
 - The server caps active peers at 32, expires them after 120 seconds of
   inactivity and tracks up to 4096 recent handshake keys.

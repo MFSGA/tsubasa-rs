@@ -1,4 +1,5 @@
 //! Per-path routing for a single authenticated session. Wire v2 §4.1 and §5.3.
+mod select;
 use super::*;
 use crate::{auth::PATHS, path::Path};
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ pub(super) struct Route {
     waiting: Option<Instant>,
     questions: u32,
     need: u32,
+    trust: Option<(u64, f64)>,
     retries: u32,
 }
 
@@ -29,14 +31,6 @@ impl Route {
         self.questions >= self.need.max(2)
             && self.waiting.is_some_and(|t| now.duration_since(t) >= wait)
     }
-    fn optimistic_loss(&self) -> f64 {
-        let p = self.path.loss;
-        if self.path.samples <= 0. {
-            p
-        } else {
-            p - 1.5 * (p * (1. - p) / self.path.samples).sqrt()
-        }
-    }
     fn counts(&self) -> [(f64, f64); 2] {
         let span = if self.stats.packets == 0 {
             0
@@ -48,33 +42,36 @@ impl Route {
             (span.saturating_sub(self.stats.packets) as f64, span as f64),
         ]
     }
-    fn probe_due(&self, now: Instant, busy: bool) -> bool {
+    fn probe_at(&self, now: Instant, busy: bool, capped: bool) -> Option<Instant> {
         if !self.open {
-            return false;
+            return None;
         }
         let interval = if self.silent(now) {
             Duration::from_secs(1 << self.retries.min(5))
-        } else if self.path.last_answer.is_none() && self.questions < 3 {
+        } else if self.path.last_answer.is_none() && self.questions < 3
+            || busy && self.path.measured_packets < if capped { 800 } else { 60 }
+        {
             Duration::from_millis(10)
         } else if self.waiting.is_some() || busy {
             Duration::from_millis(if self.active { 250 } else { 100 })
         } else {
             Duration::from_secs(5)
         };
-        self.last_question
-            .is_none_or(|at| now.duration_since(at) >= interval)
+        Some(self.last_question.map_or(now, |at| at + interval))
     }
-    fn report(&mut self, value: &[u8], now: Instant) {
+    fn report(&mut self, value: &[u8], now: Instant, epoch: Instant) {
         let last = self.path.last_answer;
         let prior_loss = self.path.loss;
+        let prior_stream = self.path.stream_loss;
         let returning = self.silent(now);
         self.reach.report(value, now);
-        self.path.report(value, now);
+        self.path.report(value, now, epoch);
         if self.path.last_answer != last {
             // Start a fresh interval on recovery. The missing counters span
             // an outage, not the loss rate of the path now answering again.
             if returning {
                 self.path.loss = prior_loss;
+                self.path.stream_loss = prior_stream;
             }
             self.retries = 0;
             self.waiting = None;
@@ -86,6 +83,14 @@ impl Route {
 pub(super) struct Routes {
     pub(super) entries: Vec<Route>,
     turn: usize,
+    steady: usize,
+    epoch: Instant,
+    evaluated: Option<Instant>,
+    carry: usize,
+    load: f64,
+    load_rate: f64,
+    rate: f64,
+    traffic: u64,
     busy: Option<Instant>,
 }
 impl Default for Routes {
@@ -97,11 +102,36 @@ impl Default for Routes {
                 ..Default::default()
             }],
             turn: 0,
+            steady: 0,
+            epoch: Instant::now(),
+            evaluated: None,
+            carry: 0,
+            load: 0.,
+            load_rate: 0.,
+            rate: 0.,
+            traffic: 0,
             busy: None,
         }
     }
 }
 impl Routes {
+    pub(super) fn steady(&self) -> usize {
+        self.steady
+    }
+    fn busy_at(&self, now: Instant) -> bool {
+        self.busy
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
+    }
+    pub(super) fn next_probe(&self, now: Instant) -> Option<Instant> {
+        if self.entries.len() < 2 {
+            return None;
+        }
+        let busy = self.busy_at(now);
+        self.entries
+            .iter()
+            .filter_map(|r| r.probe_at(now, busy, self.carry > 0))
+            .min()
+    }
     pub(super) fn add(&mut self, socket: &UdpSocket) -> R<()> {
         socket.peer_addr()?;
         if self.entries.len() >= PATHS {
@@ -133,6 +163,7 @@ impl Routes {
             if r.stats.packets == 0 || counter > r.stats.highest {
                 if r.peer.is_some_and(|old| old != addr) {
                     let stats = std::mem::take(&mut r.stats);
+                    self.evaluated = None;
                     *r = Route {
                         stats,
                         ..Default::default()
@@ -154,7 +185,7 @@ impl Routes {
         if let Some(&id) = v.first()
             && let Some(r) = self.entries.get_mut(id as usize)
         {
-            r.report(v, now);
+            r.report(v, now, self.epoch);
         }
     }
     fn thresholds(&mut self) {
@@ -174,7 +205,9 @@ impl Routes {
                 let loss = ((lost + 2. * prior) / (n + 2.)).max(1. / (count + 2.));
                 answer *= 1. - loss;
             }
-            r.need = (1e-6f64.ln() / (1. - answer).min(0.75).ln()).ceil() as u32;
+            if r.questions == 0 {
+                r.need = (1e-6f64.ln() / (1. - answer).min(0.75).ln()).ceil() as u32;
+            }
         }
     }
     pub(super) fn pick(&mut self, now: Instant) -> usize {
@@ -182,37 +215,19 @@ impl Routes {
             return 0;
         }
         self.busy = Some(now);
-        let best = self
-            .entries
-            .iter()
-            .filter(|r| r.open && !r.silent(now) && r.path.last_answer.is_some())
-            .map(|r| (r.path.loss, r.path.minimum))
-            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let Some((loss, rtt)) = best else {
-            return self
-                .entries
-                .iter()
-                .position(|r| r.open && !r.silent(now))
-                .unwrap_or(0);
-        };
-        let margin = 0.02f64.max(0.25 * loss);
-        for r in &mut self.entries {
-            let delay = Duration::from_millis(if r.active { 25 } else { 15 });
-            let tolerance = if r.active { margin * 2. } else { margin };
-            r.active = r.open
-                && r.path.last_answer.is_some()
-                && !r.silent(now)
-                && r.optimistic_loss() <= loss + tolerance
-                && r.path.minimum <= rtt + delay;
-        }
+        self.evaluate(now);
         for _ in 0..self.entries.len() {
             let id = self.turn;
             self.turn = (id + 1) % self.entries.len();
-            if self.entries[id].active {
+            let r = &self.entries[id];
+            if r.open && r.active && !r.silent(now) {
                 return id;
             }
         }
-        0
+        self.entries
+            .iter()
+            .position(|r| r.open && !r.silent(now))
+            .unwrap_or(self.steady)
     }
 }
 
@@ -220,6 +235,7 @@ impl Routes {
 pub struct PathMetrics {
     pub id: u8,
     pub active: bool,
+    pub steady: bool,
     pub silent: bool,
     pub srtt: Duration,
     pub rtt_variance: Duration,
@@ -243,6 +259,7 @@ impl Session {
             .map(move |(id, r)| PathMetrics {
                 id: id as u8,
                 active: r.active,
+                steady: id == self.routes.steady,
                 silent: r.silent(now),
                 srtt: r.path.srtt,
                 rtt_variance: r.path.variance,
@@ -259,6 +276,17 @@ impl Session {
                 received_bytes: r.stats.bytes,
             })
     }
+    /// Limit the number of simultaneous data paths. Zero allows all open
+    /// paths. Spare paths remain available for measurement and failover.
+    pub fn limit_paths(&mut self, count: usize) -> R<()> {
+        if count > PATHS {
+            return Err("too many active paths".into());
+        }
+        self.routes.carry = count;
+        self.routes.evaluated = None;
+        self.routes.evaluate(Instant::now());
+        Ok(())
+    }
     pub fn add_path(&mut self, socket: &UdpSocket) -> R<()> {
         self.routes.add(socket)
     }
@@ -268,12 +296,12 @@ impl Session {
         }
         self.routes.thresholds();
         let now = Instant::now();
-        let busy = self
-            .routes
-            .busy
-            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1));
+        let busy = self.routes.busy_at(now);
         for id in 0..self.routes.entries.len() {
-            if self.routes.entries[id].probe_due(now, busy) {
+            if self.routes.entries[id]
+                .probe_at(now, busy, self.routes.carry > 0)
+                .is_some_and(|at| now >= at)
+            {
                 self.send_on(id, sock, peer, vec![0x43])?;
             }
         }
@@ -307,6 +335,7 @@ impl Session {
             }
             return Err(e.into());
         }
+        self.routes.traffic = self.routes.traffic.saturating_add(size as u64);
         if self.caps & calibration::PROBED != 0 {
             r.reach.note(ctr, size, &frame);
         }
@@ -341,6 +370,8 @@ mod tests {
         });
         for r in &mut routes.entries {
             r.path.last_answer = Some(t);
+            r.path.direction.sample(t, None, Duration::ZERO, 0);
+            r.path.samples = 300.;
         }
         assert_eq!(routes.pick(t), 0);
         assert_eq!(routes.pick(t), 1);
@@ -352,7 +383,7 @@ mod tests {
         routes.entries[0].path.loss = 0.1;
         assert_eq!(routes.pick(later), 1);
         routes.entries[0].path.loss = 0.;
-        assert_eq!(routes.pick(later), 0);
+        assert_eq!(routes.pick(later + Duration::from_secs(1)), 0);
     }
     #[test]
     fn confidence_and_response_deadline() {
@@ -372,6 +403,7 @@ mod tests {
         assert!(!r.silent(t + Duration::from_millis(79)));
         assert!(r.silent(t + Duration::from_millis(80)));
         r.path.loss = 0.25;
+        r.questions = 0;
         routes.thresholds();
         assert!(routes.entries[0].need > 3);
     }

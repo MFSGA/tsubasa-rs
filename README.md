@@ -148,3 +148,14 @@ trial round when deciding to resume or retreat. Use `Session::paths` to
 inspect each path's `resume` status, delivery rate in bytes per second and
 congestion window in bytes. Refreshing the stream estimate mutates the
 session because the controller needs the connection's current backlog.
+
+## Path selection
+
+Call `Session::add_path` with a connected socket per extra path. Keep
+reading each socket. The path ID is authenticated on the wire. The
+responder associates a new address only with newer packets. With
+`limit_paths(n)`, up to `n` measured paths can carry traffic while the
+remaining sockets take part in probes. Zero removes the cap. Check
+`paths()` for the active set and the more stable `steady` choice.
+The path selector compares one-way arrival times within the session,
+so an asymmetric route can use different paths in either direction.

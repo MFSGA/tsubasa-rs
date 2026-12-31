@@ -368,7 +368,7 @@ impl Session {
         self.caps
     }
     pub fn smoothed_rtt(&self) -> std::time::Duration {
-        self.routes.entries[0].path.srtt
+        self.routes.entries[self.routes.steady()].path.srtt
     }
     fn transmit(&mut self, sock: &UdpSocket, peer: SocketAddr, frame: Vec<u8>) -> R<()> {
         let id = self.routes.pick(Instant::now());
@@ -380,6 +380,7 @@ impl Session {
             .iter()
             .filter_map(|r| r.path.pacer.as_ref()?.pending())
             .chain(self.migration.deadline())
+            .chain(self.routes.next_probe(Instant::now()))
             .min()
     }
     pub fn enable_cc(&mut self) {

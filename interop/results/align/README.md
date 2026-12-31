@@ -63,6 +63,17 @@ finding stalls and regressions. They do not characterize a physical link.
   65.630 to 248.389 Mbit/s. The original three runs remain in the batch
   and the repeat does not replace them.
 
+- [Path selection](routes/summary.csv) matched 2,048 Go active sets
+  and steady path choices for direct paths. Under [opposite one-way
+  delays](routes/directions.csv), each pairing returned all 800 requests
+  and used the fast leg for the final 100 large packets per direction in
+  each stage. [Before this change](routes/directions-before.csv), the Rust
+  ends split those packets about evenly. During a [four-second
+  interruption](routes/failover.csv), echoes out of 400 were 353, 363,
+  361 and 385. All pairs delivered the final 100 requests during the
+  outage and 600/600 after recovery. The simulated paths share a host.
+  For details see [the relay procedure](../../README.md#directional-path-delays).
+
 ## Migration fixture
 
 From the migration batch onward, run `python3 interop/migrate.py out.csv`

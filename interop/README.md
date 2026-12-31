@@ -349,3 +349,27 @@ The [batch results](results/align/README.md) include independent reference
 checks of stripe sizing, along with per-run UDP and Streams measurements.
 Run `./interop/batch.sh name` inside the interop shell. It builds the
 pinned Go clients and servers, runs Rust tests and validates all pairings.
+
+### Directional path delays
+
+In the interop shell, after the batch has built both commands, run
+
+```sh
+./interop/compare-paths.sh
+python3 -B interop/paths.py --asymmetric --output target/asymmetric.json
+python3 -B interop/paths.py --split-ip --output target/outage.json
+python3 -B interop/path-results.py target/asymmetric.json target/asymmetric.csv
+```
+
+Both paths have 36 ms added to a round trip. The delay is on opposite
+legs, so a sender relying on RTT cannot distinguish them. The relay swaps
+the delayed legs at the midpoint. Each stage lasts four seconds at 100
+echoes/s, followed by a 150 ms drain. Every echo must arrive intact.
+At least 90% of the large packets in each direction after the third
+second must use the faster leg. Counts include all large wire packets,
+which may also include control probes and redundancy.
+
+The second experiment uses source IPs 127.0.0.1 and 127.0.0.2. It drops
+all of path 0 for four seconds. Application loss during failover is
+recorded. At least 95 of the final 100 requests per stage must be echoed
+and both paths must carry data before and after the interruption.

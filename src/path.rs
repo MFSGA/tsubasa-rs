@@ -1,4 +1,5 @@
 //! Per-path timing from authenticated Wire v2 reports.
+mod direction;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -15,6 +16,8 @@ pub(crate) struct Path {
     pub minimum: Duration,
     pub loss: f64,
     pub samples: f64,
+    pub measured_packets: u64,
+    pub direction: direction::Direction,
     pub stream_loss: crate::streams::policy::Loss,
     pub passed: usize,
     previous: Option<(u64, u64)>,
@@ -61,7 +64,7 @@ impl Path {
             .unwrap_or_default();
         self.sent.push_back((counter, now, tag, wire.len()));
     }
-    pub fn report(&mut self, v: &[u8], now: Instant) {
+    pub fn report(&mut self, v: &[u8], now: Instant, epoch: Instant) {
         if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
             return;
         }
@@ -75,6 +78,14 @@ impl Path {
         };
         let (_, at, tag, size) = self.sent.remove(index).unwrap();
         self.passed = self.passed.max(size);
+        let receive = u64::from_be_bytes(v[25..33].try_into().unwrap());
+        let difference = i128::from(receive) * 1000 - at.duration_since(epoch).as_nanos() as i128;
+        self.direction.sample(
+            now,
+            self.last_answer,
+            self.srtt,
+            difference.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+        );
         self.last_answer = Some(now);
         let packets = u64::from_be_bytes(v[9..17].try_into().unwrap());
         if let Some((prior, got)) = self.previous
@@ -82,6 +93,7 @@ impl Path {
             && packets >= got
         {
             let span = counter - prior;
+            self.measured_packets = self.measured_packets.saturating_add(span);
             let missing = span.saturating_sub(packets - got);
             self.stream_loss.sample(span as usize, missing as usize);
             self.samples = (self.samples + span as f64).min(512.);
@@ -117,12 +129,12 @@ fn held_time_and_duplicate_reports() {
     let mut v = [0; 37];
     v[33..].copy_from_slice(&2000u32.to_be_bytes());
     p.sent.push_back((0, at, Default::default(), 1200));
-    p.report(&v, at + Duration::from_millis(22));
-    p.report(&v, at + Duration::from_secs(1));
+    p.report(&v, at + Duration::from_millis(22), at);
+    p.report(&v, at + Duration::from_secs(1), at);
     assert_eq!(p.srtt, Duration::from_millis(20));
     p.sent.push_back((1, at, Default::default(), 1200));
     v[8] = 1;
-    p.report(&v, at + Duration::from_millis(38));
+    p.report(&v, at + Duration::from_millis(38), at);
     assert_eq!(p.srtt, Duration::from_millis(22));
     assert_eq!(p.variance, Duration::from_micros(11500));
     assert_eq!(p.minimum, Duration::from_millis(20));

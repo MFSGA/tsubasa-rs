@@ -64,6 +64,12 @@ impl Pacer {
     pub fn bdp(&self) -> usize {
         self.model.bdp() as usize
     }
+    pub fn filling(&self) -> bool {
+        self.offered
+            && self.limited_until.is_none()
+            && !self.model.filled()
+            && self.sent > self.confirmed
+    }
     pub fn estimate(&self, loss: f64) -> Option<Estimate> {
         self.model.estimate(loss)
     }

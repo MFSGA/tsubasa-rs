@@ -108,6 +108,9 @@ pub(crate) struct Controller {
     step: f64,
 }
 impl Controller {
+    pub fn filled(&self) -> bool {
+        self.filled
+    }
     pub fn probing_rtt(&self) -> bool {
         self.mode == Mode::ProbeRtt
     }
