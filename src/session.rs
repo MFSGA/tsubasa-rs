@@ -1,6 +1,7 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod brief;
 mod datagrams;
+mod declaration;
 mod every;
 pub use datagrams::DatagramStats;
 mod migration;
@@ -178,6 +179,7 @@ fn session(
         started: Instant::now(),
         every: None,
         reports: Default::default(),
+        round: Default::default(),
         seen: Default::default(),
         chain,
         upgraded: false,
@@ -373,6 +375,7 @@ pub struct Session {
     started: Instant,
     every: Option<(u16, std::time::Duration)>,
     reports: every::Request,
+    round: std::time::Duration,
     seen: std::collections::BTreeMap<u8, u16>,
     brief: brief::Clock,
     highest_seq: u64,
@@ -501,17 +504,7 @@ impl Session {
     }
     pub fn answer(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
         if !self.seen.is_empty() {
-            let mut v = vec![];
-            for (tag, version) in std::mem::take(&mut self.seen) {
-                v.push(tag);
-                v.extend(version.to_be_bytes());
-            }
-            let frame = encode(&Packet {
-                frame: Frame::Empty,
-                report_requested: false,
-                fields: vec![crate::Field { tag: 2, value: &v }],
-            })?;
-            self.transmit(sock, peer, frame)?;
+            self.send_request(sock, peer)?;
         }
         for id in 0..self.routes.entries.len() {
             let s = &mut self.routes.entries[id].stats;
@@ -669,7 +662,9 @@ impl Session {
             if field.tag == 17 {
                 self.refresh_mss();
             }
-            self.reports.observe(field);
+            if field.tag == 2 {
+                self.confirm(field.value, now);
+            }
             self.migration.observe(field, &mut self.seen);
             if !self.initiator {
                 self.routes.carry_field(field, &mut self.seen);

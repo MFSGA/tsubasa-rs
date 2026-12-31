@@ -32,8 +32,7 @@ pub(super) struct Link {
     local: Sizes,
     active: Sizes,
     remote: Option<(u16, Sizes)>,
-    declaration: Option<(Instant, Duration)>,
-    version: u16,
+    pub(super) declaration: declaration::Declaration,
     next: Option<Instant>,
     enabled: bool,
     watched: bool,
@@ -49,7 +48,7 @@ impl Link {
             return Some(Instant::now());
         }
         self.declaration
-            .map(|d| d.0)
+            .deadline()
             .into_iter()
             .chain(self.survey.as_ref().map(|s| s.due).or(self.next))
             .min()
@@ -83,20 +82,20 @@ impl Link {
             return;
         }
         self.local = s;
-        self.version = self.version.wrapping_add(1);
-        self.declaration = Some((now, Duration::from_millis(100)));
+        let mut value = [0; 6];
+        for (dst, n) in value
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip([s.low, s.high, s.largest])
+        {
+            dst.copy_from_slice(&n.to_be_bytes());
+        }
+        self.declaration.publish(17, &value, now);
     }
     pub(super) fn field(&mut self, field: &crate::Field<'_>, seen: &mut BTreeMap<u8, u16>) {
         let v = field.value;
-        if field.tag == 2 {
-            if v.as_chunks::<3>()
-                .0
-                .iter()
-                .any(|b| b[0] == 17 && b[1..] == self.version.to_be_bytes())
-            {
-                self.declaration = None;
-            }
-        } else if field.tag == 17 && v.len() == 8 {
+        if field.tag == 17 && v.len() == 8 {
             let read = |i: usize| u16::from_be_bytes([v[i], v[i + 1]]);
             let (ver, low, high, largest) = (read(0), read(2), read(4), read(6));
             let top = if largest == 0 {
@@ -196,26 +195,6 @@ impl Link {
                     self.retry = (2 * self.retry).min(Duration::from_secs(600));
                 }
             }
-        }
-        if let Some((at, delay)) = self.declaration
-            && at <= now
-        {
-            let mut v = vec![];
-            for n in [
-                self.version,
-                self.local.low,
-                self.local.high,
-                self.local.largest,
-            ] {
-                v.extend(n.to_be_bytes());
-            }
-            let frame = encode(&Packet {
-                frame: Frame::Empty,
-                report_requested: false,
-                fields: vec![crate::Field { tag: 17, value: &v }],
-            })?;
-            out.push((0, frame));
-            self.declaration = Some((now + delay, (delay * 2).min(Duration::from_secs(5))));
         }
         Ok(out)
     }
@@ -359,7 +338,7 @@ impl Session {
         if sizes.high == 0 && (max != 0 || self.link.local.largest != 0) {
             self.link.declare(sizes, now);
         } else {
-            self.link.declaration = None;
+            self.link.declaration.clear();
             self.link.local = Sizes::default();
         }
         self.refresh_mss();
@@ -418,14 +397,17 @@ fn declarations_retry_until_seen_and_ignore_old_sizes() {
         largest: 1273,
     };
     sender.declare(first, t);
-    let old = sender.due(t).unwrap().pop().unwrap().1;
-    assert_eq!(sender.deadline(), Some(t + Duration::from_millis(100)));
-    let copy = sender
-        .due(t + Duration::from_millis(100))
-        .unwrap()
-        .pop()
-        .unwrap()
-        .1;
+    let ms = Duration::from_millis;
+    let request = |s: &mut Link, at| {
+        let mut f = vec![128];
+        s.declaration.gather(&mut f, 100, at, true, ms(0));
+        f.extend(10u16.to_be_bytes());
+        f
+    };
+    assert_eq!(sender.deadline(), Some(t + ms(5)));
+    let old = request(&mut sender, t + ms(5));
+    assert_eq!(sender.deadline(), Some(t + ms(25)));
+    let copy = request(&mut sender, t + ms(25));
     assert_eq!(copy, old);
     receiver.field(&decode(&copy).unwrap().fields[0], &mut seen);
     assert_eq!(receiver.limit(), 1273);
@@ -438,25 +420,15 @@ fn declarations_retry_until_seen_and_ignore_old_sizes() {
         },
         t,
     );
-    let new = sender.due(t).unwrap().pop().unwrap().1;
+    let new = request(&mut sender, t);
     receiver.field(&decode(&new).unwrap().fields[0], &mut seen);
     receiver.field(&decode(&copy).unwrap().fields[0], &mut seen);
     assert_eq!(receiver.limit(), 1452);
     assert_eq!(seen[&17], 2);
-    sender.field(
-        &crate::Field {
-            tag: 2,
-            value: &[17, 0, 1],
-        },
-        &mut seen,
-    );
+    let mut round = Duration::ZERO;
+    sender.declaration.seen(&[17, 0, 1], t + ms(24), &mut round);
     assert!(sender.deadline().is_some());
-    sender.field(
-        &crate::Field {
-            tag: 2,
-            value: &[17, 0, 2],
-        },
-        &mut seen,
-    );
+    sender.declaration.seen(&[17, 0, 2], t + ms(26), &mut round);
+    assert_eq!(round, ms(26));
     assert!(sender.deadline().is_none());
 }

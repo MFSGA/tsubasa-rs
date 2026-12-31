@@ -409,6 +409,16 @@ finding stalls and regressions. They do not characterize a physical link.
   The [first quick test](keep/quick-incomplete.csv) stopped after 12 trials.
   In Go → Go the reply for path one arrived through port zero during
   the second loss trial. All 24 trials passed on an unchanged rerun.
+- [Versioned declarations](declare/summary.csv) matched 2,560 Go field
+  batches including retry times and confirmation versions. Across
+  [36 trials](declare/shape.csv) the median delays after one drop were
+  20.196 / 20.007 / 20.201 / 21.000 ms. After three drops they were
+  141.043 / 142.996 / 141.039 / 143.020 ms. With traffic starting early
+  they were 7.436 / 7.032 / 7.479 / 8.007 ms. All 1,152 replies passed
+  including [60 additional trials](declare/shape-stress.csv).
+  [Repeated handovers](declare/series.csv) delivered 192 MiB through 120
+  replacements with 89 opening drops and no Rust receive queue drops.
+  [Additional dense discovery](declare/say-dense.csv) passed all 204 checks.
 
 ## Migration fixture
 
@@ -676,3 +686,17 @@ make a keepalive larger. `gap_up_ms` includes the start and end of the
 phase, so a row with zero small packets reports the full duration. The
 baseline recorded this count without requiring a short packet. Downloads
 in the keep batch and later must have at least one.
+
+## Lost size declarations
+
+Build with `./interop/build-shape.sh` after building both pairs of relay
+binaries. Run `python3 -B interop/declare.py out.csv 3` on loopback. An
+ordinary handshake precedes the client's request for a 948-byte ceiling.
+Drop the first or first three nonzero-SID packets from the client and
+hold application traffic until 350 ms after setup. In the ride case drop
+one declaration and start traffic after 12 ms. The timer measures from
+the first dropped packet to the first one forwarded. Rust also asks for
+a report interval in this fixture, adding eight bytes. Each client
+verifies 12 replies of 4,132 bytes, each triggered by 128 bytes. Reject
+a reply above the ceiling or fewer than 12 packets exactly at the cap.
+The four low-volume trials in a round run on separate ports concurrently.

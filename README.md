@@ -32,6 +32,11 @@ in that interval would be sent, a length-bearing frame can be padded to
 declarations. For a reverse survey on demand, enable calibration in
 `Session::configure_link` or `configure_profile`, then call
 `Session::request_calibration`. Continue driving `flush` on its deadlines.
+A size or report-period change can ride on traffic until its version is
+confirmed. The first standalone send is due after 5 ms. Subsequent retries
+start at twice the declaration RTT (20 ms minimum), falling back to the
+handshake RTT. `Session::declaration_rtt()` returns only samples confirmed
+on the first attempt. A late confirmation cannot cancel a newer version.
 Inspect the per-path `passed`, `drops` and `max_wire` fields in
 `Session::paths` separately from the negotiated `wire_limit()`. A tentative
 ceiling on a spare path does not restrict the active paths. A replacement

@@ -400,10 +400,10 @@ mod tests {
         let now = Instant::now();
         // Appending ten bytes here would enter the forbidden interval.
         let mut blocked = vec![20; 390 - client.overhead()];
-        client.ask_on_data(0, &mut blocked, now);
+        client.ask_on_data(&mut blocked, now);
         assert_eq!(blocked.len() + client.overhead(), 390);
         let mut full = vec![20; 1273 - client.overhead()];
-        client.ask_on_data(0, &mut full, now);
+        client.ask_on_data(&mut full, now);
         assert_eq!(full.len() + client.overhead(), 1273);
         let value = [17, 0, 1];
         let mut old = encode(&Packet {
@@ -418,15 +418,17 @@ mod tests {
             report_requested: false,
         })
         .unwrap();
-        client.ask_on_data(0, &mut old, now);
+        client.ask_on_data(&mut old, now);
         let parsed = decode(&old).unwrap();
         assert_eq!(parsed.fields.len(), 2);
         assert_eq!(parsed.fields[0].value, value);
         assert_eq!(parsed.fields[1].tag, 0x17);
         assert_eq!(&parsed.fields[1].value[2..], &250000_u32.to_be_bytes());
-        let before = old.clone();
-        client.ask_on_data(0, &mut old, now);
-        assert_eq!(before, old);
+        let mut next = vec![3];
+        let before = client.reports.deadline();
+        client.ask_on_data(&mut next, now + Duration::from_millis(1));
+        assert_eq!(decode(&next).unwrap().fields[0].tag, 0x17);
+        assert_eq!(before, client.reports.deadline());
     }
 
     #[test]

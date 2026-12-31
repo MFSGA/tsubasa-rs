@@ -386,8 +386,8 @@ impl Session {
         if matches!(frame[0], 8 | 22 | 24) {
             self.shape_repair(&mut frame);
         }
-        if carries {
-            self.ask_on_data(id, &mut frame, Instant::now());
+        if carries || frame[0] & 63 == 3 {
+            self.ask_on_data(&mut frame, Instant::now());
         }
         if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 20..=24) {
             self.ride_reports(id, &mut frame);

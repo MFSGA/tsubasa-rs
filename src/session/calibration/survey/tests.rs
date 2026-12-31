@@ -64,7 +64,7 @@ fn stale_rounds_and_silence_do_not_replace_a_working_profile() {
         ..Link::default()
     };
     l.declare(sizes, now);
-    l.declaration = None;
+    l.declaration.clear();
     for i in 0..8 {
         let r = l.due(now + i * WAIT).unwrap();
         assert_eq!(r.len(), 1);
@@ -73,7 +73,7 @@ fn stale_rounds_and_silence_do_not_replace_a_working_profile() {
     let end = now + 8 * WAIT;
     assert!(l.due(end).unwrap().is_empty());
     assert_eq!(l.local, sizes);
-    assert_eq!(l.version, 1);
+    assert!(l.declaration.deadline().is_none());
     assert_eq!(l.deadline(), Some(end + RETRY));
     assert_eq!(l.retry, RETRY * 2);
 }
