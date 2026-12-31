@@ -423,6 +423,12 @@ large reply starts this check after one timeout. The delay doubles until
 it would exceed two seconds. New work takes priority over the PING.
 `CodingStats::idle_pings` counts the numbered packets sent by both timers.
 
+A trial compares delivery with and without extra capacity from one
+candidate. It alternates across sixteen intervals as long as the slowest
+participating minimum RTT, at least 20 ms each. Each path accounts for
+its own delivery clock and unconfirmed packets. The result combines
+only complete pairs of intervals from all participants.
+
 When the preferred path is paced or has a full send window, a helper
 path can take bytes from a busy stream. Short responses and feedback can
 then wait for the preferred path. The sender also accounts for repairs

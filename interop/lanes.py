@@ -24,7 +24,8 @@ START = ("open_ms reply_ms first_up_bytes first_down_bytes first_bulk_up_ms "
 SWAP = "first_cut first_lost_up first_lost_down first_after_up first_after_down first_gap_ms".split()
 
 
-RATES = {"clear", "line", "fifo"}
+TOPOLOGY = {"shared", "independent"}
+RATES = {"clear", "line", "fifo"} | TOPOLOGY
 TRAFFIC = ("wire_up wire_down peak_up_ms peak_down_ms rust_drain_us "
            "rust_restarted rust_measured_us rust_line_loss").split()
 
@@ -71,6 +72,7 @@ def trial(client, server, mode, run=1):
         arrived = [[0., 0.], [0., 0.]]
         coverage = [[deque(maxlen=1024) for _ in range(2)] for _ in range(2)]
         rng = [random.Random(run * 10 + i) for i in range(2)]
+        served = [[0., 0.], [0., 0.]]
         wire_bytes = [0, 0]
         peak = [0., 0.]
         start = time.monotonic()
@@ -163,21 +165,24 @@ def trial(client, server, mode, run=1):
                         if down and gap is None:
                             gap = round(1000 * (time.monotonic()-cut_at), 3)
                 if mode in RATES:
-                    # Both paths share service in each direction. No
-                    # artificial reordering, even on the loss-only run.
+                    # A shared bottleneck has one queue per direction.
+                    # Independent links have one per path and direction.
                     wire_bytes[down] += len(data)
                     now = time.monotonic()
-                    free[down] = max(now, free[down])
-                    if mode == "fifo" and free[down] - now + len(data)/8_000_000 > 32768/8_000_000:
+                    lane = path if mode == "independent" else 0
+                    rate = 4_000_000 if mode in TOPOLOGY else 8_000_000
+                    when = max(now, served[down][lane]) + len(data) / rate
+                    if mode == "fifo" and when - now > 32768 / rate:
                         lost[down] += 1
                         continue
-                    free[down] += len(data)/8_000_000
-                    peak[down] = max(peak[down], free[down] - now)
+                    served[down][lane] = when
+                    peak[down] = max(peak[down], when - now)
                     if mode == "line" and len(data) >= 800 and rng[down].randrange(23) == 0:
                         lost[down] += 1
                         continue
                     serial += 1
-                    heapq.heappush(pending, (free[down]+.004, serial, tx, data, dst))
+                    latency = .008 if mode in TOPOLOGY else .004
+                    heapq.heappush(pending, (when + latency, serial, tx, data, dst))
                 elif mode == "flip":
                     serial += 1
                     free[down] = max(free[down], time.monotonic()) + len(data)/6_000_000
@@ -233,7 +238,7 @@ def trial(client, server, mode, run=1):
             if (min(wire_bytes) < SIZE or min(map(sum, large)) < 1000
                     or mode == "line" and min(lost) < 100
                     or mode == "fifo" and (sum(lost) == 0 or max(peak) > .004097)
-                    or mode == "clear" and sum(lost)):
+                    or (mode in TOPOLOGY or mode == "clear") and sum(lost)):
                 raise RuntimeError(("traffic profile missing", mode, wire_bytes, large, peak, lost))
             result.extend([*wire_bytes, *(round(d * 1000, 3) for d in peak), *model])
         if opened:

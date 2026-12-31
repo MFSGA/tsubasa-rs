@@ -543,6 +543,16 @@ finding stalls and regressions. They do not characterize a physical link.
   predict the multipath split or the resulting throughput.
   All 12 [alternating outages](probeclock/swap.csv) completed. Median
   longest gaps were 112.616 / 102.263 / 148.308 / 450.949 ms.
+- [Trial intervals](rounds/summary.csv) matched 12,288 Go results, including
+  11,429 states that had differed when measured without independent
+  receiver clocks. For [40 transfers](rounds/together.csv) with 16 streams
+  each, shared service reached 28.206 / 28.970 / 28.315 / 28.931 Mbit/s.
+  With independent service the medians were 43.980 / 42.007 / 45.878 /
+  43.546 Mbit/s. Median minority upload shares went from
+  2.12 / 1.99 / 1.62 / 1.80% to 42.35 / 41.47 / 42.41 / 40.92%.
+  Separate tests [exchange the fast routes](rounds/flip.csv),
+  [disconnect each in turn](rounds/swap.csv) or
+  [delay and discard selected packets](rounds/gaps.csv).
 
 ## Migration fixture
 
@@ -862,6 +872,17 @@ of inverted replies and EOF across sixteen streams on one session.
 `up0` through `down1` count packets before these losses. `held_up` and
 `held_down` count delayed packets. `rust_gap_groups` counts groups
 closed early by a selective report at the Rust client.
+
+## Shared and independent service queues
+
+Run `python3 -B interop/lanes.py out.csv 5 shared independent` to compare
+two paths, both with 8 ms delay each way. The shared setup has one
+4,000,000 B/s queue per direction. The independent setup gives each
+path this rate separately in each direction. No packets are deliberately
+lost. The test verifies 16 streams, 8 MiB and one session ID over two
+source ports. Each direction's smaller share is the smaller of the two
+counts of packets at least 800 bytes long divided by their sum within a
+run. The measured throughput counts useful replies.
 
 ## Congestion with and without a loss-free queue
 

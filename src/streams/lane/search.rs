@@ -127,73 +127,13 @@ impl Gain {
     }
 }
 
-struct Trial {
-    id: usize,
-    start: Instant,
-    next: Option<Instant>,
-    trip: Duration,
-    previous: [Option<(u64, u64)>; PATHS],
-    base: Option<f64>,
-    gain: Gain,
-    borrowed: usize,
-}
-impl Trial {
-    fn start(id: usize, now: Instant) -> Self {
-        Self {
-            id,
-            start: now,
-            next: None,
-            trip: TRIP,
-            previous: [None; PATHS],
-            base: None,
-            gain: Gain::default(),
-            borrowed: 0,
-        }
-    }
-    fn observe(&mut self, views: &[View], main: View, peers: &[Track; PATHS], now: Instant) {
-        if self.next.is_some_and(|due| now < due) {
-            return;
-        }
-        let participants = || {
-            views
-                .iter()
-                .filter(|p| p.id == self.id || p.id == main.id || peers[p.id].helps)
-        };
-        if self.next.is_some()
-            && participants().any(|p| self.previous[p.id].is_some_and(|(t, _)| t >= p.receiver_at))
-        {
-            return;
-        }
-        let mut rate = 0.;
-        let mut its = 0.;
-        for p in participants() {
-            self.trip = self.trip.max(p.min_rtt);
-            if let Some((then, total)) = self.previous[p.id].replace((p.receiver_at, p.delivered))
-                && p.receiver_at > then
-            {
-                let share =
-                    p.delivered.saturating_sub(total) as f64 * 1e6 / (p.receiver_at - then) as f64;
-                rate += share;
-                if p.id == self.id {
-                    its = share;
-                }
-            }
-        }
-        if self.next.is_some() {
-            if let Some(low) = self.base.take() {
-                self.gain.add(low, rate, its);
-            } else {
-                self.base = Some(rate);
-            }
-        }
-        self.next = Some(now + self.trip);
-    }
-}
+mod trial;
+use trial::Trial;
 
 #[derive(Default)]
 pub(super) struct Search {
     tracks: [Track; PATHS],
-    trial: Option<Trial>,
+    trial: Option<Box<Trial>>,
     long: Option<Instant>,
 }
 impl Search {
@@ -322,22 +262,13 @@ impl Search {
             if !main.capped && main.sought <= self.long {
                 self.tracks[main.id].action = Action::Seek;
             } else if let Some(p) = choose(false) {
-                self.trial = Some(Trial::start(p.id, now));
+                self.trial = Some(Box::new(Trial::start(p.id, now)));
             }
         }
         let Some(t) = self.trial.as_mut() else { return };
         let Some(other) = views.iter().find(|p| p.id == t.id) else {
             return;
         };
-        if !stable {
-            t.next = None;
-            t.base = None;
-            t.previous.fill(None);
-        } else if other.steady
-            || !other.filled && other.budget.bytes_per_second >= main.bandwidth * SHARE
-        {
-            t.observe(views, main, &self.tracks, now);
-        }
         let timeout = t.gain.n >= 8 || now.duration_since(t.start) > Duration::from_secs(5);
         let decision = t.gain.verdict().or_else(|| {
             timeout.then_some(t.gain.sum > 0. || !self.tracks[t.id].alike && other.bandwidth > 0.)
@@ -353,6 +284,18 @@ impl Search {
             }
             self.trial = None;
         } else {
+            if !stable {
+                t.reset();
+            } else if t.running() {
+                t.observe(views, clock, now);
+            } else if (other.steady
+                || !other.filled && other.budget.bytes_per_second >= main.bandwidth * SHARE)
+                && [main.id, other.id]
+                    .into_iter()
+                    .all(|id| clock.ticks[id].since().is_some_and(|at| at >= t.start))
+            {
+                t.begin(views, main, &self.tracks, now);
+            }
             for p in views {
                 if p.id == main.id || p.id == t.id || self.tracks[p.id].helps {
                     self.tracks[p.id].action = Action::Hold(2 * t.trip.max(p.budget.trip()));
@@ -377,7 +320,7 @@ impl Search {
         }
         if let Some(t) = &mut self.trial
             && id == t.id
-            && t.base.is_some()
+            && t.high
         {
             t.borrowed = t.borrowed.saturating_add(wire);
         } else {
