@@ -76,3 +76,24 @@ across both directions, down from 1.713. Its FIFO median fell from
 49.204 to 46.205 Mbit/s. Go → Go also varied between runs. Three trials
 do not establish a speedup. The controller matched 12,288 deterministic
 Go observations including the sustained delivery estimate.
+
+## Downlink estimates across sessions
+
+The [four pairings](carried/summary.csv) each completed 3,456 UDP echoes.
+Rust → Rust measured 276.183 Mbit/s for UDP and 369.670 Mbit/s for
+16 simultaneous Streams during handover. The UDP rate was lower than in
+the preceding run. No claim of a throughput gain is made for LINE.
+
+The [two-path trials](carried/rate.csv) used 8 MB/s upstream and 3 MB/s
+downstream in the `downlink` case. Three runs per pairing returned a
+median 22.070, 21.895, 21.571 and 22.754 Mbit/s respectively in table
+order. All six Rust clients in that case received a LINE field. The
+median estimate was 3,007,750 B/s from Go and 3,009,000 B/s from Rust.
+Go clients do not export the received estimate in this fixture. Symmetric
+echo traffic alone did not consistently fill the server path.
+
+Run `python3 -B interop/lanes.py out.csv 3 clear line downlink` and
+`./interop/compare-carried.sh` in the interop shell. The latter matched
+1,024 Go encodings. Unit tests check IP binding, expiry, confirmation and
+version wrap. The throughput trials use fresh clients and do not measure
+warm starts.

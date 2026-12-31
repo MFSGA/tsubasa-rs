@@ -410,6 +410,13 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
                     print!("{} ", stats.gap_groups);
                 }
                 if mode == Some("rate") {
+                    let hint = active.session().peer_line();
+                    print!(
+                        "{} {} {} ",
+                        hint.map_or(0., |h| h.bandwidth),
+                        hint.map_or(0., |h| h.aggregate),
+                        hint.map_or(0, |h| h.minimum_rtt.as_millis())
+                    );
                     print!(
                         "{} {} {} {:.6} ",
                         drain.unwrap_or_default(),

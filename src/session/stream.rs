@@ -183,6 +183,7 @@ impl Session {
             views.push(view);
         }
         let offers = conn.prepare_paths(&views, limit, now);
+        self.publish_line(conn, now);
         for v in &mut views {
             let path = &mut self.routes.entries[v.id].path;
             if let Some(p) = &mut path.pacer {

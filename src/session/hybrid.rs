@@ -14,6 +14,7 @@ use std::{
 
 const KEY: usize = 1184;
 const CT: usize = 1088;
+const STREAM_FEATURES: u64 = STREAM | carried::CAP;
 const ALONG: u64 = 1 << 17;
 
 // §5.11 generation zero, followed by the §3.7 coefficient stream.
@@ -276,7 +277,7 @@ impl HybridResponder {
     }
     /// Advertise Streams only when the caller will service stream packets.
     pub fn with_streams() -> Self {
-        Self(HashMap::new(), false, STREAM)
+        Self(HashMap::new(), false, STREAM_FEATURES)
     }
     /// Accept UDP flows on streams. Enable packet mode only if the application
     /// also feeds DATA payloads to Connection::receive_datagram_packet.
@@ -284,7 +285,7 @@ impl HybridResponder {
         Self(
             HashMap::new(),
             false,
-            STREAM | DATAGRAM | if packets { PACKET } else { 0 },
+            STREAM_FEATURES | DATAGRAM | if packets { PACKET } else { 0 },
         )
     }
 
@@ -379,11 +380,27 @@ pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32], fec: bool) -> R<Session> {
 /// Keep one cache per logical client. A change of local IP or server
 /// invalidates the evidence that larger handshake pieces can get through.
 #[derive(Default)]
-pub struct HybridCache(Option<(IpAddr, SocketAddr)>);
+pub struct HybridCache {
+    thirds: Option<(IpAddr, SocketAddr)>,
+    line: Option<((IpAddr, IpAddr), Instant, LineEstimate)>,
+}
 impl HybridCache {
     pub fn observe(&mut self, sock: &UdpSocket, s: &Session) -> R<()> {
         if s.caps & THIRDS != 0 && s.long_received && s.long_confirmed {
-            self.0 = Some((sock.local_addr()?.ip(), sock.peer_addr()?));
+            self.thirds = Some((sock.local_addr()?.ip(), sock.peer_addr()?));
+        }
+        if s.initiator
+            && let Some(hint) = s.peer_line()
+            && hint.bandwidth > 0.
+            && !hint.minimum_rtt.is_zero()
+        {
+            let key = (sock.local_addr()?.ip(), sock.peer_addr()?.ip());
+            let now = Instant::now();
+            if self.line.is_none_or(|(old, at, best)| {
+                old != key || now >= at || hint.bandwidth > best.bandwidth
+            }) {
+                self.line = Some((key, now + Duration::from_secs(86400), hint));
+            }
         }
         Ok(())
     }
@@ -391,7 +408,7 @@ impl HybridCache {
         self.connect(sock, psk, if fec { ALONG } else { 0 })
     }
     pub fn dial_streams(&mut self, sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
-        let s = self.connect(sock, psk, STREAM)?;
+        let s = self.connect(sock, psk, STREAM_FEATURES)?;
         if !s.streams_available() {
             return Err("peer did not negotiate streams".into());
         }
@@ -406,17 +423,29 @@ impl HybridCache {
         let s = self.connect(
             sock,
             psk,
-            STREAM | DATAGRAM | if packets { PACKET } else { 0 },
+            STREAM_FEATURES | DATAGRAM | if packets { PACKET } else { 0 },
         )?;
         if s.caps & (STREAM | DATAGRAM) != STREAM | DATAGRAM {
             return Err("peer does not support stream datagrams".into());
         }
         Ok(s)
     }
+    fn remembered(&self, key: (IpAddr, IpAddr), now: Instant) -> Option<LineEstimate> {
+        self.line
+            .filter(|&(endpoint, until, _)| key == endpoint && now < until)
+            .map(|(_, _, hint)| hint)
+    }
     fn connect(&mut self, sock: &UdpSocket, psk: &[u8; 32], extra: u64) -> R<Session> {
         let endpoint = (sock.local_addr()?.ip(), sock.peer_addr()?);
         let end = Instant::now() + Duration::from_secs(5);
-        if self.0 == Some(endpoint) {
+        let prior = self.remembered((endpoint.0, endpoint.1.ip()), Instant::now());
+        let remember = |mut s: Session| {
+            if let Some(hint) = prior {
+                s.offer_line(hint, Instant::now());
+            }
+            s
+        };
+        if self.thirds == Some(endpoint) {
             // A new ephemeral key and assembly on fallback keep the flights separate.
             if let Ok(s) = flight(
                 sock,
@@ -425,11 +454,11 @@ impl HybridCache {
                 3,
                 Instant::now() + Duration::from_millis(250),
             ) {
-                return Ok(s);
+                return Ok(remember(s));
             }
-            self.0 = None;
+            self.thirds = None;
         }
-        flight(sock, psk, extra, 8 + OsRng.next_u32() as usize % 3, end)
+        flight(sock, psk, extra, 8 + OsRng.next_u32() as usize % 3, end).map(remember)
     }
 }
 fn flight(sock: &UdpSocket, psk: &[u8; 32], extra: u64, n: usize, end: Instant) -> R<Session> {
@@ -505,6 +534,35 @@ fn flight(sock: &UdpSocket, psk: &[u8; 32], extra: u64, n: usize, end: Instant) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_evidence_expires_and_stays_on_one_ip_pair() {
+        let mut cache = HybridCache::default();
+        let (mut c, _) = migration::streams_pair();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect("127.0.0.1:7").unwrap();
+        let ip = sock.local_addr().unwrap().ip();
+        let other = "127.0.0.2".parse().unwrap();
+        for (version, rate) in [(1u8, 8000u16), (2, 4000)] {
+            let mut b = [0; 12];
+            b[1] = version;
+            b[4..6].copy_from_slice(&rate.to_be_bytes());
+            b[7] = 4;
+            c.observe_line(&crate::Field {
+                tag: 0x1b,
+                value: &b,
+            });
+            cache.observe(&sock, &c).unwrap();
+        }
+        let now = Instant::now();
+        assert_eq!(cache.remembered((ip, ip), now).unwrap().bandwidth, 1e6);
+        assert_eq!(cache.remembered((ip, other), now), None);
+        assert_eq!(cache.remembered((other, ip), now), None);
+        assert_eq!(
+            cache.remembered((ip, ip), now + Duration::from_secs(86400)),
+            None
+        );
+    }
     #[test]
     fn erased_first_piece_and_reordered_parts() {
         for n in [3, 8, 9, 10] {

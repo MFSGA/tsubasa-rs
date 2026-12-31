@@ -455,6 +455,19 @@ impl Connection {
         }
         offers
     }
+    pub(crate) fn carrying_paths(&self) -> Option<(usize, u16)> {
+        let main = self.picker.main?;
+        let mut mask = 1 << main;
+        let mut others = self.picker.present & !mask;
+        while others != 0 {
+            let id = others.trailing_zeros() as usize;
+            if self.picker.search.helps(id) {
+                mask |= 1 << id;
+            }
+            others &= others - 1;
+        }
+        Some((main, mask))
+    }
     pub(crate) fn path_action(&mut self, id: usize) -> Action {
         self.picker.search.action(id)
     }

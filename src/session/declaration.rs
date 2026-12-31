@@ -106,12 +106,13 @@ impl Session {
             + self.routes.declaration.pending_bytes()
             + place
     }
-    pub(super) fn declarations(&mut self) -> [&mut Declaration; 4] {
+    pub(super) fn declarations(&mut self) -> [&mut Declaration; 5] {
         [
             &mut self.link.declaration,
             &mut self.routes.declaration,
             &mut self.migration.declaration,
             &mut self.reports.declaration,
+            &mut self.line.declaration,
         ]
     }
     pub(super) fn confirm(&mut self, entries: &[u8], now: Instant) {

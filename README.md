@@ -85,6 +85,13 @@ delivers targets to the embedding application's routing policy. No target
 is dialed automatically. A target received over the network needs the same
 authorization checks as any other proxy request.
 
+For negotiated LINE reports, `Session::peer_line()` returns the last
+downlink estimate, including aggregate capacity when present. Call
+`HybridCache::observe` before replacing a client session. A cache belongs
+to one authenticated service. It retains the highest rate for a single
+local and remote IP pair for up to a day. The responder treats this as a
+startup hint subject to congestion feedback.
+
 To carry UDP flows too, use `HybridCache::dial_datagrams` and
 `HybridResponder::with_stream_datagrams`. Opt into separate packets only
 when the socket loop handles both session DATA and STREAM frames.

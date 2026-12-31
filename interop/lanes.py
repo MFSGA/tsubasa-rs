@@ -25,9 +25,9 @@ SWAP = "first_cut first_lost_up first_lost_down first_after_up first_after_down 
 
 
 TOPOLOGY = {"shared", "independent"}
-RATES = {"clear", "line", "fifo"} | TOPOLOGY
+RATES = {"clear", "line", "fifo", "downlink"} | TOPOLOGY
 TRAFFIC = ("wire_up wire_down peak_up_ms peak_down_ms rust_drain_us "
-           "rust_restarted rust_measured_us rust_line_loss").split()
+           "rust_restarted rust_measured_us rust_line_loss line_bytes_sec line_all_bytes_sec line_rtt_ms").split()
 
 
 def trial(client, server, mode, run=1):
@@ -171,6 +171,8 @@ def trial(client, server, mode, run=1):
                     now = time.monotonic()
                     lane = path if mode == "independent" else 0
                     rate = 4_000_000 if mode in TOPOLOGY else 8_000_000
+                    if mode == "downlink" and down:
+                        rate = 3_000_000
                     when = max(now, served[down][lane]) + len(data) / rate
                     if mode == "fifo" and when - now > 32768 / rate:
                         lost[down] += 1
@@ -224,10 +226,13 @@ def trial(client, server, mode, run=1):
             if min(lost) < 40 or min(held) < 20:
                 raise ValueError(("missing gaps", lost, held))
             closed = int(line.pop(3)) if client == "Rust" else ""
-        model = [""] * 4
+        model = [""] * 7
         if mode in RATES and client == "Rust":
-            model = line[3:7]
-            del line[3:7]
+            model = line[6:10] + line[3:6]
+            if mode == "downlink" and (not 1_500_000 < float(model[4]) < 6_000_000
+                                       or min(map(float, model[5:])) <= 0):
+                raise RuntimeError(("missing or implausible LINE", server, model))
+            del line[3:10]
         us = int(line[3])
         result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
                   *large[0], *large[1], cut, *lost, *after, gap, int(line[4]) / 1000, *counters(client, line[5:])]

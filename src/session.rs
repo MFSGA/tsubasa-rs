@@ -1,5 +1,7 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod brief;
+mod carried;
+pub use carried::LineEstimate;
 mod datagrams;
 mod declaration;
 mod every;
@@ -169,6 +171,7 @@ fn session(
         initiator: client,
         outgoing: Default::default(),
         migration: Default::default(),
+        line: Default::default(),
         caps,
         brief: Default::default(),
         highest_seq: 0,
@@ -371,6 +374,7 @@ pub struct Session {
     initiator: bool,
     outgoing: datagrams::Outgoing,
     migration: migration::Notice,
+    line: carried::Line,
     caps: u64,
     started: Instant,
     every: Option<(u16, std::time::Duration)>,
@@ -417,6 +421,7 @@ impl Session {
             .chain(self.reports.deadline())
             .chain(self.routes.entries.iter().filter_map(|r| r.stats.wait))
             .chain(self.migration.deadline())
+            .chain(self.line.declaration.deadline())
             .chain(self.routes.declaration.deadline())
             .chain(self.link.deadline())
             .chain(self.reach_deadline())
@@ -434,6 +439,7 @@ impl Session {
                 .get_or_insert_with(Default::default)
                 .seed_resume(self.routes.handshake);
         }
+        self.start_line_trial();
         self.refresh_mss();
     }
     pub fn enable_fec(&mut self) {
@@ -672,6 +678,7 @@ impl Session {
                 self.confirm(field.value, now);
             }
             self.migration.observe(field, &mut self.seen);
+            self.observe_line(field);
             if !self.initiator {
                 self.routes.carry_field(field, &mut self.seen);
             }
