@@ -28,21 +28,39 @@ fn main() -> R<()> {
     let key = Zeroizing::new(env::var("TSUBASA_PASSWORD")?);
     let psk = derive_psk(key.as_bytes()).map_err(|_| "KDF")?;
     let mut link = dial(primary, &psk)?;
-    link.limit_paths(2)?;
-    link.add_path(&sockets[1])?;
+    let case = env::args().nth(2);
+    let late = matches!(case.as_deref(), Some("past" | "recent"));
+    let total = if late { 6000 } else { COUNT * CAPS.len() };
+    if late {
+        link.configure_link(0, false)?;
+    }
+    link.limit_paths(if late { 1 } else { 2 })?;
+    if !late {
+        link.add_path(&sockets[1])?;
+    }
     for sock in &sockets {
         sock.set_nonblocking(true)?;
     }
     let start = Instant::now();
     let mut due = start;
     let mut n = 0usize;
-    let mut payload = [0; 1024];
+    let mut payload = vec![0; if late { 256 } else { 1024 }];
     let mut buf = [0; 2048];
     let mut pending = false;
-    while start.elapsed() < Duration::from_secs(15) {
+    while start.elapsed() < Duration::from_secs(30) {
         let now = Instant::now();
         if !pending && now >= due {
-            if n.is_multiple_of(COUNT) {
+            if late {
+                if n == 0 {
+                    link.request_peer_path_limit(2)?;
+                }
+                if n == COUNT {
+                    link.add_path(&sockets[1])?;
+                }
+                if (n < COUNT) == (case.as_deref() == Some("past")) {
+                    link.probe(primary)?;
+                }
+            } else if n.is_multiple_of(COUNT) {
                 link.request_peer_path_limit(CAPS[n / COUNT])?;
             }
             payload.fill(n as u8);
@@ -65,17 +83,30 @@ fn main() -> R<()> {
                     Err(e) => return Err(e.into()),
                 };
                 for (_, data) in link.receive(&buf[..len])? {
-                    if !pending || data != payload.map(|v| !v) {
+                    if !pending
+                        || data.len() != payload.len()
+                        || data.iter().zip(&payload).any(|(got, sent)| *got != !*sent)
+                    {
                         return Err("wrong path-limit reply".into());
                     }
                     n += 1;
                     pending = false;
-                    if n.is_multiple_of(COUNT)
+                    if !late
+                        && n.is_multiple_of(COUNT)
                         && link.confirmed_peer_path_limit() != Some(CAPS[n / COUNT - 1])
                     {
                         return Err("unconfirmed peer limit".into());
                     }
-                    if n == COUNT * CAPS.len() {
+                    if n == total {
+                        if late {
+                            let overall = link.paths().next().unwrap();
+                            let (loss, count) =
+                                link.path_loss_since(0, 1).ok_or("missing overlap")?;
+                            println!(
+                                "history {:.6} {:.3} {:.6} {:.3}",
+                                overall.own_loss, overall.own_samples, loss, count
+                            );
+                        }
                         return Ok(());
                     }
                 }

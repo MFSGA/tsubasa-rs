@@ -115,7 +115,7 @@ impl Route {
         self.watch.dead(now)
     }
     fn counts(&self) -> [(f64, f64); 2] {
-        let p = self.path.rates;
+        let p = &self.path.rates;
         let back = &self.watch.inbound;
         [
             (p.loss() * p.samples(), p.samples()),

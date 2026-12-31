@@ -338,7 +338,12 @@ The path selector compares one-way arrival times within the session,
 so an asymmetric route can use different paths in either direction.
 `PathMetrics::loss` includes the traffic probing for extra bandwidth.
 `own_loss` and `own_samples` exclude those probes for route selection.
-The counts decay with a 15-second time constant. A later delivery report
+The counts decay with a 15-second time constant.
+`Session::path_loss_since(path, other)` returns an estimate covering the
+time since the other local path was added or its peer address changed.
+When comparing two paths for a switch the selector uses their shared
+period, so old losses cannot give a new path an unfair advantage. Joins
+still use the whole history. A later delivery report
 can fill a gap without adding another RTT sample. FEC still counts
 missing packets in its own packet-based window.
 

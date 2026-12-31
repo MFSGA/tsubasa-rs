@@ -19,42 +19,50 @@ struct Candidate {
     filling: bool,
     loss: f64,
     samples: f64,
+    // Comparisons cover the period when both paths existed. Joining a
+    // set still uses the full sample, including periods of low traffic.
+    since: [(f64, f64); PATHS],
     near: i64,
     far: i64,
 }
 
 impl Candidate {
-    fn uncertainty(self) -> f64 {
-        if self.samples <= 0. {
+    fn variance(loss: f64, samples: f64) -> f64 {
+        if samples <= 0. {
             0.
         } else {
-            self.loss * (1. - self.loss) / self.samples
+            loss * (1. - loss) / samples
         }
     }
-    fn joins(self, best: Self, margin: f64, stay: bool) -> bool {
+    fn joins(&self, best: &Self, margin: f64, stay: bool) -> bool {
         let extra = if stay { STAY_DELAY } else { JOIN_DELAY };
         let loss = if stay { 2. * margin } else { margin };
         self.near.saturating_sub(best.near) <= extra
-            && self.loss - 1.5 * self.uncertainty().sqrt() <= best.loss + loss
+            && self.loss - 1.5 * Self::variance(self.loss, self.samples).sqrt() <= best.loss + loss
     }
-    fn faster(self, than: Self, by: i64) -> bool {
+    fn wins_delay(&self, than: &Self, by: i64, ours: f64, theirs: f64) -> bool {
         let advantage = than
             .near
             .saturating_sub(self.near.max(self.far))
             .saturating_sub(by);
-        self.samples >= JOIN
-            && than.samples >= JOIN
-            && !than.filling
-            && advantage > 0
-            && self.loss <= than.loss + 0.01_f64.max(advantage as f64 / 1.5e9)
+        !than.filling && advantage > 0 && ours <= theirs + 0.01_f64.max(advantage as f64 / 1.5e9)
     }
-    fn better(mut self, than: Self, load: f64) -> bool {
-        self.loss = 1. - (1. - self.loss) * (1. - load);
-        let difference = than.loss - self.loss;
-        self.faster(than, JOIN_DELAY)
-            || (self.samples >= JOIN
-                && than.samples >= JOIN
-                && difference > 0.01 + 2. * (self.uncertainty() + than.uncertainty()).sqrt()
+    fn faster(&self, than: &Self, by: i64) -> bool {
+        let (ours, our_n) = self.since[than.id];
+        let (theirs, their_n) = than.since[self.id];
+        our_n >= JOIN && their_n >= JOIN && self.wins_delay(than, by, ours, theirs)
+    }
+    fn better(&self, than: &Self, load: f64) -> bool {
+        let (ours, our_n) = self.since[than.id];
+        let (theirs, their_n) = than.since[self.id];
+        if our_n < JOIN || their_n < JOIN {
+            return false;
+        }
+        let loaded = 1. - (1. - ours) * (1. - load);
+        let difference = theirs - loaded;
+        let variance = Self::variance(loaded, our_n) + Self::variance(theirs, their_n);
+        self.wins_delay(than, JOIN_DELAY, loaded, theirs)
+            || (difference > 0.01 + 2. * variance.sqrt()
                 && self.near.saturating_sub(than.near) < (difference * 1.5e9) as i64)
     }
 }
@@ -67,12 +75,8 @@ fn by_cost(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 }
 
 fn choose(paths: &[Candidate], carry: usize, load: f64) -> Vec<usize> {
-    let mut measured: Vec<_> = paths
-        .iter()
-        .copied()
-        .filter(|p| p.known && !p.silent)
-        .collect();
-    measured.sort_unstable_by(by_cost);
+    let mut measured: Vec<_> = paths.iter().filter(|p| p.known && !p.silent).collect();
+    measured.sort_unstable_by(|a, b| by_cost(a, b));
     let Some(&best) = measured.first() else {
         let mut keep: Vec<_> = paths
             .iter()
@@ -147,20 +151,20 @@ fn choose(paths: &[Candidate], carry: usize, load: f64) -> Vec<usize> {
 
 fn steady(paths: &[Candidate], ids: &[usize], prior: usize, load: f64) -> usize {
     let old = paths.iter().find(|c| c.id == prior && ids.contains(&prior));
-    let mut best: Option<Candidate> = None;
-    for &p in paths.iter().filter(|c| c.known && ids.contains(&c.id)) {
-        if let Some(&old) = old
+    let mut best: Option<&Candidate> = None;
+    for p in paths.iter().filter(|c| c.known && ids.contains(&c.id)) {
+        if let Some(old) = old
             && (!old.known || !p.judged || !p.faster(old, MOVE_DELAY) && !p.better(old, load))
         {
             continue;
         }
         if best.is_none_or(|b| {
-            p.faster(b, MOVE_DELAY) || !b.faster(p, MOVE_DELAY) && by_cost(&p, &b).is_lt()
+            p.faster(b, MOVE_DELAY) || !b.faster(p, MOVE_DELAY) && by_cost(p, b).is_lt()
         }) {
             best = Some(p);
         }
     }
-    best.or(old.copied())
+    best.or(old)
         .map_or_else(|| ids.first().copied().unwrap_or_default(), |p| p.id)
 }
 
@@ -210,6 +214,7 @@ impl Routes {
                     filling: p.pacer.as_ref().is_some_and(|p| p.filling()),
                     loss,
                     samples,
+                    since: std::array::from_fn(|j| p.rates.since(j)),
                     near,
                     far,
                 }
@@ -223,12 +228,14 @@ impl Routes {
             if !r.active {
                 r.trust = None;
             } else if !c.current && c.known {
-                r.trust = Some((r.path.measured_packets, c.loss));
-            } else if let Some((start, promised)) = r.trust
-                && r.path.measured_packets.saturating_sub(start) >= 800
+                r.trust = Some(c.loss);
+                r.path.rates.mark(c.id);
+            } else if let Some(promised) = r.trust
+                && let (measured, samples) = r.path.rates.since(c.id)
+                && samples >= 800.
             {
                 self.load_rate = self.rate;
-                self.load = (1. - (1. - c.loss) / (1. - promised).max(1e-9)).max(0.);
+                self.load = (1. - (1. - measured) / (1. - promised).max(1e-9)).max(0.);
                 r.trust = None;
             }
         }
@@ -237,7 +244,7 @@ impl Routes {
 
 #[test]
 fn selection_trace() {
-    for n in 0_usize..512 {
+    for n in 0_usize..2048 {
         let paths: Vec<_> = (0..4)
             .map(|id| {
                 let k = (n + 1) * (id + 11);
@@ -252,6 +259,16 @@ fn selection_trace() {
                     filling: k % 17 == 4,
                     loss: (k * 11 % 23) as f64 / 100.,
                     samples: [60., 110., 800., 1600.][k % 4],
+                    since: std::array::from_fn(|j| {
+                        if n < 512 {
+                            return ((k * 11 % 23) as f64 / 100., [60., 110., 800., 1600.][k % 4]);
+                        }
+                        let u = k + 47 * j + n / 9;
+                        (
+                            (u * 17 % 33) as f64 / 100.,
+                            [0., 20., 60., 120., 800., 1550.][u % 6],
+                        )
+                    }),
                     near,
                     far: near + (k % 7) as i64 * 2_000_000,
                 }

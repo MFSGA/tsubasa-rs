@@ -24,21 +24,21 @@ pub(super) struct Route {
     pub(super) stats: Stats,
     alarm: alarm::Feedback,
     watch: watch::Watch,
-    trust: Option<(u64, f64)>,
+    trust: Option<f64>,
 }
 
 impl Route {
     fn report(&mut self, value: &[u8], now: Instant, epoch: Instant) -> crate::path::Signal {
         let last = self.path.last_answer;
-        let prior_loss = self.path.rates;
-        let prior_stream = self.path.stream_loss;
-        let returning = self.silent(now);
+        let prior = self
+            .silent(now)
+            .then(|| (self.path.rates.clone(), self.path.stream_loss));
         self.path.ceiling = self.reach.measured().map(usize::from);
         let signal = self.path.report(value, now, epoch);
         if self.path.last_answer != last {
             // Start a fresh interval on recovery. The missing counters span
             // an outage, not the loss rate of the path now answering again.
-            if returning {
+            if let Some((prior_loss, prior_stream)) = prior {
                 self.path.rates = prior_loss;
                 self.path.stream_loss = prior_stream;
             }
@@ -152,6 +152,13 @@ impl Routes {
         self.busy
             .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
     }
+    fn begin_comparison(&mut self, id: usize) {
+        for (other, route) in self.entries.iter_mut().enumerate() {
+            if other != id && route.open {
+                route.path.rates.mark(id);
+            }
+        }
+    }
     pub(super) fn add(&mut self, socket: &UdpSocket) -> R<()> {
         socket.peer_addr()?;
         if self.entries.len() >= PATHS {
@@ -166,6 +173,7 @@ impl Routes {
             route.path.pacer = Some(Default::default());
         }
         route.path.seed(self.handshake);
+        self.begin_comparison(self.entries.len());
         self.entries.push(route);
         Ok(())
     }
@@ -181,9 +189,11 @@ impl Routes {
             if id >= self.entries.len() {
                 self.entries.resize_with(id + 1, Route::default);
             }
-            let r = &mut self.entries[id];
+            let r = &self.entries[id];
             if r.stats.packets == 0 || counter > r.stats.highest {
                 if r.peer.is_some_and(|old| old != addr) {
+                    self.begin_comparison(id);
+                    let r = &mut self.entries[id];
                     let stats = std::mem::take(&mut r.stats);
                     self.evaluated = None;
                     *r = Route {
@@ -191,6 +201,7 @@ impl Routes {
                         ..Default::default()
                     };
                 }
+                let r = &mut self.entries[id];
                 if cc {
                     r.path.pacer.get_or_insert_with(Default::default);
                 }
@@ -287,6 +298,17 @@ impl Session {
     /// Responders need to hear the first authenticated packet.
     pub fn handshake_rtt(&self) -> Option<Duration> {
         (!self.routes.handshake.is_zero()).then_some(self.routes.handshake)
+    }
+    /// Loss share and effective sample count on `path` in the comparison
+    /// interval for `other`. A new local socket or a peer address change
+    /// begins that interval again. It excludes capacity probe traffic.
+    pub fn path_loss_since(&self, path: u8, other: u8) -> Option<(f64, f64)> {
+        let routes = &self.routes.entries;
+        if path == other || !routes.get(other as usize)?.open {
+            return None;
+        }
+        let r = routes.get(path as usize)?;
+        r.open.then(|| r.path.rates.since(other as usize))
     }
     /// Snapshot for the embedding application's own diagnostics.
     pub fn paths(&self) -> impl Iterator<Item = PathMetrics> + '_ {
@@ -560,6 +582,27 @@ mod tests {
         r.path.rates.set(200, 50);
         r.watch.answered();
         assert!(routes.need(0, t) > 3);
+    }
+    #[test]
+    fn local_open_and_authenticated_move_start_distinct_comparisons() {
+        let mut routes = Routes::default();
+        let one = "127.0.0.1:4001".parse().unwrap();
+        let two = "127.0.0.1:4002".parse().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(one).unwrap();
+        routes.entries[0].path.rates.set(500, 128);
+        let all = routes.entries[0].path.rates.selection();
+        routes.add(&sock).unwrap();
+        assert_eq!(routes.entries[0].path.rates.since(1), (0., 0.));
+        assert_eq!(routes.entries[0].path.rates.since(2), all);
+        routes.learn(2, Some(one), 5).unwrap();
+        routes.entries[2].stats.packets = 1;
+        routes.entries[2].stats.highest = 5;
+        routes.learn(2, Some(two), 4).unwrap();
+        assert_eq!(routes.entries[0].path.rates.since(2), all);
+        routes.learn(2, Some(two), 6).unwrap();
+        assert_eq!(routes.entries[0].path.rates.since(2), (0., 0.));
+        assert_eq!(routes.entries[0].path.rates.selection(), all);
     }
     #[test]
     fn newer_counter_required_to_move_path() {

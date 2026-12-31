@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"strconv"
@@ -63,18 +64,31 @@ func main() {
 			}
 		}(s)
 	}
-	l.Carry(2)
-	l.OpenPath(1)
-	write(l.KeepaliveOn(1))
+	late := len(os.Args) > 2
+	if late {
+		l.WantReports(link.ReportEvery)
+		l.Carry(1)
+	} else {
+		l.Carry(2)
+		l.OpenPath(1)
+		write(l.KeepaliveOn(1))
+	}
 	const count = 1000
 	limits := []int{2, 1, 0}
-	var payload [1024]byte
+	total := count * len(limits)
+	if late {
+		total = 6000
+	}
+	payload := make([]byte, 1024)
+	if late {
+		payload = payload[:256]
+	}
 	var due time.Time
 	pending, n := false, 0
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
-	timeout := time.After(15 * time.Second)
-	for n < count*len(limits) {
+	timeout := time.After(30 * time.Second)
+	for n < total {
 		select {
 		case <-timeout:
 			panic("path limit timeout")
@@ -96,11 +110,26 @@ func main() {
 				n++
 			}
 		}
-		if n == count*len(limits) {
+		if n == total {
+			if late {
+				loss, n, interval, samples := l.LossHistory()
+				fmt.Printf("history %.6f %.3f %.6f %.3f\n", loss, n, interval, samples)
+			}
 			return
 		}
 		if !pending && !time.Now().Before(due) {
-			if n%count == 0 {
+			if late {
+				if n == 0 {
+					l.SayCarry(link.CarryFew | 2)
+				}
+				if n == count {
+					l.OpenPath(1)
+					write(l.KeepaliveOn(1))
+				}
+				if (n < count) == (os.Args[2] == "past") {
+					write(l.Keepalive())
+				}
+			} else if n%count == 0 {
 				l.SayCarry(link.CarryFew | limits[n/count])
 			}
 			for i := range payload {

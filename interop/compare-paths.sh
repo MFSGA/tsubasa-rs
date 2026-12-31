@@ -10,7 +10,7 @@ cat > "$work/link/selection_test.go" <<'GO'
 package link
 import ("testing"; "fmt"; "time")
 func TestRustSelection(t *testing.T) {
- for n:=0;n<512;n++ {
+ for n:=0;n<2048;n++ {
     var paths []candidate
     var active []uint8
     for i:=0;i<4;i++ {
@@ -20,6 +20,14 @@ func TestRustSelection(t *testing.T) {
             judged:k%3!=1,onTrust:k%11==3, filling:k%17==4,
             loss:float64(k*11%23)/100, n:[]float64{60,110,800,1600}[k%4],
             rtt:delay,most:delay+time.Duration(k%7)*2*time.Millisecond})
+        if n>=512 {
+            paths[i].paired=true
+            for j:=0;j<4;j++ {
+                u:=k+47*j+n/9
+                paths[i].since[j].loss=float64(u*17%33)/100
+                paths[i].since[j].n=[]float64{0,20,60,120,800,1550}[u%6]
+            }
+        }
         if n & (1<<i) != 0 || i==0 {active=append(active,uint8(i))}
     }
     for carry:=0;carry<=3;carry++ {
@@ -36,6 +44,6 @@ func TestRustSelection(t *testing.T) {
 GO
 (cd "$work" && go test -count=1 -run '^TestRustSelection$' -v ./link) | grep '^paths ' >"$work/go.out"
 cargo test --locked --lib routes::select::selection_trace -- --nocapture | grep '^paths ' >"$work/rust.out"
-test "$(wc -l <"$work/go.out")" -eq 2048
+test "$(wc -l <"$work/go.out")" -eq 8192
 diff -u "$work/go.out" "$work/rust.out"
-echo "Matched 2,048 path sets and steady path decisions"
+echo "Matched 8,192 path sets and steady path decisions"

@@ -18,6 +18,7 @@ func TestRouteLoss(t *testing.T){
     for n:=uint64(1);n<=768;n++ {
         now=now.Add(time.Duration(430+n*1163%41000)*time.Microsecond)
         if n%77==0 {now=now.Add(23*time.Second)}
+        if n%7==0{e.Mark(int(n*7%16))}
         num,extra:=1+n*7%31,uint64(0)
         if n%17==0 {num,extra=0,1}
         for i:=uint64(0);i<num;i++ {
@@ -32,11 +33,15 @@ func TestRouteLoss(t *testing.T){
         l,_:=e.Loss()
         loss,samples:=e.OwnLoss()
         fmt.Printf("route %d %.6f %.6f %.6f %.6f %.6f %d %d\n",n,l,e.LossSamples(),loss,samples,max(min(v.OwnLoss,1),0),v.Fated,v.Lost)
+        for id:=0;id<16;id++ {
+            part,weight:=e.LossSince(id)
+            fmt.Printf("since %d %d %.6f %.6f\n",n,id,part,weight)
+        }
     }
 }
 GO
-(cd "$work" && go test -count=1 -run '^TestRouteLoss$' -v ./internal/cc) | grep '^route ' >"$work/go.out"
-cargo test --locked --lib path::loss::loss_trace -- --nocapture | grep '^route ' >"$work/rust.out"
-test "$(wc -l <"$work/go.out")" -eq 768
+(cd "$work" && go test -count=1 -run '^TestRouteLoss$' -v ./internal/cc) | grep -E '^(route|since) ' >"$work/go.out"
+cargo test --locked --lib path::loss::loss_trace -- --nocapture | grep -E '^(route|since) ' >"$work/rust.out"
+test "$(wc -l <"$work/go.out")" -eq 13056
 diff -u "$work/go.out" "$work/rust.out"
-echo "Matched 768 aggregate and unforced loss estimates, decayed samples and FEC counters"
+echo "Matched 768 aggregate and unforced loss estimates, FEC counters and 12,288 comparison intervals"

@@ -1,6 +1,7 @@
 //! Separate route quality from loss under a sender's own capacity probe.
 //! Decay both populations on the report clock, including idle periods.
 use super::*;
+use crate::auth::PATHS;
 
 #[derive(Default, Clone, Copy)]
 struct Count {
@@ -23,16 +24,19 @@ impl Count {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(crate) struct Rates {
     last: Option<Instant>,
     all: Count,
     own: Count,
+    // No extra state on a single path. An unmarked interval equals
+    // the path's own history up to the first reset for that peer.
+    intervals: Option<Box<[Option<Count>; PATHS]>>,
     spells: Count,
     previous: Option<Instant>,
 }
 impl Rates {
-    pub fn spells(self) -> f64 {
+    pub fn spells(&self) -> f64 {
         self.spells.loss().min(0.8)
     }
     pub(super) fn spell(&mut self, now: Instant, sent: u64, lost: u64) {
@@ -43,17 +47,28 @@ impl Rates {
             self.spells.add(weight, sent as f64, (sent - lost) as f64);
         }
     }
-    pub fn loss(self) -> f64 {
+    pub fn loss(&self) -> f64 {
         self.all.loss()
     }
-    pub fn samples(self) -> f64 {
+    pub fn samples(&self) -> f64 {
         self.all.sent
     }
-    pub fn selection(self) -> (f64, f64) {
+    pub fn selection(&self) -> (f64, f64) {
         (self.own.loss(), self.own.sent)
     }
+    pub fn mark(&mut self, id: usize) {
+        self.intervals.get_or_insert_with(Default::default)[id] = Some(Count::default());
+    }
+    pub fn since(&self, id: usize) -> (f64, f64) {
+        let count = self
+            .intervals
+            .as_ref()
+            .and_then(|a| a[id])
+            .unwrap_or(self.own);
+        (count.loss(), count.sent)
+    }
     // Include a prior success and a prior loss until the link is known.
-    pub fn arrival_loss(self) -> f64 {
+    pub fn arrival_loss(&self) -> f64 {
         ((self.own.sent - self.own.received + 1.) / (self.own.sent + 2.)).clamp(0., 1.)
     }
     pub(super) fn update(&mut self, now: Instant, sent: u64, own: u64, received: u64) {
@@ -61,15 +76,22 @@ impl Rates {
             (-now.saturating_duration_since(t).as_secs_f64() / 15.).exp()
         });
         self.all.add(weight, sent as f64, received as f64);
-        self.own.add(
-            weight,
-            own as f64,
-            own as f64 * received as f64 / sent.max(1) as f64,
-        );
+        let share = own as f64 * received as f64 / sent.max(1) as f64;
+        self.own.add(weight, own as f64, share);
+        if let Some(intervals) = &mut self.intervals {
+            for count in intervals.iter_mut().flatten() {
+                count.add(weight, own as f64, share);
+            }
+        }
     }
     pub(super) fn late(&mut self, n: u64) {
         self.all.late(n);
         self.own.late(n);
+        if let Some(intervals) = &mut self.intervals {
+            for count in intervals.iter_mut().flatten() {
+                count.late(n);
+            }
+        }
     }
     #[cfg(test)]
     pub fn set(&mut self, sent: u64, lost: u64) {
@@ -89,6 +111,9 @@ fn loss_trace() {
         now += Duration::from_micros(430 + n * 1163 % 41000);
         if n % 77 == 0 {
             now += Duration::from_secs(23);
+        }
+        if n.is_multiple_of(7) {
+            p.rates.mark((n * 7 % 16) as usize);
         }
         let num = if n % 17 == 0 { 0 } else { 1 + n * 7 % 31 };
         let extra = if num == 0 { 1 } else { 0 };
@@ -121,6 +146,10 @@ fn loss_trace() {
             p.stream_loss.total,
             p.stream_loss.missing
         );
+        for id in 0..16 {
+            let (part, weight) = p.rates.since(id);
+            println!("since {n} {id} {part:.6} {weight:.6}");
+        }
     }
 }
 

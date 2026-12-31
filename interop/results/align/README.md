@@ -504,6 +504,24 @@ finding stalls and regressions. They do not characterize a physical link.
   completed. Late fast-path shares on reversal were only 6.2%, 26.9%,
   13.2% and 17.6% on uploads, versus 100%, 99.2%, 100% and 100% on
   replies. This test checks data and records which path carried it.
+- [Paired loss histories](paired/summary.csv) matched 8,192 Go path sets
+  and steady paths and 12,288 interval estimates. Using whole histories
+  in the 6,144 new comparisons changed 1,490 results. With the
+  [earlier selection policy](paired/before.csv), the two Rust senders
+  moved to path 1 even when the initial loss had stopped. In the
+  [24 final trials](paired/overlap.csv) all 144,000 exchanges passed.
+  When losses stopped before the join, median overall loss on path 0
+  remained 4.498%, 4.479%, 4.488% and 4.466% but paired loss was zero.
+  All 5,000 later uploads stayed on path 0. With ongoing loss the paired
+  estimates were 25.066%, 25.079%, 25.056% and 25.098%. All last 512
+  uploads moved to path 1. [36,000 more requests](paired/limits.csv) and
+  [16 reversals](paired/flip.csv) completed.
+  A Go client could not bind its reserved port in the first
+  [discovery run](paired/discovery-bind-incomplete.csv). The profile
+  fixture now reserves listener ports below this host's ephemeral range.
+  Repeated profiles and both regular discovery cases passed. The separate
+  [dense test](paired/dense.csv) took 16.424, 16.474 and 43.909 s and
+  Rust→Rust timed out after 90 s (3,980/8,752 search responses).
 
 ## Migration fixture
 
@@ -837,6 +855,22 @@ spacing is 2 ms. We check the final 256 packets of each stage, requiring
 at least 32 on each permitted path and zero on the excluded path. Time
 to the last minority-path reply in the capped stage is a measurement of
 data routing. It need not match the CARRY acknowledgement time.
+
+## Loss before and after a new path opens
+
+Run `./interop/build-limits.sh` and
+`python3 -B interop/limits.py out.csv 3 overlap`. A read-only accessor in
+the temporary Go build reports the primary path's whole loss estimate
+and the estimate since the secondary path opened. Each client permits
+one data path and requests two on return. It sends 6,000 distinct
+256-byte application requests at least 2 ms apart and adds a second
+socket after request 1,000. KEEP traffic provides loss samples. Drop
+every second upload below 128 bytes on path 0 while the completed count
+is 50–949 in the past-loss case or 1,050–5,949 in the recent-loss case.
+Count 256–399 byte packets as application packets to exclude padded
+probes. Verify every request and response, at least 800 alternate-path
+packets and at least 350 drops. Check the last 512 uploads against
+the expected path and require both sockets to carry replies.
 
 ## Opening a secondary path
 
