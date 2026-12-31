@@ -57,7 +57,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>, expected: usize) -
             Event::Data { id, mut bytes } => {
                 let f = flows.get_mut(&id).ok_or("unopened stream")?;
                 f.size += bytes.len();
-                if f.size > expected {
+                if f.size > if expected == 0 { SIZE } else { expected } {
                     return Err("too much data".into());
                 }
                 for v in &mut bytes {
@@ -67,7 +67,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>, expected: usize) -
             }
             Event::Finished { id } => {
                 let f = flows.get_mut(&id).ok_or("unexpected fin")?;
-                if f.size != expected {
+                if f.size != expected && !(expected == 0 && [SIZE, 16384].contains(&f.size)) {
                     return Err("early fin".into());
                 }
                 f.fin = true;
@@ -173,7 +173,15 @@ fn server(addr: SocketAddr, expected: usize) -> R<()> {
     Err("server deadline".into())
 }
 
-fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
+fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
+    let two_paths = mode == Some("lanes");
+    let rpc = mode == Some("rpc");
+    let moving = !rpc && !two_paths;
+    let count = if rpc { 4 } else { N };
+    let mut sent_at = None;
+    let mut resume = Instant::now();
+    let mut times = Vec::new();
+    let mut overlap = 0;
     let (first, mut link) = dial(addr)?;
     let mut sockets = Vec::new();
     if two_paths {
@@ -193,7 +201,7 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
         .map(|j| (0..SIZE).map(|n| byte(j, n)).collect())
         .collect();
     let start = Instant::now();
-    let ids = (0..N)
+    let mut ids = (0..count)
         .map(|_| active.connection().open("echo.test:7"))
         .collect::<R<Vec<_>>>()?;
     let mut at = Vec::new();
@@ -239,7 +247,7 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
                         longest_gap = longest_gap.max(now.duration_since(prev));
                     }
                     let end = reads[j] + bytes.len();
-                    if end > SIZE
+                    if end > if j == count { 16384 } else { SIZE }
                         || !bytes
                             .iter()
                             .zip(&data[j][reads[j]..end])
@@ -248,10 +256,18 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
                         return Err(format!("corrupt stream {id} at {}", reads[j]).into());
                     }
                     reads[j] = end;
+                    if j == count && end == writes[j] {
+                        times.push(
+                            now.duration_since(sent_at.take().ok_or("unsolicited reply")?)
+                                .as_micros(),
+                        );
+                        overlap += usize::from(reads[..count].iter().sum::<usize>() < count * SIZE);
+                        resume = now + Duration::from_millis(6);
+                    }
                 }
                 Event::Finished { id } => {
                     let j = ids.iter().position(|&v| id == v).ok_or("unknown fin")?;
-                    if reads[j] != SIZE || finished[j] {
+                    if reads[j] != if j == count { 16384 } else { SIZE } || finished[j] {
                         return Err("unexpected fin".into());
                     }
                     finished[j] = true;
@@ -260,10 +276,10 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
             }
         }
         let got = reads.iter().sum::<usize>();
-        if !two_paths
-            && at.len() < 2
-            && switch.is_none()
-            && got >= [TOTAL / 4, TOTAL * 2 / 3][at.len()]
+        if rpc && ids.len() == count && got >= 64 << 10 {
+            ids.push(c.open("echo.test:7")?);
+        }
+        if moving && at.len() < 2 && switch.is_none() && got >= [TOTAL / 4, TOTAL * 2 / 3][at.len()]
         {
             at.push(got);
             switch = Some(thread::spawn(move || dial(addr)));
@@ -271,12 +287,26 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
         // Keep application data for each replacement even if the
         // handshake worker is delayed while the old socket keeps sending.
         let committed = at.len() - usize::from(switch.is_some());
-        let limit = if two_paths {
+        let limit = if !moving {
             SIZE
         } else {
             [288 << 10, 480 << 10, SIZE][committed]
         };
         for (j, &id) in ids.iter().enumerate() {
+            if j == count {
+                if sent_at.is_none() && times.len() < 16 && Instant::now() >= resume {
+                    sent_at = Some(Instant::now());
+                    let end = writes[j] + 1024;
+                    if c.write(id, &data[j][writes[j]..end])? != 1024 {
+                        return Err("short RPC write".into());
+                    }
+                    writes[j] = end;
+                    if end == 16384 {
+                        c.finish(id)?;
+                    }
+                }
+                continue;
+            }
             let end = limit.min(reads[j] + (128 << 10));
             if writes[j] < end {
                 let n = c.write(id, &data[j][writes[j]..end])?;
@@ -287,9 +317,22 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
             }
         }
         work |= active.flush(&sockets.last().unwrap().1, addr)? != 0;
-        if finished.iter().all(|v| *v) && (two_paths || switch.is_none() && at.len() == 2) {
+        if finished[..count + usize::from(rpc)].iter().all(|v| *v)
+            && (!moving || switch.is_none() && at.len() == 2)
+        {
             let elapsed = start.elapsed().as_micros();
             let stats = active.connection().coding_stats();
+            if rpc {
+                print!("rpc {got} {elapsed} {overlap}");
+                for ms in times {
+                    print!(" {ms}");
+                }
+                println!(
+                    " {} {} {} {}",
+                    stats.sources, stats.groups, stats.repairs, stats.interactive_sources
+                );
+                return Ok(());
+            }
             if two_paths {
                 print!("lanes {N} {got} ");
             } else {
@@ -310,7 +353,13 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
             return Ok(());
         }
         if !work {
-            idle(sockets.iter().map(|entry| &entry.1), active.next_send())?;
+            let timer = active.next_send();
+            let wake = if rpc && ids.len() > count && sent_at.is_none() && times.len() < 16 {
+                Some(timer.map_or(resume, |t| t.min(resume)))
+            } else {
+                timer
+            };
+            idle(sockets.iter().map(|entry| &entry.1), wake)?;
         }
     }
     Err(format!("deadline received {reads:?} written {writes:?}").into())
@@ -424,14 +473,14 @@ fn main() -> R<()> {
         "client" => match args.next().as_deref() {
             Some("bursts") => bursts::<32768>(addr, false),
             Some("quick") => bursts::<1024>(addr, true),
-            mode => client(addr, mode == Some("lanes")),
+            mode => client(addr, mode),
         },
         "server" => server(
             addr,
-            if args.next().as_deref() == Some("quick") {
-                16 * 1024
-            } else {
-                SIZE
+            match args.next().as_deref() {
+                Some("quick") => 16 * 1024,
+                Some("rpc") => 0,
+                _ => SIZE,
             },
         ),
         _ => Err("role".into()),

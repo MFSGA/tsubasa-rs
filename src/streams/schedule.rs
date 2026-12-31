@@ -252,6 +252,46 @@ impl Feedback {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum Class {
+    #[default]
+    Bulk,
+    Sooner,
+    Interactive,
+}
+#[derive(Default, Clone, Copy)]
+pub(super) struct Packing {
+    pub class: Class,
+    pub last: bool,
+    pub trip: Duration,
+}
+
+impl super::Stream {
+    fn class(&self, busiest: u64, worth: u64) -> Class {
+        if self.lately.saturating_mul(2) >= busiest {
+            Class::Bulk
+        } else if self.answered < worth {
+            Class::Interactive
+        } else {
+            Class::Sooner
+        }
+    }
+    pub(super) fn age(&mut self, trips: u32, worth: u64) {
+        self.lately >>= trips;
+        self.answered = self
+            .answered
+            .saturating_sub(worth.saturating_mul(u64::from(trips)) / 16);
+    }
+}
+impl Connection {
+    pub(super) fn worth(&self) -> u64 {
+        if self.encoder.policy.compact {
+            self.active_bdp.max(self.encoder.policy.bdp) as u64
+        } else {
+            0
+        }
+    }
+}
 impl Connection {
     /// A pacing wait ends only when a numbered packet leaves. An ACK
     /// alone, a closed congestion window or idle time cannot start one.
@@ -283,6 +323,7 @@ impl Connection {
     /// work. Call poll_transmit again after each delivery report.
     pub fn set_send_budget(&mut self, b: SendBudget) -> R<()> {
         self.install_budget(b)?;
+        self.active_bdp = 0;
         // A caller resuming manual packet production has no way to
         // deliver further tunnel counters. Return to packet acknowledgements.
         if self.clock.ticks[self.clock.lane].tunnel.is_some() {
@@ -384,15 +425,30 @@ impl Connection {
     }
     // Only the last frame can omit its data length and include the
     // membership in a fixed three-byte trailer.
-    pub(super) fn take_frames(&mut self, packet: &mut Vec<u8>, room: usize) -> Option<bool> {
+    pub(super) fn take_frames(&mut self, packet: &mut Vec<u8>, room: usize) -> Option<Packing> {
         let begin = packet.len();
         let mut last = false;
+        let mut class = None;
+        let busiest = self.streams.values().map(|s| s.lately).max().unwrap_or(0);
+        let worth = self.worth();
         for _ in 0..64 {
             let Some(index) = self.choose() else { break };
             let id = self.scheduled[index];
             let available = room.saturating_sub(packet.len());
             let next = self.pending.get_mut(&id)?.front_mut()?;
             let old = next.len();
+            // Control frames can ride with either class. Once stream
+            // content starts, keep the two recovery deadlines separate.
+            let kind = if matches!(next.tag(), 1 | 5) {
+                self.streams.get(&id).map(|s| s.class(busiest, worth))
+            } else {
+                None
+            };
+            if let (Some(a), Some(b)) = (class, kind)
+                && (a == Class::Interactive) != (b == Class::Interactive)
+            {
+                break;
+            }
             let consumed = match next {
                 Pending::Datagram(..) => break,
                 Pending::Frame(f) => {
@@ -419,7 +475,11 @@ impl Connection {
                     };
                     let n = take.min(data.len());
                     let finish = *fin && n == data.len();
+                    let at = packet.len();
                     wire::stream_header(packet, id, *offset, n, finish, last);
+                    if last && kind == Some(Class::Interactive) {
+                        packet[at] |= 2;
+                    }
                     let (a, b) = data.as_slices();
                     packet.extend_from_slice(&a[..a.len().min(n)]);
                     if n > a.len() {
@@ -435,16 +495,26 @@ impl Connection {
                     *offset += n as u64;
                     if let Some(s) = self.streams.get_mut(&id) {
                         s.lately = s.lately.saturating_add(n as u64);
+                        s.answered = s.answered.saturating_add(n as u64);
                     }
                     n + usize::from(finish)
                 }
             };
+            if let Some(k) = kind
+                && (class.is_none() || k != Class::Bulk)
+            {
+                class = Some(k);
+            }
             self.debit(id, index, consumed, consumed == old);
             if last || self.clock.budget.is_none() {
                 break;
             }
         }
-        (packet.len() > begin).then_some(last)
+        (packet.len() > begin).then(|| Packing {
+            last,
+            class: class.unwrap_or_default(),
+            trip: self.trip(),
+        })
     }
     // Keep the age limit across streams, even behind a pending OPEN.
     pub(super) fn drop_oldest(&mut self) {

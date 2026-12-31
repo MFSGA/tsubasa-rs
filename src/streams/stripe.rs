@@ -1,6 +1,8 @@
 //! Go stripe members are coded as whole packets or two length-prefixed halves.
 //! Solve only for unknown symbols so long stripes with a few gaps are cheap.
 pub(super) mod brief;
+#[cfg(test)]
+mod interactive;
 use super::*;
 use crate::fec::{add_scaled, mixed_seed, recover_stripe, symbol, unpack_symbol};
 
@@ -95,6 +97,7 @@ impl Stripe {
 }
 
 use super::policy::{Demand, Policy};
+use super::schedule::{Class, Packing};
 use super::wire::{Held, Tally};
 
 const QUIET: Duration = Duration::from_millis(2);
@@ -102,6 +105,8 @@ const QUIET: Duration = Duration::from_millis(2);
 #[derive(Default)]
 struct Block {
     brief: Option<brief::Brief>,
+    interactive: bool,
+    sooner: bool,
     lane: usize,
     policy: Policy,
     members: Vec<(u64, Vec<u8>)>,
@@ -120,6 +125,12 @@ struct Block {
 const REPAIR_ROOM: usize = 42;
 
 impl Block {
+    fn critical(&self) -> bool {
+        self.brief.as_ref().map_or(
+            self.interactive || self.size <= 512 || self.sooner && self.members.len() <= 4,
+            |d| !d.crowded,
+        )
+    }
     fn whole_size(&self, pn: u64, compact: bool, head: usize) -> usize {
         let first = self.members[0].0;
         let header = if compact && pn - first < 1 << 24 && self.sent < 1 << 16 {
@@ -148,7 +159,8 @@ impl Block {
             return;
         }
         let next = self.members.last().unwrap().0 + 1;
-        self.cut = if policy.whole(mtu)
+        self.cut = if !self.interactive
+            && policy.whole(mtu)
             && self.longest > mtu / 2
             && self.whole_size(
                 next,
@@ -162,6 +174,10 @@ impl Block {
         };
         if ahead {
             let small = self.size <= 512;
+            let policy = Policy {
+                limited: policy.limited || self.sooner,
+                ..policy
+            };
             self.due = policy.budget(&Demand {
                 k: self.members.len(),
                 cut: self.cut,
@@ -169,7 +185,7 @@ impl Block {
                 need: 0,
                 tail,
                 small,
-                critical: tail && small,
+                critical: tail && self.critical(),
             });
         }
     }
@@ -181,7 +197,7 @@ impl Block {
         let seed = crate::fec::seed(0, self.sent);
         let width = self.longest.div_ceil(self.cut) + 2;
         let mut f = wire::SymbolHeader {
-            brief: self.brief.is_some(),
+            brief: self.brief.is_some() || self.interactive,
             first,
             span: last - first,
             k,
@@ -211,6 +227,8 @@ impl Block {
 #[derive(Default)]
 pub(super) struct Encoder {
     schedule: brief::Schedule,
+    // Reliable replies have an early FEC deadline and no abandonment timer.
+    interactive: Option<(u64, Instant, Instant)>,
     briefs: usize,
     again: f64,
     pub policy: Policy,
@@ -232,6 +250,7 @@ impl Encoder {
     }
     pub fn shrink(&mut self, mtu: usize) {
         self.shrink_brief(mtu);
+        self.close_interactive(mtu, true);
         for lane in 0..self.open.len() {
             self.close(lane, mtu, false, true);
         }
@@ -271,8 +290,21 @@ impl Encoder {
             .iter()
             .flatten()
             .map(|v| v.1)
+            .chain(self.interactive.map(|(_, _, due)| due))
             .chain(self.brief_deadline())
             .min()
+    }
+    fn close_interactive(&mut self, mtu: usize, ahead: bool) {
+        if let Some((first, _, _)) = self.interactive.take() {
+            let b = self.blocks.get_mut(&first).unwrap();
+            b.close(b.policy, mtu, true, ahead);
+            self.stats.groups += 1;
+            self.stats.interactive_groups += 1;
+            self.stats.largest_group = self.stats.largest_group.max(b.members.len());
+            if b.received == b.members.len() {
+                self.blocks.remove(&first);
+            }
+        }
     }
     fn close(&mut self, lane: usize, mtu: usize, tail: bool, ahead: bool) {
         if let Some((first, _)) = self.open[lane].take() {
@@ -293,16 +325,23 @@ impl Encoder {
     }
     pub fn probe(&mut self, mtu: usize) {
         self.close_brief(mtu, false);
+        self.close_interactive(mtu, false);
         for lane in 0..self.open.len() {
             self.close(lane, mtu, false, false);
         }
         if let Some(b) = self.blocks.values_mut().next() {
-            let critical = b.brief.as_ref().map_or(b.size <= 512, |d| !d.crowded);
+            let critical = b.critical();
             b.due = b.due.max(b.policy.probes(b.cut, critical));
         }
     }
     pub fn expire(&mut self, pn: u64, now: Instant, mtu: usize) {
         self.expire_brief(pn, now, mtu);
+        if self
+            .interactive
+            .is_some_and(|(first, _, due)| now >= due || pn - first >= 1024)
+        {
+            self.close_interactive(mtu, true);
+        }
         for lane in 0..self.open.len() {
             if self.open[lane].is_some_and(|(first, at)| at <= now || pn - first >= 1024) {
                 self.close(lane, mtu, true, true);
@@ -311,14 +350,12 @@ impl Encoder {
     }
     pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize, head: usize) -> Option<Vec<u8>> {
         self.expire(pn, now, mtu);
-        let b = if self.briefs > 0 {
-            self.blocks
-                .values_mut()
-                .filter(|b| b.due > 0)
-                .min_by_key(|b| b.brief.is_none())?
-        } else {
-            self.blocks.values_mut().find(|b| b.due > 0)?
-        };
+        let b = self
+            .blocks
+            .values_mut()
+            .filter(|b| b.due > 0)
+            .min_by_key(|b| (b.brief.is_none(), !b.sooner && b.size > 512))?;
+        self.stats.interactive_repairs += u64::from(b.interactive);
         // The watermark can be in an older stripe than the one we
         // repair. Its larger varint also consumes packet space.
         let whole = b.whole_size(pn, self.policy.compact, head);
@@ -347,24 +384,45 @@ impl Encoder {
         now: Instant,
         mtu: usize,
         boundary: bool,
-        last: bool,
+        packed: Packing,
     ) {
-        let slot = self.open[self.lane].get_or_insert((pn, now + QUIET));
-        slot.1 = now + QUIET;
-        let first = slot.0;
+        let last = packed.last;
+        let interactive = packed.class == Class::Interactive;
+        let first = if interactive {
+            self.close_brief(mtu, true);
+            if let Some((start, _, _)) = self.interactive
+                && self.blocks[&start].lane != self.lane
+            {
+                self.close_interactive(mtu, true);
+            }
+            let slot = self.interactive.get_or_insert((pn, now, now));
+            slot.2 = (slot.1 + packed.trip / 8).min(now + QUIET);
+            slot.0
+        } else {
+            let slot = self.open[self.lane].get_or_insert((pn, now + QUIET));
+            slot.1 = now + QUIET;
+            slot.0
+        };
         let b = self.blocks.entry(first).or_default();
         let burst = b.policy.burst_loss;
         b.policy = self.policy;
         b.policy.burst_loss = b.policy.burst_loss.or(burst);
         b.lane = self.lane;
-        wire::membership(packet, b.members.len(), pn - first, last);
+        b.interactive = interactive;
+        b.sooner |= packed.class != Class::Bulk;
+        self.stats.interactive_sources += u64::from(interactive);
+        wire::membership(packet, b.members.len(), pn - first, last, interactive);
         self.stats.compact_sources += u64::from(last);
         b.longest = b.longest.max(packet.len());
         b.size += packet.len();
         b.members.push((pn, packet.clone()));
         self.stats.sources += 1;
         if boundary || b.members.len() >= self.policy.group() || pn + 1 - first >= 1024 {
-            self.close(self.lane, mtu, boundary, true);
+            if interactive {
+                self.close_interactive(mtu, true);
+            } else {
+                self.close(self.lane, mtu, boundary, true);
+            }
         }
     }
 
@@ -386,6 +444,14 @@ impl Encoder {
         sent.retain(|&pn, _| pn >= t.next);
         let named = t.stripes.keys().next_back().copied().unwrap_or(0);
         if t.high >= t.next + 3 && sent.contains_key(&t.next) {
+            if let Some((first, _, _)) = self.interactive {
+                let b = &self.blocks[&first];
+                if t.next < limit(b.lane)
+                    && b.members.binary_search_by_key(&t.next, |m| m.0).is_ok()
+                {
+                    self.close_interactive(mtu, false);
+                }
+            }
             for lane in 0..self.open.len() {
                 if let Some((first, _)) = self.open[lane]
                     && t.next < limit(lane)
@@ -451,7 +517,7 @@ impl Encoder {
                     need,
                     tail: false,
                     small,
-                    critical: b.brief.as_ref().map_or(small, |d| !d.crowded),
+                    critical: b.critical(),
                 };
                 let requested = if b.brief.is_some() {
                     b.policy.brief_retry(&work, self.again)
@@ -483,7 +549,7 @@ mod tests {
         e.policy.passed = 1426;
         e.policy.loss.remember(0.03);
         let now = Instant::now();
-        e.member(126, &mut vec![0; 1409], now, 1426, true, false);
+        e.member(126, &mut vec![0; 1409], now, 1426, true, Packing::default());
         assert_eq!(e.blocks[&126].cut, 1);
         e.probe(1426);
         let mut p = Vec::new();
@@ -503,7 +569,7 @@ mod tests {
             e.policy.passed = 1400;
             let now = Instant::now();
             let mut source = vec![1; 1234];
-            e.member(1, &mut source, now, 1400, true, false);
+            e.member(1, &mut source, now, 1400, true, Packing::default());
             e.probe(1400);
             let mut old = vec![2, 1];
             old.extend(e.parity(2, now, 1400, 2).unwrap());
@@ -553,7 +619,7 @@ mod tests {
                 let mut p = vec![];
                 numbers(&mut p, &[n, n - 1]);
                 p.resize(640 + n as usize % 7, n as u8);
-                e.member(n, &mut p, now, 1200, false, false);
+                e.member(n, &mut p, now, 1200, false, Packing::default());
                 if n <= 65 {
                     lost.push(p);
                 } else {
@@ -594,7 +660,7 @@ fn interleaved_gaps_settle_on_their_own_path() {
         encoder.lane = (pn as usize - 1) % 2;
         let mut packet = Vec::new();
         numbers(&mut packet, &[pn, pn - 1, 6]);
-        encoder.member(pn, &mut packet, now, 1100, pn >= 7, false);
+        encoder.member(pn, &mut packet, now, 1100, pn >= 7, Packing::default());
         flight.insert(
             pn,
             Sent {
@@ -647,7 +713,8 @@ fn stalled_gap_can_still_emit_repairs_past_queue_limit() {
     let mut c = Connection::new(5, true);
     let now = Instant::now();
     let mut member = vec![1, 0, 6];
-    c.encoder.member(1, &mut member, now, c.mtu, true, false);
+    c.encoder
+        .member(1, &mut member, now, c.mtu, true, Packing::default());
     c.encoder.probe(c.mtu);
     c.pn = MAX_PACKETS as u64;
     let data = c.poll_transmit(now).unwrap();
@@ -668,7 +735,8 @@ fn lost_repair_before_lost_member_keeps_the_received_prefix() {
     for pn in [1, 3, 4] {
         let mut bytes = vec![];
         numbers(&mut bytes, &[pn, pn - 1, 6]);
-        a.encoder.member(pn, &mut bytes, now, a.mtu, pn == 4, false);
+        a.encoder
+            .member(pn, &mut bytes, now, a.mtu, pn == 4, Packing::default());
         a.sent.insert(
             pn,
             Sent {

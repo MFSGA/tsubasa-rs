@@ -45,6 +45,7 @@ struct Stream {
     opened: bool,
     sending: u64,
     lately: u64,
+    answered: u64,
     waiting_bytes: usize,
     finished: bool,
     offset: u64,
@@ -61,6 +62,7 @@ impl Stream {
             opened,
             sending: 0,
             lately: 0,
+            answered: 0,
             waiting_bytes: 0,
             finished: false,
             offset: 0,
@@ -98,6 +100,10 @@ pub struct CodingStats {
     pub largest_group: usize,
     pub repairs: u64,
     pub whole_repairs: u64,
+    /// Reliable replies protected separately during bulk transfers.
+    pub interactive_sources: u64,
+    pub interactive_groups: u64,
+    pub interactive_repairs: u64,
     pub compact_sources: u64,
     pub compact_repairs: u64,
     /// Closed stripes whose repairs switched to halves after a size change or timeout.
@@ -176,6 +182,7 @@ pub struct Connection {
     arrivals: arrival::Arrivals,
     clock: schedule::Clock,
     picker: lane::Picker,
+    active_bdp: usize,
     requested_every: u64,
     desired_every: u64,
     announce: bool,
@@ -218,6 +225,7 @@ impl Connection {
             feedback: Default::default(),
             arrivals: Default::default(),
             clock: Default::default(),
+            active_bdp: 0,
             picker: Default::default(),
             requested_every: 0,
             desired_every: 8,
@@ -263,6 +271,7 @@ impl Connection {
         Ok(())
     }
     pub(crate) fn moved(&mut self, now: Instant) {
+        self.active_bdp = 0;
         self.moved = true;
         self.requested_delay = 0;
         self.requested_every = 0;
@@ -327,6 +336,7 @@ impl Connection {
         if mss == 0 || !(0.0..=1.0).contains(&loss) {
             return Err("invalid path estimate".into());
         }
+        self.active_bdp = 0;
         self.encoder.policy.bdp = bdp_bytes;
         self.encoder.policy.mss = mss;
         self.encoder.policy.loss.remember(loss);
@@ -607,6 +617,9 @@ impl Connection {
         }
         if fin {
             s.end = Some(end);
+        }
+        if !data.is_empty() {
+            s.answered = 0;
         }
         if !data.is_empty() && end > s.offset {
             if off < s.offset {
@@ -894,8 +907,9 @@ impl Connection {
         }
         let trips = self.clock.trips(now);
         if trips > 0 {
+            let worth = self.worth();
             for stream in self.streams.values_mut() {
-                stream.lately >>= trips;
+                stream.age(trips, worth);
             }
         }
         // Unnumbered reports precede the reliable region. Budget them
@@ -1077,7 +1091,7 @@ impl Connection {
                 ],
             );
         }
-        let last = self.take_frames(&mut p, room.saturating_sub(reserve))?;
+        let packed = self.take_frames(&mut p, room.saturating_sub(reserve))?;
         if request {
             self.request_seq += 1;
             self.requested_delay = self.desired_delay;
@@ -1091,7 +1105,7 @@ impl Connection {
             .is_some_and(|next| next.tag() == 10);
         self.encoder.policy.burst_loss = self.clock.ticks[self.clock.lane].bursts.worst();
         self.encoder
-            .member(pn, &mut p, now, self.mtu, boundary, last);
+            .member(pn, &mut p, now, self.mtu, boundary, packed);
         debug_assert!(p.len() <= self.mtu);
         self.sent.insert(
             self.pn,

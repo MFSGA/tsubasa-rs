@@ -90,6 +90,7 @@ impl Encoder {
         mtu: usize,
         rtt: Duration,
     ) {
+        self.close_interactive(mtu, true);
         if let Some((first, _)) = self.schedule.open
             && self.blocks[&first].lane != self.lane
         {

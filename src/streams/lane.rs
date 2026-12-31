@@ -355,6 +355,7 @@ impl Connection {
         count: usize,
         now: Instant,
     ) -> [Option<usize>; crate::auth::PATHS] {
+        self.active_bdp = views.iter().map(|v| v.policy.bdp).max().unwrap_or(0);
         self.picker.spread = if count == 0 {
             views.len()
         } else {

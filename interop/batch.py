@@ -180,6 +180,23 @@ def summarize(root):
                 check(r["echo_bytes"] == "16384" and r["case"] == "pause"
                       and int(r["lost_down"]) > 0 and float(r["max_ms"]) >= 120, r)
             row.append(median(float(r["max_ms"]) for r in group))
+    if (root / "rpc.csv").exists():
+        with (root / "rpc.csv").open() as f:
+            data = list(csv.DictReader(f))
+        check(len(data) == 24, "incomplete concurrent short requests")
+        for row in rows:
+            for case in ("clean", "loss"):
+                group = [r for r in data if [r["client"], r["server"]] == row[:2] and r["case"] == case]
+                check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
+                for r in group:
+                    check(r["echo_bytes"] == "2113536" and 8 <= int(r["overlap"]) <= 16, r)
+                    check(all((int(r[k]) > 0) == (case == "loss") for k in ("lost_up", "lost_down")), r)
+                    times = [float(r[f"request_{i}_ms"]) for i in range(1, 17)]
+                    check(min(times) > 0 and abs(median(times) - float(r["p50_ms"])) < .0001
+                          and max(times) == float(r["max_ms"]), r)
+                    if row[0] == "Rust":
+                        check(0 < int(r["rust_beside"]) < int(r["rust_sources"]), r)
+                row.extend(median(float(r[k]) for r in group) for k in ("p50_ms", "max_ms", "mbps"))
     if (root / "discovery.csv").exists():
         with (root / "discovery.csv").open() as f:
             discovery = list(csv.DictReader(f))
@@ -233,6 +250,8 @@ def summarize(root):
             columns += " quick_p50_ms quick_max_ms quick_loss_p50_ms quick_loss_max_ms"
         if (root / "pause.csv").exists():
             columns += " pause_max_ms"
+        if (root / "rpc.csv").exists():
+            columns += " rpc_p50_ms rpc_max_ms rpc_mbps rpc_loss_p50_ms rpc_loss_max_ms rpc_loss_mbps"
         if (root / "discovery.csv").exists():
             columns += " band_s combined_s"
         if (root / "dense.csv").exists():

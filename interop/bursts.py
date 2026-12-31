@@ -16,13 +16,13 @@ COLUMNS = ("client server run case echo_bytes p50_ms max_ms up_packets down_pack
                f"request_{i}_ms" for i in range(1, 17)]
 
 
-def trial(client, server, case, run, paired=False):
+def trial(client, server, case, run, paired=False, rpc=False):
     if HOST != "127.0.0.1" or case not in ("clean", "loss", "pause"):
         raise ValueError("local fixture")
     with ExitStack() as stack:
         def launch(lang, role, addr):
             exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
-            p = subprocess.Popen([exe, role, addr, "quick" if paired else "bursts"], stdout=subprocess.PIPE, text=True)
+            p = subprocess.Popen([exe, role, addr, "rpc" if rpc else "quick" if paired else "bursts"], stdout=subprocess.PIPE, text=True)
             stack.callback(stop, p)
             return p
 
@@ -36,7 +36,7 @@ def trial(client, server, case, run, paired=False):
         ports = {}
         records = [[0, 0], [0, 0]]
         drops = (4, 7, 13) if paired else (120, 121, 250)
-        size = 16384 if paired else 524288
+        size = (4 * 524288 + 16384) if rpc else 16384 if paired else 524288
         queue = []
         counts, lost, big = [0, 0], [0, 0], [0, 0]
         free = [0., 0.]
@@ -86,7 +86,7 @@ def trial(client, server, case, run, paired=False):
                 big[down] += 1
                 if paired:
                     records[down][path] += 1
-                if case == "loss" and big[down] in drops:
+                if case == "loss" and (big[down] % 97 == 0 if rpc else big[down] in drops):
                     lost[down] += 1
                     continue
                 if case == "pause" and down and big[down] == 4:
@@ -94,9 +94,24 @@ def trial(client, server, case, run, paired=False):
             if resume is not None and time.monotonic() < resume:
                 lost[down] += 1
                 continue
-            free[down] = max(free[down], time.monotonic()) + len(data) / 10_000_000
+            free[down] = max(free[down], time.monotonic()) + len(data) / (2_500_000 if rpc else 10_000_000)
             heapq.heappush(queue, (free[down] + .004, sum(counts), tx, data, dst))
         line = c.stdout.read().split()
+        if rpc:
+            expected = [n // 97 for n in big] if case == "loss" else [0, 0]
+            if (s.poll() is not None or c.returncode or line[:2] != ["rpc", str(size)]
+                    or not sid or lost != expected or min(big) < 1200
+                    or len(line) != (24 if client == "Rust" else 20)):
+                raise RuntimeError((client, server, case, counts, lost, line, c.returncode, s.poll()))
+            us, overlap = map(int, line[2:4])
+            times = [int(v) / 1000 for v in line[4:20]]
+            if min(times) <= 0 or not 8 <= overlap <= 16:
+                raise ValueError(("insufficient overlap", line))
+            stats = line[20:] if client == "Rust" else [""] * 4
+            row = [client, server, run, case, size, round(median(times), 4), max(times),
+                   *counts, *lost, us, round(size * 8 / us, 3), overlap, *stats, *times]
+            print(*row, flush=True)
+            return row
         if case == "pause":
             losses_ok = resume is not None and time.monotonic() >= resume and lost[1] > 0
         else:
@@ -124,9 +139,13 @@ if __name__ == "__main__":
     paired = mode in ("quick", "pause")
     with open(sys.argv[1], "w") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow(COLUMNS + ("up0 up1 down0 down1 rust_copies".split() if paired else []))
+        if mode == "rpc":
+            w.writerow(COLUMNS[:11] + ("elapsed_us mbps overlap rust_sources rust_groups "
+                                     "rust_repairs rust_beside").split() + COLUMNS[14:])
+        else:
+            w.writerow(COLUMNS + ("up0 up1 down0 down1 rust_copies".split() if paired else []))
         for i in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for kind in (("pause",) if mode == "pause" else ("clean", "loss")):
                 for pair in PAIRS:
-                    w.writerow(trial(*pair, kind, i + 1, paired))
+                    w.writerow(trial(*pair, kind, i + 1, paired, mode == "rpc"))
                     f.flush()

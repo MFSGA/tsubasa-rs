@@ -40,8 +40,8 @@ func main() {
 	if len(os.Args) > 3 && (os.Args[3] == "lanes" || os.Args[3] == "quick") {
 		cfg.Paths = 2
 	}
-	if len(os.Args) > 3 && (os.Args[3] == "migrate" || os.Args[3] == "bursts" || cfg.Paths == 2) {
-		runMigration(ctx, server, sock, addr, cfg, os.Args[3] == "bursts" || os.Args[3] == "quick")
+	if len(os.Args) > 3 && (os.Args[3] == "rpc" || os.Args[3] == "migrate" || os.Args[3] == "bursts" || cfg.Paths == 2) {
+		runMigration(ctx, server, sock, addr, cfg, os.Args[3])
 		return
 	}
 	udp := len(os.Args) > 3

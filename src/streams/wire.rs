@@ -88,13 +88,22 @@ pub(super) fn stream_header(
     }
 }
 
-pub(super) fn membership(out: &mut Vec<u8>, index: usize, back: u64, last: bool) {
+pub(super) fn membership(
+    out: &mut Vec<u8>,
+    index: usize,
+    back: u64,
+    last: bool,
+    short_lived: bool,
+) {
     debug_assert!(index < 256 && back < 1024);
     if last {
         out.push(index as u8);
         out.extend((back as u16).to_be_bytes());
     } else {
-        numbers(out, &[11, index as u64, back]);
+        numbers(
+            out,
+            &[if short_lived { 16 } else { 11 }, index as u64, back],
+        );
     }
 }
 
@@ -164,7 +173,7 @@ fn compact_trace() {
                         let back = (i * 4 + 3) as u64;
                         stream_header(&mut out, id, off, data.len(), fin, short);
                         out.extend(data);
-                        membership(&mut out, i, back, short);
+                        membership(&mut out, i, back, short, false);
                         show("member", &out);
                         let mut p = vec![];
                         numbers(&mut p, &[1024, back]);

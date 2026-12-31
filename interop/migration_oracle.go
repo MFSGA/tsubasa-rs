@@ -34,7 +34,7 @@ func duplex(c net.Conn, expected int) {
 			check(e)
 		}
 		if err != nil {
-			if err != io.EOF || total != expected {
+			if err != io.EOF || total != expected && !(expected == 0 && (total == perFlow || total == 16*1024)) {
 				panic(fmt.Sprint("unexpected stream close ", total, " ", err))
 			}
 			return
@@ -42,7 +42,9 @@ func duplex(c net.Conn, expected int) {
 	}
 }
 
-func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net.UDPAddr, cfg relay.Config, bursts bool) {
+func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net.UDPAddr, cfg relay.Config, mode string) {
+	bursts := mode == "quick" || mode == "bursts"
+	concurrent := mode == "rpc"
 	if server {
 		local, e := net.Listen("tcp4", "127.0.0.1:0")
 		check(e)
@@ -54,6 +56,9 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 					return
 				}
 				expected := perFlow
+				if concurrent {
+					expected = 0
+				}
 				if bursts && cfg.Paths == 2 {
 					expected = 16 * 1024
 				}
@@ -70,7 +75,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		return
 	}
 	var c *relay.Client
-	if cfg.Paths == 2 || bursts {
+	if cfg.Paths == 2 || bursts || concurrent {
 		c = relay.NewClient(sock, addr, cfg, 0)
 	} else {
 		c = relay.NewMultiClient(sock, []*net.UDPAddr{addr, addr, addr}, cfg, 0)
@@ -139,7 +144,11 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		}
 	}
 	start := time.Now()
-	for j := 0; j < flows; j++ {
+	count := flows
+	if concurrent {
+		count = 4
+	}
+	for j := 0; j < count; j++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -152,7 +161,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 			for {
 				// Reserve some traffic for each successful cutover.
 				limit := perFlow
-				if cfg.Paths != 2 {
+				if cfg.Paths != 2 && !concurrent {
 					limit = [3]int{288 << 10, 480 << 10, perFlow}[committed.Load()]
 					if pos == limit && limit < perFlow {
 						if ctx.Err() != nil {
@@ -199,6 +208,56 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 				panic("short read")
 			}
 		}()
+	}
+	if concurrent {
+		for received.Load() < 64<<10 {
+			if ctx.Err() != nil {
+				panic(ctx.Err())
+			}
+			time.Sleep(time.Millisecond)
+		}
+		st, err := c.OpenStream("echo.test:7")
+		check(err)
+		defer st.Close()
+		check(st.SetDeadline(time.Now().Add(30 * time.Second)))
+		times := make([]int64, 0, 16)
+		active := 0
+		var reply [1024]byte
+		for i := 0; i < 16; i++ {
+			sent := time.Now()
+			n, err := st.Write(payloads[count][1024*i : 1024*(i+1)])
+			check(err)
+			if n != 1024 {
+				panic("short RPC write")
+			}
+			if i == 15 {
+				check(st.(interface{ CloseWrite() error }).CloseWrite())
+			}
+			_, err = io.ReadFull(st, reply[:])
+			check(err)
+			times = append(times, time.Since(sent).Microseconds())
+			for j, b := range reply {
+				if b != ^payloads[count][1024*i+j] {
+					panic("wrong RPC reply")
+				}
+			}
+			if received.Load() < int64(count*perFlow) {
+				active++
+			}
+			if i != 15 {
+				time.Sleep(6 * time.Millisecond)
+			}
+		}
+		if n, e := st.Read(reply[:]); n != 0 || e != io.EOF {
+			panic("expected RPC EOF")
+		}
+		wg.Wait()
+		fmt.Print("rpc ", received.Load()+16384, " ", time.Since(start).Microseconds(), " ", active)
+		for _, us := range times {
+			fmt.Print(" ", us)
+		}
+		fmt.Println()
+		return
 	}
 	if cfg.Paths == 2 {
 		wg.Wait()

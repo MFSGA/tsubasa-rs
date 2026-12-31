@@ -287,6 +287,17 @@ finding stalls and regressions. They do not characterize a physical link.
   up to 1.5 seconds after overload, so full delivery can still mean
   a long wait. Median P95 during overload was 946.474, 761.441,
   788.922 and 436.522 ms.
+- [Reliable short replies during a transfer](interactive/summary.csv)
+  matched 512 Go priorities, stripe timers, confidence choices and
+  markers. In [the reference runs](interactive/before.csv) Rust → Go
+  and Rust → Rust short request p50 with loss was 46.529 and 33.190 ms.
+  [With separate coding](interactive/rpc.csv) it was 22.868 and 21.377 ms.
+  Go → Go and Go → Rust recorded 22.487 and 19.592 ms. All 192 loss-case
+  requests overlapped the bulk transfer. In clean runs Rust clients
+  still had 53.536 and 54.450 ms p50, with 33/48 replies overlapping
+  in each direction. Go clients had 30.463 and 23.872 ms with 48/48
+  overlapping. Lower latency in the loss case does not establish a
+  general improvement.
 
 ## Migration fixture
 
@@ -422,3 +433,16 @@ offered interval and the time to the last observed reply. Latencies
 cover only replies within the collection interval. Missed messages
 count against delivery, including late responses outside that interval.
 Overload results are sensitive to host scheduling.
+
+## Interactive writes during a bulk transfer
+
+`python3 -B interop/bursts.py out.csv 3 rpc` starts four 512 KiB streams,
+then a fifth after the first 64 KiB of bulk replies. The fifth sends
+16 sequential 1,024-byte requests separated by 6 ms after each reply.
+All streams require bytewise inverse responses and EOF. The relay gives
+each direction 4 ms of propagation and 2,500,000 bytes/s of capacity.
+With loss it discards every 97th packet of at least 800 bytes in each
+direction. `overlap` counts short replies completed before the final bulk
+byte. At least eight must overlap. The latency columns include all 16
+replies, and `mbps` includes all five streams. `rust_beside` counts
+reliable source packets in the separate interactive FEC class.

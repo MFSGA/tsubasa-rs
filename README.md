@@ -272,6 +272,15 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
+For concurrent reliable streams, a stream sending less than half the
+recent maximum can have its replies protected separately on Cap312.
+The budget begins at one bandwidth-delay product. Incoming data resets
+it, and it replenishes gradually between replies. These groups use split
+repairs, close within two milliseconds or one eighth of the estimated
+round trip, and remain reliable even across a long pause. Inspect the
+`interactive_sources`, `interactive_groups` and `interactive_repairs`
+fields of `Connection::coding_stats()`.
+
 For short reliable writes with multiple usable paths, the sender also
 samples stale alternatives. It can copy the write onto a current alternate
 when the expected time saved by avoiding a retry covers the extra send
