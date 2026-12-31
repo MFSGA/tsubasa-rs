@@ -417,6 +417,7 @@ impl Session {
             .chain(self.reports.deadline())
             .chain(self.routes.entries.iter().filter_map(|r| r.stats.wait))
             .chain(self.migration.deadline())
+            .chain(self.routes.declaration.deadline())
             .chain(self.link.deadline())
             .chain(self.reach_deadline())
             .chain(self.routes.next_probe(Instant::now()))
@@ -653,6 +654,9 @@ impl Session {
         self.link
             .incoming(id, &packet.frame, wire.len(), self.overhead());
         if changed {
+            if id != 0 {
+                self.reports.arm(true, false, Instant::now());
+            }
             self.refresh_mss();
         }
         let now = Instant::now();

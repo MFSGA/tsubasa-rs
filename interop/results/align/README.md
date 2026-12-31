@@ -492,6 +492,18 @@ finding stalls and regressions. They do not characterize a physical link.
   throughput was 256.797, 288.356, 314.594 and 317.048 Mbit/s and median
   maximum read gaps were 2.466, 2.673, 2.762 and 2.244 ms.
   [All 360 additional handovers](review/series.csv) completed.
+- [Changing the reverse path limit](carry/summary.csv) matched 1,024 Go
+  evaluation times and 7,680 declaration batches including CARRY. An
+  [immediate update](carry/immediate.csv) on Rust servers skipped the
+  [usual evaluation interval](carry/interval.csv). In the final
+  [48,000 exchanges](carry/limits.csv), the median time to the last reply
+  on the secondary return path under the cap was 150.569, 164.199,
+  140.685 and 160.782 ms. Every final 256-reply sample had a 128/128
+  split before and after the cap and a 256/0 split under the cap.
+  [40 path openings](carry/contact.csv) and [12 reversals](carry/flip.csv)
+  completed. Late fast-path shares on reversal were only 6.2%, 26.9%,
+  13.2% and 17.6% on uploads, versus 100%, 99.2%, 100% and 100% on
+  replies. This test checks data and records which path carried it.
 
 ## Migration fixture
 
@@ -811,6 +823,20 @@ of inverted replies and EOF across sixteen streams on one session.
 `up0` through `down1` count packets before these losses. `held_up` and
 `held_down` count delayed packets. `rust_gap_groups` counts groups
 closed early by a selective report at the Rust client.
+
+## Changing the reverse path limit
+
+After the ordinary build, run `./interop/build-limits.sh`, then
+`python3 -B interop/limits.py out.csv 4`. The fixture runs all four
+pairings concurrently on separate loopback ports. One session and two
+client sockets stay open throughout the three 1,000-request stages. The
+client requests two return paths, then one, then removes the cap. It can
+use both paths on the upload throughout. Each request carries a distinct
+1,024-byte payload and waits for its bytewise complement. The minimum
+spacing is 2 ms. We check the final 256 packets of each stage, requiring
+at least 32 on each permitted path and zero on the excluded path. Time
+to the last minority-path reply in the capped stage is a measurement of
+data routing. It need not match the CARRY acknowledgement time.
 
 ## Opening a secondary path
 

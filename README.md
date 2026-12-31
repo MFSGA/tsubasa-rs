@@ -323,6 +323,17 @@ is authenticated on the wire. The responder associates a new address only with n
 `limit_paths(n)`, up to `n` measured paths can carry traffic while the
 remaining sockets take part in probes. Zero removes the cap. Check
 `paths()` for the active set and the more stable `steady` choice.
+`Session::request_peer_path_limit(n)` lets an initiator request a separate
+return path limit on one server port. The responder applies the smaller
+nonzero cap. Use zero to clear a request. `path_limit()` exposes the local
+effective limit. `confirmed_peer_path_limit()` tracks acknowledgement of
+the latest request. Actual traffic can take another evaluation interval
+(250 ms) to move. `StreamPeer` forwards `add_path`, `limit_paths` and
+`request_peer_path_limit`. A replacement session inherits the limits
+unless the caller configured its own. Add its sockets separately.
+The [two-socket client](examples/limits.rs) shows how to change limits
+while receiving packets on both sockets.
+
 The path selector compares one-way arrival times within the session,
 so an asymmetric route can use different paths in either direction.
 `PathMetrics::loss` includes the traffic probing for extra bandwidth.

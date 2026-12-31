@@ -18,9 +18,10 @@ import (
 )
 func TestDeclareTrace(t *testing.T) {
     zero := time.Now()
-    for c:=0;c<128;c++ {
+    for c:=0;c<192;c++ {
         tags:=[]byte{17,23}
         if c>=64 {tags=[]byte{17,22,23}}
+        if c>=128 {tags=[]byte{17,18,22,23}}
         l,err:=New(&crypto.Session{},sizing.Window{},1452,0)
         if err!=nil{t.Fatal(err)}
         l.hsRTT.Store(int64(c*7%140)*int64(time.Millisecond))
@@ -29,6 +30,9 @@ func TestDeclareTrace(t *testing.T) {
             at=at.Add(time.Duration((c*13+step*31)%65)*time.Millisecond)
             if step==0 || step==13 || step==25 {
                 l.ctl.declare(17,[]byte{1,137,2,24,3,180+byte(step/25)},at.Add(rideFor))
+            }
+            if c>=128 && (step==0 || step==6 || step==23) {
+                l.ctl.declare(18,[]byte{0x40+byte((c+step)%17)},at.Add(rideFor))
             }
             if c>=64 && (step==0 || step==5 || step==18) {
                 v:=make([]byte,30)
@@ -67,6 +71,6 @@ GO
 (cd "$work" && go test -count=1 -run '^TestDeclareTrace$' -v ./link) >"$work/all" || { cat "$work/all"; exit 1; }
 grep -E '^(declare) ' "$work/all" >"$work/go.out"
 cargo test --locked --lib session::declaration::declaration_trace -- --nocapture | grep -E '^(declare) ' >"$work/rust.out"
-test "$(wc -l <"$work/go.out")" -eq 5120
+test "$(wc -l <"$work/go.out")" -eq 7680
 diff -u "$work/go.out" "$work/rust.out"
-echo "Matched 5,120 batches of fields, confirmation times, versions and retry clocks"
+echo "Matched 7,680 batches of fields, confirmation times, versions and retry clocks"

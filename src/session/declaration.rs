@@ -101,11 +101,15 @@ impl Session {
         } else {
             2 + 3 * self.seen.len()
         };
-        2 + seen + self.link.declaration.pending_bytes() + place
+        2 + seen
+            + self.link.declaration.pending_bytes()
+            + self.routes.declaration.pending_bytes()
+            + place
     }
-    pub(super) fn declarations(&mut self) -> [&mut Declaration; 3] {
+    pub(super) fn declarations(&mut self) -> [&mut Declaration; 4] {
         [
             &mut self.link.declaration,
+            &mut self.routes.declaration,
             &mut self.migration.declaration,
             &mut self.reports.declaration,
         ]
@@ -203,8 +207,12 @@ impl Session {
 fn declaration_trace() {
     let zero = Instant::now();
     let ms = Duration::from_millis;
-    for case in 0..128 {
-        let tags: &[u8] = if case < 64 { &[17, 23] } else { &[17, 22, 23] };
+    for case in 0..192 {
+        let tags: &[u8] = match case {
+            0..64 => &[17, 23],
+            64..128 => &[17, 22, 23],
+            _ => &[17, 18, 22, 23],
+        };
         let mut ds = Vec::from_iter(tags.iter().map(|_| Declaration::default()));
         let mut round = Duration::ZERO;
         let handshake = ms((case * 7 % 140) as u64);
@@ -214,8 +222,11 @@ fn declaration_trace() {
             if step == 0 || step == 13 || step == 25 {
                 ds[0].publish(17, &[1, 137, 2, 24, 3, 180 + (step / 25) as u8], at);
             }
+            if case >= 128 && matches!(step, 0 | 6 | 23) {
+                ds[1].publish(18, &[0x40 + ((case + step) % 17) as u8], at);
+            }
             if case >= 64 && matches!(step, 0 | 5 | 18) {
-                ds[1].publish(22, &[step as u8; 30], at);
+                ds[tags.len() - 2].publish(22, &[step as u8; 30], at);
             }
             if step == 0 || step == 9 || step == 21 || step == 34 {
                 ds[tags.len() - 1].publish(23, &[0, 0, 78, 32 + step as u8], at);

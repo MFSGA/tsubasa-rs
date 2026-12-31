@@ -2,6 +2,7 @@
 mod alarm;
 mod idle;
 mod keep;
+mod limits;
 pub use keep::KeepOpen;
 mod select;
 mod watch;
@@ -59,6 +60,9 @@ pub(super) struct Routes {
     pub(super) handshake: Duration,
     evaluated: Option<Instant>,
     carry: usize,
+    configured: bool,
+    requested: Option<usize>,
+    pub(super) declaration: declaration::Declaration,
     peer_limit: Option<(u16, usize)>,
     load: f64,
     load_rate: f64,
@@ -85,6 +89,9 @@ impl Default for Routes {
             handshake: Duration::ZERO,
             evaluated: None,
             carry: 0,
+            configured: false,
+            requested: None,
+            declaration: declaration::Declaration::default(),
             peer_limit: None,
             load: 0.,
             load_rate: 0.,
@@ -119,13 +126,16 @@ impl Routes {
             .is_none_or(|(old, _)| v.wrapping_sub(old) as i16 > 0)
         {
             let mode = field.value[2];
-            let count = if mode & 0x40 != 0 {
+            // On a single server port only CarryFew changes the sending
+            // cap. Other versions still advance the acknowledgement.
+            let count = if mode & limits::FEW != 0 {
                 usize::from(mode & 0x3f).min(PATHS)
             } else {
-                0
+                self.peer_limit.map_or(0, |v| v.1)
             };
+            // Keep the last selection time. A policy update is visible
+            // immediately but the active set changes on its normal tick.
             self.peer_limit = Some((v, count));
-            self.evaluated = None;
         }
         seen.insert(field.tag, self.peer_limit.unwrap().0);
     }
@@ -334,8 +344,8 @@ impl Session {
         if count > PATHS {
             return Err("too many active paths".into());
         }
+        self.routes.configured = true;
         self.routes.carry = count;
-        self.routes.evaluated = None;
         self.routes.evaluate(Instant::now());
         self.refresh_mss();
         Ok(())
@@ -586,6 +596,8 @@ fn carry_ack_does_not_relax_local_limit() {
         (65535, 0, 2, 0),
         (1, 0x48, 3, 1),
         (2, 0x41, 1, 2),
+        (3, 4, 1, 3),
+        (4, 0x40, 3, 4),
     ] {
         let [a, b] = v.to_be_bytes();
         routes.carry_field(

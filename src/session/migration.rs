@@ -123,6 +123,18 @@ impl<K: Eq> StreamPeer<K> {
     pub fn session(&self) -> &Session {
         &self.live
     }
+    /// Attach a new path to the live transport. Keep reading its socket.
+    pub fn add_path(&mut self, socket: &UdpSocket) -> R<()> {
+        self.live.add_path(socket)
+    }
+    /// Update the live sender's active-path cap.
+    pub fn limit_paths(&mut self, count: usize) -> R<()> {
+        self.live.limit_paths(count)
+    }
+    /// Ask the peer to change its cap on this session.
+    pub fn request_peer_path_limit(&mut self, count: usize) -> R<()> {
+        self.live.request_peer_path_limit(count)
+    }
     pub fn next_send(&self) -> Option<Instant> {
         self.live
             .next_send()
@@ -162,6 +174,7 @@ impl<K: Eq> StreamPeer<K> {
         {
             return Err("incompatible stream replacement".into());
         }
+        next.inherit_path_limits(old)?;
         next.inherit_reach(old, now);
         self.connection.check_move(
             next.stream_payload_limit_for(self.connection.token()),
