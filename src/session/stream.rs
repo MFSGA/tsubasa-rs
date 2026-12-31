@@ -40,6 +40,9 @@ enum Report {
     Copy,
 }
 fn remember(list: &mut VecDeque<u32>, token: u32) {
+    if list.front() == Some(&token) {
+        return;
+    }
     list.retain(|&n| n != token);
     list.push_front(token);
     list.truncate(8);
@@ -262,7 +265,7 @@ impl Session {
             return Err(crate::streams::DatagramTooLarge.into());
         }
         let packet = crate::streams::datagram_packet(token, id, data)?;
-        self.send_to(sock, peer, seq, &packet)
+        self.send_payload(sock, peer, seq, packet)
     }
     pub fn streams_available(&self) -> bool {
         self.caps & STREAM != 0
@@ -423,17 +426,19 @@ impl Session {
                 }
             }
         }
-        let mut frame = if header == Some(2) {
-            vec![19, token as u8]
-        } else {
-            let mut h = vec![15];
-            h.extend((data.len() as u16).to_be_bytes());
-            h.extend(token.to_be_bytes());
-            h
-        };
-        frame.extend(data);
         let trailer = if fields == 0 { 0 } else { fields + 2 };
-        frame.resize(shape.padded(frame.len() + trailer) - trailer, 0);
+        let prefix = if header == Some(2) { 2 } else { 7 };
+        let size = shape.padded(prefix + data.len() + trailer);
+        let mut frame = Vec::with_capacity(size);
+        if prefix == 2 {
+            frame.extend([19, token as u8]);
+        } else {
+            frame.push(15);
+            frame.extend((data.len() as u16).to_be_bytes());
+            frame.extend(token.to_be_bytes());
+        }
+        frame.extend_from_slice(data);
+        frame.resize(size - trailer, 0);
         if selected != 0 {
             frame[0] |= 128;
             let start = frame.len();

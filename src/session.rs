@@ -1,4 +1,5 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
+use crate::auth::Input;
 mod brief;
 mod carried;
 pub use carried::LineEstimate;
@@ -548,15 +549,24 @@ impl Session {
         self.send_to(sock, sock.peer_addr()?, seq, data)
     }
     pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
+        self.send_payload(sock, peer, seq, data)
+    }
+    fn send_payload(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        seq: u32,
+        data: impl AsRef<[u8]> + Into<Vec<u8>>,
+    ) -> R<()> {
         let now = Instant::now();
         if self.routes.entries[0].path.pacer.is_some() {
-            u16::try_from(data.len())?;
+            u16::try_from(data.as_ref().len())?;
             self.outgoing.push(seq, data, now);
             return self.flush(sock, peer);
         }
         let id = self.routes.pick(now);
         self.refresh_mss();
-        self.emit(sock, peer, seq, data, id)
+        self.emit(sock, peer, seq, data.as_ref(), id)
     }
     fn emit(
         &mut self,
@@ -600,9 +610,10 @@ impl Session {
                 }
             };
             let mut bytes = if header == Some(4) {
-                let mut b = vec![20];
-                b.extend(&seq.to_be_bytes()[1..]);
-                b.extend(data);
+                let mut b = Vec::with_capacity(shape.padded(4 + data.len()));
+                b.push(20);
+                b.extend_from_slice(&seq.to_be_bytes()[1..]);
+                b.extend_from_slice(data);
                 b
             } else {
                 encode(&Packet {
@@ -618,7 +629,8 @@ impl Session {
             } else if protect && let Some(codec) = &mut self.fec {
                 codec.push(bytes)?
             } else {
-                vec![bytes]
+                self.send_on(id, sock, peer, bytes)?;
+                continue;
             };
             for frame in frames {
                 if matches!(frame[0] & 63, 8 | 22 | 24) {
@@ -645,21 +657,27 @@ impl Session {
         Ok(self.receive(wire)?.pop())
     }
     pub fn receive(&mut self, wire: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
-        self.receive_packet(wire, None)
+        self.receive_packet(Input::Shared(wire), None)
     }
     pub fn receive_from(&mut self, wire: &[u8], addr: SocketAddr) -> R<Vec<(u32, Vec<u8>)>> {
-        self.receive_packet(wire, Some(addr))
+        self.receive_packet(Input::Shared(wire), Some(addr))
     }
-    fn receive_packet(&mut self, wire: &[u8], addr: Option<SocketAddr>) -> R<Vec<(u32, Vec<u8>)>> {
+    pub(crate) fn receive_packet(
+        &mut self,
+        input: Input<'_>,
+        addr: Option<SocketAddr>,
+    ) -> R<Vec<(u32, Vec<u8>)>> {
         // Arrival timestamps exclude our own decoding and report processing.
         let now = Instant::now();
+        let wire = input.as_ref();
         if wire.get(4).is_some_and(|v| v & 128 == 0)
             && let Some(keys) = &mut self.retry_keys
         {
             self.replies.extend(keys.answer(wire)?);
             return Ok(vec![]);
         }
-        let (bytes, ctr) = self.rx.open_counted(wire).map_err(|_| "open")?;
+        let len = wire.len();
+        let (bytes, ctr) = self.rx.open_counted(input).map_err(|_| "open")?;
         if !self.initiator && self.routes.handshake.is_zero() {
             self.routes.seed(self.started.elapsed());
         }
@@ -672,11 +690,10 @@ impl Session {
             return Err("late KEM frame".into());
         }
         let packet = decode(&bytes)?;
-        let id = (wire[4] & 127) as usize;
+        let id = ((ctr >> 56) & 127) as usize;
         let changed = self.routes.learn(id, addr, ctr)?;
-        self.long_received |= wire.len() >= 600;
-        self.link
-            .incoming(id, &packet.frame, wire.len(), self.overhead());
+        self.long_received |= len >= 600;
+        self.link.incoming(id, &packet.frame, len, self.overhead());
         if changed {
             if id != 0 {
                 self.reports.arm(true, false, Instant::now());
@@ -747,7 +764,7 @@ impl Session {
             s.came |= 1 << (s.highest - ctr);
         }
         s.packets += 1;
-        s.bytes += wire.len() as u64;
+        s.bytes += len as u64;
         s.probe |= self.caps & calibration::PROBED != 0
             && matches!(packet.frame, Frame::Other { kind: 5, .. });
         let asks = packet.report_requested

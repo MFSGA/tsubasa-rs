@@ -219,12 +219,14 @@ fn exchange(
         for inbound in wires {
             match inbound.recv(&mut buf) {
                 Ok(n) => {
-                    if let Ok(data) = session.receive(&buf[..n]) {
+                    if let Ok(data) =
+                        session.receive_packet(crate::auth::Input::Socket(&mut buf[..n]), None)
+                    {
                         if session.closed() {
                             return Ok(());
                         }
                         beat.heard(Instant::now());
-                        session.answer(wire, wire.peer_addr()?)?;
+                        session.answer(wire, addr)?;
                         if *connected {
                             for (_, message) in data {
                                 app.send(&message)?;
@@ -373,7 +375,9 @@ impl Server {
                             wire.send_to(&reply, addr)?;
                         }
                     } else if let Some(peer) = peers.get_mut(&key)
-                        && let Ok(data) = peer.session.receive_from(packet, addr)
+                        && let Ok(data) = peer
+                            .session
+                            .receive_packet(crate::auth::Input::Socket(&mut buf[..n]), Some(addr))
                     {
                         peer.last = Instant::now();
                         if peer.session.closed() {

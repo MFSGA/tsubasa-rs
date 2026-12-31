@@ -188,7 +188,7 @@ impl Endpoint {
         Ok(())
     }
 
-    fn packet(&mut self, b: &[u8], from: SocketAddr, now: Instant) -> R<()> {
+    fn packet(&mut self, b: &mut [u8], from: SocketAddr, now: Instant) -> R<()> {
         let Some(header) = b.get(..4) else {
             return Ok(());
         };
@@ -211,7 +211,10 @@ impl Endpoint {
             }
             return Ok(());
         };
-        for (_, data) in wait.session.receive_from(b, from)? {
+        for (_, data) in wait
+            .session
+            .receive_packet(crate::auth::Input::Socket(b), Some(from))?
+        {
             if wait.session.separate_datagrams() && wait.early.len() < 32 {
                 wait.early.push(data);
             }

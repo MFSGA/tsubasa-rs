@@ -140,9 +140,13 @@ impl Driver {
             .chain(self.beat.as_ref().and_then(Beat::deadline))
             .fold(self.reap, Instant::min)
     }
-    pub fn receive(&mut self, data: &[u8], source: SocketAddr, now: Instant) {
+    pub fn receive(&mut self, data: &mut [u8], source: SocketAddr, now: Instant) {
         let mut state = self.shared.lock();
-        if state.link.receive(data, source, now).is_ok() {
+        if state
+            .link
+            .receive_packet(crate::auth::Input::Socket(data), source, now)
+            .is_ok()
+        {
             self.heard = now;
             if let Some(beat) = &mut self.beat {
                 beat.heard(now);

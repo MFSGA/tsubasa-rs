@@ -45,7 +45,7 @@ impl Reader {
         &self,
         buf: &mut [u8],
         peer: Option<SocketAddr>,
-        mut packet: impl FnMut(&[u8], SocketAddr, Instant),
+        mut packet: impl FnMut(&mut [u8], SocketAddr, Instant),
     ) -> io::Result<()> {
         let mut left = BATCH;
         while left > 0 {
@@ -61,7 +61,7 @@ impl Reader {
             // Finish a group already returned by the kernel. Charge the
             // budget in wire packets so a busy socket cannot monopolize I/O.
             let now = Instant::now();
-            let parts = buf[..n].chunks(stride);
+            let parts = buf[..n].chunks_mut(stride);
             left = left.saturating_sub(parts.len().max(1));
             for bytes in parts {
                 packet(bytes, from, now);

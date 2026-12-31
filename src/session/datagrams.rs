@@ -90,14 +90,14 @@ impl Outgoing {
             .map(|(wait, _)| wait.until)
             .or_else(|| self.queue.front().map(|m| m.at))
     }
-    pub fn push(&mut self, seq: u32, data: &[u8], now: Instant) {
+    pub fn push(&mut self, seq: u32, data: impl Into<Vec<u8>>, now: Instant) {
         if self.queue.len() >= QUEUE {
             self.stats.dropped += 1;
             return;
         }
         self.queue.push_back(Write {
             seq,
-            body: data.to_vec(),
+            body: data.into(),
             at: now,
         });
     }
@@ -232,7 +232,7 @@ mod tests {
         let mut queue = Outgoing::default();
         queue.begin(now);
         for seq in 0..300 {
-            queue.push(seq, &[1; 12], now);
+            queue.push(seq, [1; 12], now);
         }
         assert_eq!(queue.stats.dropped, 44);
         assert_eq!(queue.queue.len(), QUEUE);

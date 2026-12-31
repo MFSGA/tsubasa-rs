@@ -1,5 +1,6 @@
 //! Offline authenticated ordinary packet envelope (Wire v2 section 4).
 //! No session handshake, network I/O, or traffic classification.
+use std::borrow::Cow;
 #[cfg(all(
     feature = "fast-aead",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -41,6 +42,22 @@ pub struct Receiver {
     session: u32,
     windows: [Window; PATHS],
 }
+
+// Only a socket owner can surrender a receive slot. The embedding API
+// accepts shared bytes and never modifies the caller's packet.
+pub(crate) enum Input<'a> {
+    Shared(&'a [u8]),
+    Socket(&'a mut [u8]),
+}
+impl AsRef<[u8]> for Input<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Shared(wire) => wire,
+            Self::Socket(wire) => wire,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Window {
     highest: Option<u64>,
@@ -163,9 +180,13 @@ impl Receiver {
         })
     }
     pub fn open(&mut self, datagram: &[u8]) -> Result<Vec<u8>, Error> {
-        Ok(self.open_counted(datagram)?.0)
+        Ok(self.open_counted(Input::Shared(datagram))?.0.into_owned())
     }
-    pub(crate) fn open_counted(&mut self, datagram: &[u8]) -> Result<(Vec<u8>, u64), Error> {
+    pub(crate) fn open_counted<'a>(
+        &mut self,
+        input: Input<'a>,
+    ) -> Result<(Cow<'a, [u8]>, u64), Error> {
+        let datagram = input.as_ref();
         let size = if self.short { 8 } else { 12 };
         if !(size + 17..=65507).contains(&datagram.len()) {
             return Err(Error::Bounds);
@@ -190,9 +211,19 @@ impl Receiver {
         } else {
             u64::from_be_bytes(header[4..].try_into().map_err(|_| Error::Bounds)?)
         };
-        let mut plain = datagram[size..].to_vec();
-        let len = self.cipher.open(nonce(counter), header, &mut plain)?;
-        plain.truncate(len);
+        let plain = match input {
+            Input::Shared(wire) => {
+                let mut plain = wire[size..].to_vec();
+                let len = self.cipher.open(nonce(counter), header, &mut plain)?;
+                plain.truncate(len);
+                Cow::Owned(plain)
+            }
+            Input::Socket(wire) => {
+                let (header, body) = wire.split_at_mut(size);
+                let len = self.cipher.open(nonce(counter), header, body)?;
+                Cow::Borrowed(&body[..len])
+            }
+        };
         self.windows[path].accept(counter & MAX_NUMBER)?;
         Ok((plain, counter))
     }
@@ -200,6 +231,36 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn socket_input_borrows_plaintext_and_shares_replay_state() {
+        let mut tx = Sender::new(3, &[17; 32]).unwrap();
+        let mut rx = Receiver::new(3, &[17; 32]).unwrap();
+        for short in [false, true] {
+            tx.short = short;
+            rx.short = short;
+            let wire = tx.seal_on(4, b"one").unwrap();
+            let mut slot = wire.clone();
+            let end = slot.len() - 1;
+            slot[end] ^= 1;
+            assert_eq!(
+                rx.open_counted(Input::Socket(&mut slot)),
+                Err(Error::Authentication)
+            );
+            slot.copy_from_slice(&wire);
+            let (plain, counter) = rx.open_counted(Input::Socket(&mut slot)).unwrap();
+            assert!(matches!(&plain, Cow::Borrowed(_)));
+            assert_eq!(plain.as_ref(), b"one");
+            assert_eq!(counter >> 56, 4);
+            assert_eq!(rx.open(&wire), Err(Error::Replay));
+            let mut second = tx.seal_on(4, b"two").unwrap();
+            assert_eq!(rx.open(&second).unwrap(), b"two");
+            assert_eq!(
+                rx.open_counted(Input::Socket(&mut second)),
+                Err(Error::Replay)
+            );
+        }
+    }
+
     #[test]
     fn packet_backends_preserve_the_original_wire_bytes() {
         use aes_gcm::{
@@ -294,7 +355,10 @@ mod tests {
         let mut bad = b.clone();
         bad[7] ^= 1;
         assert_eq!(rx.open(&bad), Err(Error::Authentication));
-        assert_eq!(rx.open_counted(&b).unwrap().1, 0x8900_0000_0100_0000);
+        assert_eq!(
+            rx.open_counted(Input::Shared(&b)).unwrap().1,
+            0x8900_0000_0100_0000
+        );
         assert_eq!(rx.open(&a).unwrap(), b"a");
         assert_eq!(rx.open(&a), Err(Error::Replay));
     }

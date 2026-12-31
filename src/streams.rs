@@ -1377,10 +1377,11 @@ pub(crate) fn datagram_packet(token: u32, id: u64, data: &[u8]) -> R<Vec<u8>> {
     if data.len() > 65507 {
         return Err(DatagramTooLarge.into());
     }
-    let mut p = vec![1];
+    let mut p = Vec::with_capacity(5 + wire::uv_len(id) + data.len());
+    p.push(1);
     p.extend(token.to_be_bytes());
     put(&mut p, id);
-    p.extend(data);
+    p.extend_from_slice(data);
     Ok(p)
 }
 /// Route a §5.13 DATA payload to its owner's connection before decoding.

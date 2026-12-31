@@ -277,8 +277,16 @@ impl<K: Eq> StreamPeer<K> {
     /// The host may continue reading previous sockets until accepts is false.
     /// Receiving late data never selects an old session for subsequent writes.
     pub fn receive(&mut self, wire: &[u8], from: SocketAddr, now: Instant) -> R<()> {
+        self.receive_packet(Input::Shared(wire), from, now)
+    }
+    pub(crate) fn receive_packet(
+        &mut self,
+        wire: Input<'_>,
+        from: SocketAddr,
+        now: Instant,
+    ) -> R<()> {
         self.retire(now);
-        let id = u32::from_be_bytes(wire.get(..4).ok_or("short packet")?.try_into()?);
+        let id = u32::from_be_bytes(wire.as_ref().get(..4).ok_or("short packet")?.try_into()?);
         let late = self.live.id != id;
         let session = if late {
             &mut self
@@ -290,7 +298,7 @@ impl<K: Eq> StreamPeer<K> {
         } else {
             &mut self.live
         };
-        for (_, data) in session.receive_from(wire, from)? {
+        for (_, data) in session.receive_packet(wire, Some(from))? {
             if session.separate_datagrams() {
                 self.connection.receive_datagram_packet(&data)?;
             }
