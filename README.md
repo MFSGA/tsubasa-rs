@@ -5,7 +5,7 @@ Reference: AFK-in-RL/tsubasa v314.03, Go release 9d26211, public PROTOCOL.md Â§Â
 https://github.com/AFK-in-RL/tsubasa/blob/v314.03/PROTOCOL.md
 
 The Rust `tsubasa-client` and `tsubasa-server` binaries implement a subset
-of ordinary authenticated Wire v2 UDP on IPv4 loopback. They exchange DATA
+of ordinary authenticated Wire v2 UDP on explicitly configured IP sockets. They exchange DATA
 and FRAG packets with the corresponding unmodified Go binaries. The server
 keeps a separate upstream socket per session. The client retries handshakes
 and reconnects after silence. Append `-fec` to both commands for generation
@@ -24,6 +24,17 @@ recovery after a path outage and adaptive FEC wire counts.
 The upstream project and its source are PolyForm Noncommercial 1.0.0.
 Commercial integration or redistribution requires separate license review.
 Reference notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL).
+
+## Embedding
+
+Use the public `session` module to drive an authenticated connection from
+your own socket loop, or run `relay::Client` and `relay::Server` on worker
+threads. Their `run` methods take an already bound UDP socket, a derived
+32-byte PSK and an atomic shutdown flag. The CLI is an adapter. Endpoints
+accept IPv4 and bracketed IPv6 literals. Choose a trusted application
+listener address since the first application socket selects the client peer.
+The wire listener requires authentication. Exposure and firewall policy
+are the caller's responsibility. See [incremental results](interop/results/wire.md).
 
 ## Local comparison
 

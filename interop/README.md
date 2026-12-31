@@ -12,7 +12,7 @@ The script checks the revision, exports the committed tree into a temporary
 directory, verifies Go modules, runs the Go crypto and frame tests, and
 builds both upstream commands before adding any oracle. It runs all three
 oracles and the binary comparisons. First use needs network access for
-dependencies. All test traffic stays on IPv4 loopback. The Go server runs
+dependencies. Test traffic defaults to IPv4 loopback. For matrix.py and measure.py, TSUBASA_TEST_HOST selects another local IPv4 address. The Go server runs
 with `-firewall=false`.
 
 | Client | Server | Go client calibration | Payloads | Two clients and restart |

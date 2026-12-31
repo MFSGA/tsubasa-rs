@@ -1,0 +1,333 @@
+//! Blocking UDP adapters for embedding. Call on dedicated worker threads.
+//! The caller owns configuration, password derivation, binding and shutdown.
+use crate::session::{
+    HybridResponder, R, Session, dial_hybrid, dial_with_policy, respond_with_policy,
+};
+use std::{
+    io::ErrorKind,
+    net::{SocketAddr, UdpSocket},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+// Wait for socket readiness without adding a full timer tick to every datagram.
+fn wait_for_io<'a>(sockets: impl Iterator<Item = &'a UdpSocket>, due: Option<Instant>) -> R<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds: Vec<_> = sockets
+        .map(|sock| PollFd::new(sock, PollFlags::IN))
+        .collect();
+    let tick = Duration::from_millis(1);
+    let timeout = due.map_or(tick, |at| {
+        tick.min(at.saturating_duration_since(Instant::now()))
+    });
+    if !timeout.is_zero() {
+        match poll(&mut fds, Some(&Timespec::try_from(timeout)?)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum Handshake {
+    #[default]
+    Ordinary,
+    Upgrade,
+    Hybrid,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Transport {
+    pub handshake: Handshake,
+    pub fec: bool,
+    pub cc: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Client {
+    pub server: SocketAddr,
+    pub paths: usize,
+    pub keepalive: Duration,
+    pub transport: Transport,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Server {
+    pub upstream: SocketAddr,
+    pub idle: Duration,
+    pub transport: Transport,
+}
+fn check(dest: SocketAddr) -> R<()> {
+    if dest.port() == 0 || dest.ip().is_unspecified() {
+        return Err("expected a concrete destination address and port".into());
+    }
+    Ok(())
+}
+fn outbound(dest: SocketAddr) -> R<UdpSocket> {
+    let socket = UdpSocket::bind(if dest.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })?;
+    socket.connect(dest)?;
+    Ok(socket)
+}
+impl Client {
+    /// Forward one application endpoint until stopped. An in-progress handshake
+    /// can delay shutdown until its deadline. Reconnects retain the application socket.
+    pub fn run(self, local: UdpSocket, psk: &[u8; 32], stop: &AtomicBool) -> R<()> {
+        let Self {
+            server: dest,
+            paths,
+            keepalive: interval,
+            transport:
+                Transport {
+                    cc,
+                    fec,
+                    handshake: mode,
+                },
+        } = self;
+        check(dest)?;
+        if !(1..=16).contains(&paths) {
+            return Err("expected 1 to 16 paths".into());
+        }
+        local.set_nonblocking(true)?;
+        let mut connected = false;
+        while !stop.load(Ordering::Relaxed) {
+            let wire = outbound(dest)?;
+            let result = if mode == Handshake::Hybrid {
+                dial_hybrid(&wire, psk, fec)
+            } else {
+                dial_with_policy(&wire, psk, mode == Handshake::Upgrade)
+            };
+            if let Ok(mut session) = result {
+                if cc {
+                    session.enable_cc()
+                }
+                if fec {
+                    session.enable_fec()
+                }
+                wire.set_nonblocking(true)?;
+                let mut wires = vec![wire];
+                for _ in 1..paths {
+                    let extra = outbound(dest)?;
+                    extra.set_nonblocking(true)?;
+                    session.add_path(&extra)?;
+                    wires.push(extra);
+                }
+                let _ = exchange(&local, &wires, session, interval, &mut connected, stop);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn exchange(
+    app: &UdpSocket,
+    wires: &[UdpSocket],
+    mut session: Session,
+    interval: Duration,
+    connected: &mut bool,
+    stop: &AtomicBool,
+) -> R<()> {
+    let wire = &wires[0];
+    let addr = wire.peer_addr()?;
+    let mut last = Instant::now();
+    let mut missed = 0;
+    let mut seq = 0u32;
+    let mut buf = [0; 65536];
+    while !stop.load(Ordering::Relaxed) {
+        let mut idle = true;
+        if !interval.is_zero()
+            && last.elapsed()
+                >= if missed == 0 {
+                    interval
+                } else {
+                    interval.min(Duration::from_secs(1))
+                }
+        {
+            if missed >= 3 {
+                return Err("unanswered probes".into());
+            }
+            session.probe(wire)?;
+            missed += 1;
+            last = Instant::now();
+        }
+        session.flush(wire, addr)?;
+        match app.recv_from(&mut buf) {
+            Ok((n, peer)) => {
+                if !*connected {
+                    app.connect(peer)?;
+                    *connected = true;
+                }
+                session.send(wire, seq, &buf[..n])?;
+                seq = seq.wrapping_add(1);
+                idle = false;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+        for inbound in wires {
+            match inbound.recv(&mut buf) {
+                Ok(n) => {
+                    if let Ok(data) = session.receive(&buf[..n]) {
+                        if session.closed() {
+                            return Ok(());
+                        }
+                        missed = 0;
+                        last = Instant::now();
+                        session.answer(wire, wire.peer_addr()?)?;
+                        if *connected {
+                            for (_, message) in data {
+                                app.send(&message)?;
+                            }
+                        }
+                    }
+                    idle = false;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if idle {
+            wait_for_io(std::iter::once(app).chain(wires), session.next_send())?;
+        }
+    }
+    Ok(())
+}
+
+struct Peer {
+    session: Session,
+    initial: std::net::SocketAddr,
+    upstream: UdpSocket,
+    seq: u32,
+    last: std::time::Instant,
+    hello: Vec<u8>,
+    reply: Vec<u8>,
+}
+
+impl Server {
+    /// Serve authenticated sessions with a separate connected upstream per session.
+    pub fn run(self, wire: UdpSocket, psk: &[u8; 32], stop: &AtomicBool) -> R<()> {
+        let Self {
+            upstream: dest,
+            idle,
+            transport:
+                Transport {
+                    cc,
+                    fec,
+                    handshake: mode,
+                },
+        } = self;
+        check(dest)?;
+        let timeout = if idle.is_zero() {
+            Duration::from_secs(120)
+        } else {
+            idle
+        };
+        use std::{collections::HashMap, net::IpAddr, time::Instant};
+        let mut peers = HashMap::<(IpAddr, u32), Peer>::new();
+        let mut hybrid = HybridResponder::with_fec(fec);
+        let mut seen = HashMap::<[u8; 32], Instant>::new();
+        wire.set_nonblocking(true)?;
+        let mut buf = [0; 65536];
+        while !stop.load(Ordering::Relaxed) {
+            let mut idle = true;
+            peers.retain(|_, p| p.last.elapsed() < timeout);
+            match wire.recv_from(&mut buf) {
+                Ok((n, addr)) => {
+                    idle = false;
+                    if n < 4 {
+                        continue;
+                    }
+                    let packet = &buf[..n];
+                    let key = (addr.ip(), u32::from_be_bytes(packet[..4].try_into()?));
+                    if packet.starts_with(&[0; 4]) && (128..=600).contains(&n) {
+                        if mode != Handshake::Hybrid
+                            && let Some((_, peer)) = peers
+                                .iter()
+                                .find(|(_, p)| p.initial == addr && p.hello == packet)
+                        {
+                            wire.send_to(&peer.reply, addr)?;
+                            continue;
+                        }
+                        let public = packet[4..36].try_into()?;
+                        seen.retain(|_, at| at.elapsed() < Duration::from_secs(241));
+                        let used = seen.contains_key(&public);
+                        if !used && (seen.len() >= 4096 || peers.len() >= 32) {
+                            continue;
+                        }
+                        let result = if mode == Handshake::Hybrid {
+                            hybrid.receive(addr.ip(), packet, psk, used)
+                        } else if used {
+                            continue;
+                        } else {
+                            respond_with_policy(packet, psk, mode == Handshake::Upgrade)
+                                .map(|(reply, s)| (vec![reply], Some(s)))
+                        };
+                        let Ok((replies, new)) = result else { continue };
+                        if let Some(mut session) = new {
+                            if peers.contains_key(&(addr.ip(), session.id())) {
+                                continue;
+                            }
+                            if cc {
+                                session.enable_cc()
+                            }
+                            if fec {
+                                session.enable_fec()
+                            }
+                            let upstream = outbound(dest)?;
+                            upstream.set_nonblocking(true)?;
+
+                            seen.insert(public, Instant::now());
+                            peers.insert(
+                                (addr.ip(), session.id()),
+                                Peer {
+                                    session,
+                                    initial: addr,
+                                    upstream,
+                                    seq: 0,
+                                    last: Instant::now(),
+                                    hello: packet.to_vec(),
+                                    reply: replies[0].clone(),
+                                },
+                            );
+                        }
+                        for reply in replies {
+                            wire.send_to(&reply, addr)?;
+                        }
+                    } else if let Some(peer) = peers.get_mut(&key)
+                        && let Ok(data) = peer.session.receive_from(packet, addr)
+                    {
+                        peer.last = Instant::now();
+                        if peer.session.closed() {
+                            peers.remove(&key);
+                            continue;
+                        }
+                        peer.session.answer(&wire, peer.initial)?;
+                        for (_, data) in data {
+                            let _ = peer.upstream.send(&data);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+            for peer in peers.values_mut() {
+                let addr = peer.initial;
+                peer.session.flush(&wire, addr)?;
+                if let Ok(n) = peer.upstream.recv(&mut buf) {
+                    peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;
+                    peer.last = Instant::now();
+                    peer.seq = peer.seq.wrapping_add(1);
+                    idle = false;
+                }
+            }
+            if idle {
+                wait_for_io(
+                    std::iter::once(&wire).chain(peers.values().map(|p| &p.upstream)),
+                    peers.values().filter_map(|p| p.session.next_send()).min(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}

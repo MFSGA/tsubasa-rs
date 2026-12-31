@@ -23,7 +23,7 @@ use std::{
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
-pub type R<T> = Result<T, Box<dyn std::error::Error>>;
+pub type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn expand(prk: &[u8], label: &[u8], suffix: &[u8]) -> R<Zeroizing<[u8; 32]>> {
     let hk = Hkdf::<Sha256>::from_prk(prk).map_err(|_| "invalid PRK")?;
@@ -39,9 +39,6 @@ fn now() -> R<u64> {
 pub fn accept(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
     let mut buf = vec![0u8; 4096];
     let (n, peer) = sock.recv_from(&mut buf)?;
-    if !peer.ip().is_loopback() {
-        return Err("local peer required".into());
-    }
     let (reply, session) = respond(&buf[..n], psk)?;
     sock.connect(peer)?;
     sock.send(&reply)?;
@@ -218,9 +215,7 @@ struct Attempt {
 }
 impl Attempt {
     fn send(sock: &UdpSocket, psk: &[u8; 32], pq: bool) -> R<Self> {
-        if !sock.peer_addr()?.ip().is_loopback() {
-            return Err("local peer required".into());
-        }
+        sock.peer_addr()?;
         let secret = StaticSecret::random_from_rng(OsRng);
         let public = PublicKey::from(&secret).to_bytes();
         let key = expand(psk, b"tsubasa-handshake-v1|", &public)?;
@@ -491,9 +486,6 @@ impl Session {
         self.receive_packet(wire, None)
     }
     pub fn receive_from(&mut self, wire: &[u8], addr: SocketAddr) -> R<Vec<(u32, Vec<u8>)>> {
-        if !addr.ip().is_loopback() {
-            return Err("local peer required".into());
-        }
         self.receive_packet(wire, Some(addr))
     }
     fn receive_packet(&mut self, wire: &[u8], addr: Option<SocketAddr>) -> R<Vec<(u32, Vec<u8>)>> {

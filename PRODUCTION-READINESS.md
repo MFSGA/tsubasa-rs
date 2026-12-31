@@ -26,7 +26,7 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   when negotiated. Adaptive sizing uses source statistics and packet gaps.
   Congestion control with `-cc` implements delivery estimation and pacing.
   Loss heuristics and path selection still differ. Calibration and streams remain open.
-- The command line accepts only the documented loopback options. Full
+- The commands accept explicit IP endpoints. Full
   configuration compatibility, TUN, cross-platform testing and real
   network performance have not been validated.
 - Independent security and license review remain outstanding. No external

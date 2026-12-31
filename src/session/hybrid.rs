@@ -361,9 +361,7 @@ impl HybridResponder {
 
 pub fn dial_hybrid(sock: &UdpSocket, psk: &[u8; 32], fec: bool) -> R<Session> {
     let offered = if fec { ALONG | 1 } else { 1 };
-    if !sock.peer_addr()?.ip().is_loopback() {
-        return Err("local peer required".into());
-    }
+    sock.peer_addr()?;
     let secret = StaticSecret::random_from_rng(OsRng);
     let client = PublicKey::from(&secret).to_bytes();
     let key = cipher(psk, &client)?;

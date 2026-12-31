@@ -76,7 +76,8 @@ impl Default for Routes {
 }
 impl Routes {
     pub(super) fn add(&mut self, socket: &UdpSocket) -> R<()> {
-        if self.entries.len() >= PATHS || !socket.peer_addr()?.ip().is_loopback() {
+        socket.peer_addr()?;
+        if self.entries.len() >= PATHS {
             return Err("invalid path".into());
         }
         let mut route = Route {

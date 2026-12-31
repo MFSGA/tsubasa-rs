@@ -1,4 +1,4 @@
-"""Compare four real UDP binary pairings on IPv4 loopback."""
+"""Compare four real UDP binary pairings on a local IPv4 address."""
 import os
 import secrets
 import socket
@@ -6,7 +6,7 @@ import subprocess
 import time
 from contextlib import ExitStack
 
-HOST = "127.0.0.1"
+HOST = os.environ.get("TSUBASA_TEST_HOST", "127.0.0.1")
 SIZES = [1, 20, 512, 1199, 1200, 1201, 1452, 4096, 8192, 16384, 32768, 65507]
 
 

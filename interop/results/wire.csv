@@ -1,0 +1,5 @@
+batch,client,server,sent,received,echoed,duplicates,rtt_median_ms,rtt_p95_ms,goodput_mbps
+bind,Go,Go,3456,3456,3456,0,0.085,0.1049,419.958
+bind,Rust,Go,3456,3456,3456,0,0.0724,0.0996,399.011
+bind,Go,Rust,3456,3456,3456,0,0.0886,0.1166,370.114
+bind,Rust,Rust,3456,3456,3456,0,0.0677,0.1004,381.264
