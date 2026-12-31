@@ -28,6 +28,7 @@ pub(crate) struct Codec {
     ack: Option<[u8; 3]>,
     // Half-token units. Each new source earns half a repair, up to 256.
     spent: usize,
+    pub retry: Duration,
     adapt: crate::adapt::Adapt,
     remote_version: Option<u16>,
     redundancy: usize,
@@ -374,7 +375,7 @@ impl Codec {
                 let delay = match g.copies {
                     0 => 50,
                     1 | 3 | 5 => 20,
-                    _ => 60,
+                    _ => self.retry.as_millis().max(60) as u64,
                 };
                 if g.last.unwrap_or(first).elapsed() < Duration::from_millis(delay) {
                     continue;

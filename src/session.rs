@@ -127,6 +127,7 @@ fn session(
         fragments: Reassembler::new(64),
         id: sid,
         stats: Stats::default(),
+        path: Default::default(),
         fec: None,
     })
 }
@@ -267,16 +268,27 @@ pub struct Session {
     rx: Receiver,
     fragments: Reassembler,
     stats: Stats,
+    path: crate::path::Path,
     fec: Option<crate::generation::Codec>,
 }
 impl Session {
+    pub fn smoothed_rtt(&self) -> std::time::Duration {
+        self.path.srtt
+    }
+    fn transmit(&mut self, sock: &UdpSocket, peer: SocketAddr, mut frame: Vec<u8>) -> R<()> {
+        self.path.mark(&mut frame);
+        let wire = self.tx.seal(&frame).map_err(|_| "seal")?;
+        sock.send_to(&wire, peer)?;
+        self.path.record(&wire);
+        Ok(())
+    }
     pub fn enable_fec(&mut self) {
         self.fec.get_or_insert_with(Default::default);
     }
     pub fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
         if let Some(codec) = &mut self.fec {
             for frame in codec.due()? {
-                sock.send_to(&self.tx.seal(&frame).map_err(|_| "seal")?, peer)?;
+                self.transmit(sock, peer, frame)?;
             }
         }
         Ok(())
@@ -288,7 +300,7 @@ impl Session {
         self.stats.closed
     }
     pub fn probe(&mut self, sock: &UdpSocket) -> R<()> {
-        sock.send(&self.tx.seal(&[0x43]).map_err(|_| "probe")?)?;
+        self.transmit(sock, sock.peer_addr()?, vec![0x43])?;
         Ok(())
     }
     pub fn answer(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
@@ -310,7 +322,7 @@ impl Session {
                 value: &value,
             }],
         })?;
-        sock.send_to(&self.tx.seal(&bytes).map_err(|_| "report")?, peer)?;
+        self.transmit(sock, peer, bytes)?;
         Ok(())
     }
 
@@ -343,7 +355,7 @@ impl Session {
                 vec![bytes]
             };
             for frame in frames {
-                sock.send_to(&self.tx.seal(&frame).map_err(|_| "seal")?, peer)?;
+                self.transmit(sock, peer, frame)?;
             }
         }
         Ok(())
@@ -360,7 +372,14 @@ impl Session {
     pub fn receive(&mut self, wire: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
         let bytes = self.rx.open(wire).map_err(|_| "open")?;
         let packet = decode(&bytes)?;
+        for field in &packet.fields {
+            if field.tag == 1 {
+                self.path.report(field.value, std::time::Instant::now());
+            }
+        }
         if let Some(codec) = &mut self.fec {
+            codec.retry =
+                (self.path.srtt + self.path.variance * 4).max(std::time::Duration::from_millis(60));
             codec.control(&packet)?;
         }
         let s = &mut self.stats;

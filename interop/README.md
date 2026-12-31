@@ -139,3 +139,11 @@ and sizes the binomial loss tail to 0.001, requesting 1–16 repairs via
 versioned field 0x10. The sender limits repairs to the source count.
 The sampling window and change threshold are local choices. Upstream's
 wide and resting generation policies remain outside this implementation.
+
+## Path timing
+
+Full reports on path 0 match the last 2048 transmitted counters. Each
+sample subtracts the receiver hold time once. The smoothed RTT and
+variation follow upstream's 1/8 and 1/4 filters. HARQ retries wait at least
+60 ms and otherwise use smoothed RTT plus four variations. Data requests
+a report at most every 50 ms. Short reports are not negotiated.

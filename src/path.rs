@@ -1,0 +1,81 @@
+//! Single-path timing from authenticated full-size Wire v2 reports.
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+pub(crate) struct Path {
+    sent: VecDeque<(u64, Instant)>,
+    asked: Option<Instant>,
+    pub srtt: Duration,
+    pub variance: Duration,
+    pub minimum: Duration,
+}
+impl Path {
+    pub fn mark(&mut self, frame: &mut [u8]) {
+        if frame[0] & 0x40 != 0
+            || matches!(frame[0] & 63, 1 | 2 | 7 | 8)
+                && self
+                    .asked
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(50))
+        {
+            frame[0] |= 0x40;
+            self.asked = Some(Instant::now());
+        }
+    }
+    pub fn record(&mut self, wire: &[u8]) {
+        if self.sent.len() == 2048 {
+            self.sent.pop_front();
+        }
+        self.sent.push_back((
+            u64::from_be_bytes(wire[4..12].try_into().unwrap()),
+            Instant::now(),
+        ));
+    }
+    pub fn report(&mut self, v: &[u8], now: Instant) {
+        if !matches!(v.len(), 37 | 53) || v[0] != 0 {
+            return;
+        }
+        let counter = u64::from_be_bytes(v[1..9].try_into().unwrap());
+        let hold = u32::from_be_bytes(v[33..37].try_into().unwrap());
+        if hold == u32::MAX {
+            return;
+        }
+        let Some(index) = self.sent.iter().position(|(id, _)| *id == counter) else {
+            return;
+        };
+        let (_, at) = self.sent.remove(index).unwrap();
+        let sample = now
+            .duration_since(at)
+            .saturating_sub(Duration::from_micros(hold.into()))
+            .max(Duration::from_micros(1));
+        if self.srtt.is_zero() {
+            self.srtt = sample;
+            self.minimum = sample;
+            self.variance = sample / 2;
+        } else {
+            self.minimum = self.minimum.min(sample);
+            self.variance = (self.variance * 3 + self.srtt.abs_diff(sample)) / 4;
+            self.srtt = (self.srtt * 7 + sample) / 8;
+        }
+    }
+}
+
+#[test]
+fn held_time_and_duplicate_reports() {
+    let mut p = Path::default();
+    let at = Instant::now();
+    let mut v = [0; 37];
+    v[33..].copy_from_slice(&2000u32.to_be_bytes());
+    p.sent.push_back((0, at));
+    p.report(&v, at + Duration::from_millis(22));
+    p.report(&v, at + Duration::from_secs(1));
+    assert_eq!(p.srtt, Duration::from_millis(20));
+    p.sent.push_back((1, at));
+    v[8] = 1;
+    p.report(&v, at + Duration::from_millis(38));
+    assert_eq!(p.srtt, Duration::from_millis(22));
+    assert_eq!(p.variance, Duration::from_micros(11500));
+    assert_eq!(p.minimum, Duration::from_millis(20));
+}
