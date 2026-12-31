@@ -13,7 +13,7 @@ pub struct Sizes {
     pub largest: u16,
 }
 mod reach;
-pub(super) use reach::Reach;
+pub(super) use reach::{Reach, SentFrame};
 #[cfg(target_os = "linux")]
 pub(super) fn delivery_probe(overhead: usize) -> Vec<u8> {
     let mut frame = reach::probe(u32::MAX, 100 + (OsRng.next_u32() % 100) as u16, overhead);
@@ -379,7 +379,7 @@ impl Session {
         self.link.look(Instant::now());
     }
     pub(super) fn overhead(&self) -> usize {
-        if self.tx.short { 24 } else { 28 }
+        self.tx.header_len() + 16
     }
     pub(super) fn flush_link(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
         if self.caps & PROBED != 0 {

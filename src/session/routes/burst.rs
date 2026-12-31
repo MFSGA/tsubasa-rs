@@ -36,11 +36,48 @@ impl<'a> Burst<'a> {
             self.flush(session)?;
         }
         let pkt = session.seal_for_send(id, frame, carries)?;
+        self.push(session, id, pkt)
+    }
+
+    // Streams select reports before padding in send_stream_on. Flush the
+    // previous burst before numbering this packet, since a GSO delivery
+    // probe may also consume a number.
+    pub(in crate::session) fn write_stream(
+        &mut self,
+        session: &mut Session,
+        id: usize,
+        mut packet: Vec<u8>,
+        carries: bool,
+    ) -> R<()> {
+        if self.queue.len() == STREAM_BURST {
+            self.flush(session)?;
+        }
+        if session.chain.is_some() {
+            return Err("upgrade pending".into());
+        }
+        let offset = session.tx.header_len();
+        debug_assert!(matches!(packet[offset] & 63, 15 | 19));
+        session.ask_at(&mut packet, offset, Instant::now());
+        let frame = session.mark_for_send(id, &mut packet[offset..]);
+        let (wire, ctr) = session.tx.seal_prepared(id, packet).map_err(|_| "seal")?;
+        self.push(
+            session,
+            id,
+            Sealed {
+                wire,
+                ctr,
+                frame,
+                carries,
+            },
+        )
+    }
+
+    fn push(&mut self, session: &mut Session, id: usize, pkt: Sealed) -> R<()> {
         // Alternate sockets and per-path copies must keep their exact route.
         // A lone feedback packet can leave as soon as it is ready.
         if self.batch
             && cfg!(target_os = "linux")
-            && (carries || !self.queue.is_empty())
+            && (pkt.carries || !self.queue.is_empty())
             && session.routes.entries.len() == 1
             && session.routes.entries[0].socket.is_none()
         {
@@ -113,9 +150,16 @@ mod tests {
         session.routes.entries[0].peer = Some(addr);
         let mut burst = Burst::new(&tx, tx.local_addr().unwrap());
         for i in 1..=3 {
-            burst
-                .write(&mut session, 0, vec![15, 0, 1, 0, 0, 0, 1, i], true)
-                .unwrap();
+            let data = [15, 0, 1, 0, 0, 0, 1, i];
+            if i == 2 {
+                burst.write(&mut session, 0, data.to_vec(), true).unwrap();
+            } else {
+                let mut packet = session.start_stream_packet(data.len()).unwrap();
+                packet.extend_from_slice(&data);
+                let allocation = packet.as_ptr();
+                burst.write_stream(&mut session, 0, packet, true).unwrap();
+                assert_eq!(burst.queue.last().unwrap().wire.as_ptr(), allocation);
+            }
         }
         assert_eq!(burst.queue.len(), 3);
         let first = burst.queue[0].wire.clone();
@@ -154,7 +198,7 @@ mod tests {
             .map(|i| Sealed {
                 wire: vec![i as u8; 32 + i],
                 ctr: i as u64,
-                frame: vec![15],
+                frame: calibration::SentFrame::new(&[15]),
                 carries: true,
             })
             .collect();

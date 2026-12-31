@@ -472,7 +472,8 @@ impl Session {
         let trailer = if fields == 0 { 0 } else { fields + 2 };
         let prefix = if header == Some(2) { 2 } else { 7 };
         let size = shape.padded(prefix + data.len() + trailer);
-        let mut frame = Vec::with_capacity(size);
+        let mut frame = self.start_stream_packet(size)?;
+        let offset = frame.len();
         if prefix == 2 {
             frame.extend([19, token as u8]);
         } else {
@@ -481,9 +482,9 @@ impl Session {
             frame.extend(token.to_be_bytes());
         }
         frame.extend_from_slice(data);
-        frame.resize(size - trailer, 0);
+        frame.resize(offset + size - trailer, 0);
         if selected != 0 {
-            frame[0] |= 128;
+            frame[offset] |= 128;
             let start = frame.len();
             while selected != 0 {
                 let reported = selected.trailing_zeros() as usize;
@@ -499,7 +500,7 @@ impl Session {
             burst.flush(self)?;
             self.answer(burst.sock, burst.peer)?;
         }
-        burst.write(
+        burst.write_stream(
             self,
             id,
             frame,
@@ -562,6 +563,57 @@ fn owed_trace() {
         };
         let n = reserved(mask.count_ones() as usize, i % 2 == 1, i % 4 >= 2);
         println!("owed {i} {n}");
+    }
+}
+
+#[test]
+fn prepared_streams_keep_the_header_outside_the_feedback_budget() {
+    for short in [false, true] {
+        let (mut a, mut b) = migration::streams_pair();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let token = 0x12345;
+        a.tx.short = short;
+        b.rx.short = short;
+        remember(&mut a.streams.heard, token);
+        a.configure_profile(
+            Sizes {
+                low: 390,
+                high: 530,
+                largest: 1100,
+            },
+            false,
+        )
+        .unwrap();
+        let mut buf = [0; 1200];
+        // The excluded interval includes both endpoints. The last byte
+        // before it and the configured cap leave no space for feedback.
+        for size in [389usize, 1100, 390, 530, 531] {
+            let width = if short { 2 } else { 7 };
+            let data = vec![0; size - a.overhead() - width];
+            a.send_stream_packet(&tx, rx.local_addr().unwrap(), token, &data)
+                .unwrap();
+            let n = rx.recv(&mut buf).unwrap();
+            if matches!(size, 389 | 1100) {
+                assert_eq!(n, size);
+            } else {
+                assert!((531..=1100).contains(&n));
+            }
+            let plain = b.rx.open(&buf[..n]).unwrap();
+            let expected_short = short && !(390..=530).contains(&size);
+            assert_eq!(plain[0] & 63, if expected_short { 19 } else { 15 });
+            let header = if expected_short { 2 } else { 7 };
+            assert_eq!(&plain[header..header + data.len()], data);
+            if !expected_short {
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([plain[1], plain[2]])),
+                    data.len()
+                );
+            }
+            decode(&plain).unwrap();
+        }
     }
 }
 

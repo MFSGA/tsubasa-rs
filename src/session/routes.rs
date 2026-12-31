@@ -429,6 +429,19 @@ impl Session {
         self.send_one(id, sock, peer, pkt)
     }
 
+    pub(super) fn start_stream_packet(&mut self, size: usize) -> R<Vec<u8>> {
+        self.tx
+            .start_packet(std::mem::take(&mut self.routes.wire_buffer), size)
+            .map_err(|_| "stream packet bounds".into())
+    }
+
+    fn mark_for_send(&mut self, id: usize, frame: &mut [u8]) -> calibration::SentFrame {
+        if !self.reports.confirmed() || frame[0] & 0x40 != 0 {
+            self.routes.entries[id].path.mark(frame);
+        }
+        calibration::SentFrame::new(frame)
+    }
+
     fn seal_for_send(&mut self, id: usize, mut frame: Vec<u8>, carries: bool) -> R<Sealed> {
         if self.chain.is_some() {
             return Err("upgrade pending".into());
@@ -442,10 +455,7 @@ impl Session {
         if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 20..=24) {
             self.ride_reports(id, &mut frame);
         }
-        let r = &mut self.routes.entries[id];
-        if !self.reports.confirmed() || frame[0] & 0x40 != 0 {
-            r.path.mark(&mut frame);
-        }
+        let sent = self.mark_for_send(id, &mut frame);
         let (wire, ctr) = self
             .tx
             .seal_into(id, &frame, std::mem::take(&mut self.routes.wire_buffer))
@@ -453,7 +463,7 @@ impl Session {
         Ok(Sealed {
             wire,
             ctr,
-            frame,
+            frame: sent,
             carries,
         })
     }
@@ -468,7 +478,7 @@ impl Session {
         };
         if let Err(e) = send {
             if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) {
-                if pkt.frame[0] & 63 != 5 {
+                if pkt.frame.flags & 63 != 5 {
                     r.reach.too_big(pkt.wire.len() as u16);
                 }
                 return Ok(());
@@ -493,10 +503,10 @@ impl Session {
         self.outgoing.wire = self.outgoing.wire.saturating_add(size as u64);
         // Silence alone can start a size sweep only on the sole path.
         // Multipath requires length evidence or an explicit socket error.
-        if self.caps & calibration::PROBED != 0 && (single || frame[0] & 63 == 5) {
+        if self.caps & calibration::PROBED != 0 && (single || frame.flags & 63 == 5) {
             r.reach.note(ctr, size, &frame);
         }
-        if matches!(frame[0] & 63, 1..=3 | 7 | 8 | 15 | 19..=24) {
+        if matches!(frame.flags & 63, 1..=3 | 7 | 8 | 15 | 19..=24) {
             r.watch.last_send = Some(now);
             r.alarm
                 .sent(now, r.path.last_answer, self.reports.period(), size);
@@ -514,7 +524,7 @@ impl Session {
         if wire.capacity() <= 2048 && wire.capacity() > self.routes.wire_buffer.capacity() {
             self.routes.wire_buffer = wire;
         }
-        if frame[0] & 0x40 != 0 {
+        if frame.flags & 0x40 != 0 {
             self.routes.asked(id, now);
         }
         if carries {
@@ -526,7 +536,7 @@ impl Session {
 struct Sealed {
     wire: Vec<u8>,
     ctr: u64,
-    frame: Vec<u8>,
+    frame: calibration::SentFrame,
     carries: bool,
 }
 

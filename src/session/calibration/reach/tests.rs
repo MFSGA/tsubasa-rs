@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn distinguish_mtu_markers_from_data_and_other_probes() {
+    for flags in [5, 0x45, 0x85, 0xc5] {
+        let frame = [flags, 255, 255, 255, 255, 0, 100];
+        assert!(SentFrame::new(&frame).probe);
+        assert!(!SentFrame::new(&frame[..4]).probe);
+        assert!(!SentFrame::new(&[flags, 255, 255, 255, 0]).probe);
+    }
+    assert!(!SentFrame::new(&[19, 255, 255, 255, 255]).probe);
+}
+
+#[test]
 fn reach_trace() {
     let now = Instant::now();
     for c in 0..64 {
@@ -66,7 +77,7 @@ fn sweep(r: &mut Reach, now: Instant, first: u64, cap: u16) -> [u8; 53] {
     for (n, f) in frames.iter().enumerate() {
         let size = (f.len() + 24) as u16;
         assert_eq!(&f[5..7], &size.to_be_bytes());
-        r.note(first + n as u64, size, f);
+        r.note(first + n as u64, size, &SentFrame::new(f));
         if size <= cap {
             bitmap |= 1 << (9 - n);
         }
@@ -131,7 +142,7 @@ fn stale_bitmap_retries_and_late_bits_fix_a_provisional_limit() {
 #[test]
 fn silent_link_uses_short_markers_and_backs_off() {
     let mut r = Reach::default();
-    r.note(21, 1420, &[0x41]);
+    r.note(21, 1420, &SentFrame::new(&[0x41]));
     let mut now = r.deadline().unwrap();
     for step in 0..4 {
         let _ = sweep(&mut r, now, 30 + 10 * step, 0);
@@ -175,7 +186,7 @@ fn reach_grid_trace() {
 #[test]
 fn a_silent_multihomed_route_is_not_evidence_of_a_packet_size_limit() {
     let mut r = Reach::default();
-    r.note(1, 1452, &[15]);
+    r.note(1, 1452, &SentFrame::new(&[15]));
     assert!(r.deadline().is_some());
     r.multipath(true);
     assert!(r.due(Instant::now() + WAIT, 1452, 24).is_empty());

@@ -139,12 +139,18 @@ impl Session {
         }
     }
     pub(super) fn ask_on_data(&mut self, frame: &mut Vec<u8>, now: Instant) {
+        self.ask_at(frame, 0, now)
+    }
+
+    // A prepared packet already includes the outer header. The available
+    // space and trailer length are relative to the frame inside it.
+    pub(super) fn ask_at(&mut self, frame: &mut Vec<u8>, offset: usize, now: Instant) {
         self.reports.on_data(now);
         if self.seen.is_empty() && self.declarations().iter().all(|d| d.deadline().is_none()) {
             return;
         }
-        let has_fields = frame[0] & 128 != 0;
-        let space = self.shape().behind(frame.len());
+        let has_fields = frame[offset] & 128 != 0;
+        let space = self.shape().behind(frame.len() - offset);
         if space < 4 {
             return;
         }
@@ -164,7 +170,7 @@ impl Session {
             false,
         );
         if has_fields || frame.len() > start {
-            frame[0] |= 128;
+            frame[offset] |= 128;
             frame.extend((old + (frame.len() - start) as u16).to_be_bytes());
         }
     }

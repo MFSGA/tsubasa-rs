@@ -131,18 +131,43 @@ impl Sender {
         self.seal_into(path, plain, Vec::new())
     }
 
-    // The caller may recycle storage after a successful socket write.
-    // The counter and header are generated anew for every packet.
+    pub(crate) fn header_len(&self) -> usize {
+        if self.short { 8 } else { 12 }
+    }
+
+    // Leave room for the outer header and authentication tag. The caller
+    // can append a Streams frame directly, including any late reports.
+    pub(crate) fn start_packet(&self, mut out: Vec<u8>, size: usize) -> Result<Vec<u8>, Error> {
+        let header = self.header_len();
+        if size == 0 || size > 65507 - header - 16 {
+            return Err(Error::Bounds);
+        }
+        out.clear();
+        out.reserve_exact((header + size + 16).next_multiple_of(64));
+        out.resize(header, 0);
+        Ok(out)
+    }
+
     pub(crate) fn seal_into(
         &mut self,
         path: usize,
         plain: &[u8],
+        out: Vec<u8>,
+    ) -> Result<(Vec<u8>, u64), Error> {
+        let mut packet = self.start_packet(out, plain.len())?;
+        packet.extend_from_slice(plain);
+        self.seal_prepared(path, packet)
+    }
+
+    // Check the actual body after any declarations were appended. Only
+    // allocate a number here, in final transmission order, after any probes.
+    pub(crate) fn seal_prepared(
+        &mut self,
+        path: usize,
         mut out: Vec<u8>,
     ) -> Result<(Vec<u8>, u64), Error> {
-        if path >= PATHS
-            || plain.is_empty()
-            || plain.len() > 65507 - if self.short { 24 } else { 28 }
-        {
+        let prefix = self.header_len();
+        if path >= PATHS || out.len() <= prefix || out.len() > 65507 - 16 {
             return Err(Error::Bounds);
         }
         let number = self.next[path].ok_or(Error::Exhausted)?;
@@ -156,13 +181,9 @@ impl Sender {
         } else {
             &header[..]
         };
-        out.clear();
-        out.reserve_exact((header.len() + plain.len() + 16).next_multiple_of(64));
-        out.extend_from_slice(header);
-        out.extend_from_slice(plain);
-        let tag = self
-            .cipher
-            .seal(nonce(c), header, &mut out[header.len()..])?;
+        let (dest, plain) = out.split_at_mut(prefix);
+        dest.copy_from_slice(header);
+        let tag = self.cipher.seal(nonce(c), header, plain)?;
         out.extend_from_slice(tag.as_ref());
         self.next[path] = if number < MAX_NUMBER {
             Some(number + 1)
@@ -243,6 +264,41 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prepared_packet_checks_the_final_size_and_numbers_only_at_seal() {
+        for short in [false, true] {
+            let mut tx = Sender::new(31, &[4; 32]).unwrap();
+            let mut rx = Receiver::new(31, &[4; 32]).unwrap();
+            tx.short = short;
+            rx.short = short;
+            let limit = 65507 - tx.header_len() - 16;
+            assert_eq!(tx.start_packet(Vec::new(), 0), Err(Error::Bounds));
+            assert_eq!(tx.start_packet(Vec::new(), limit + 1), Err(Error::Bounds));
+            let empty = tx.start_packet(Vec::new(), 1).unwrap();
+            assert_eq!(tx.seal_prepared(0, empty), Err(Error::Bounds));
+
+            let mut oversized = tx.start_packet(Vec::new(), limit).unwrap();
+            oversized.resize(65507 - 16 + 1, 0);
+            assert_eq!(tx.seal_prepared(0, oversized), Err(Error::Bounds));
+            let mut packet = tx.start_packet(vec![0xaa; 2048], 128).unwrap();
+            let slot = packet.as_ptr();
+            packet.extend_from_slice(&[15; 128]);
+            // A delivery probe may be emitted before the current batch.
+            let (probe, first) = tx.seal_counted(0, &[5; 32]).unwrap();
+            let (wire, second) = tx.seal_prepared(0, packet).unwrap();
+            assert_eq!((first, second), (0, 1));
+            assert_eq!(wire.as_ptr(), slot);
+            assert_eq!(rx.open(&probe).unwrap(), [5; 32]);
+            assert_eq!(rx.open(&wire).unwrap(), [15; 128]);
+
+            let mut full = tx.start_packet(Vec::new(), limit).unwrap();
+            full.resize(65507 - 16, 1);
+            let (wire, _) = tx.seal_prepared(1, full).unwrap();
+            assert_eq!(wire.len(), 65507);
+            assert_eq!(rx.open(&wire).unwrap(), vec![1; limit]);
+        }
+    }
+
     #[test]
     fn recycled_output_matches_fresh_packets_across_sizes_and_paths() {
         let mut tx = Sender::new(9, &[3; 32]).unwrap();

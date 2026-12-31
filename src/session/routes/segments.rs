@@ -168,7 +168,7 @@ mod tests {
             .map(|(i, &n)| Sealed {
                 wire: vec![i as u8; n],
                 ctr: i as u64,
-                frame: vec![15],
+                frame: calibration::SentFrame::new(&[15]),
                 carries: true,
             })
             .collect()

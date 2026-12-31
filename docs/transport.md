@@ -422,6 +422,14 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
+Streams builds each frame directly in its outgoing packet buffer. The
+space reserved for the outer header stays outside the padding and
+feedback calculations. The sender assigns a packet number after any
+preceding probe and authenticates the completed frame in place. A queued
+packet keeps the ciphertext, flags and probe status. This saves one full
+frame copy and lets the socket loop account for partial writes without
+holding a second copy of each payload.
+
 On Linux, a single-path Streams sender groups ready datagrams without
 waiting. It uses UDP segmentation for runs of equal-sized packets with
 an optional short tail. Each packet must be at least 1,000 bytes. A run

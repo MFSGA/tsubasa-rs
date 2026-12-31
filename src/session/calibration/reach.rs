@@ -6,6 +6,21 @@ const STEPS: u16 = 8;
 const RECHECK: Duration = Duration::from_secs(30);
 const MAX_REST: Duration = Duration::from_secs(600);
 const PROBE: u32 = u32::MAX;
+// Only these fields are needed after a successful socket write.
+// In particular, a Streams burst need not retain its plaintext.
+pub(in crate::session) struct SentFrame {
+    pub(in crate::session) flags: u8,
+    probe: bool,
+}
+impl SentFrame {
+    pub(in crate::session) fn new(frame: &[u8]) -> Self {
+        Self {
+            flags: frame[0],
+            probe: frame[0] & 63 == 5 && frame.get(1..5) == Some(&PROBE.to_be_bytes()),
+        }
+    }
+}
+
 struct Trial {
     counter: u64,
     size: u16,
@@ -54,8 +69,8 @@ impl Reach {
         self.answered
             .is_some_and(|at| now.saturating_duration_since(at) < self.rest)
     }
-    pub(in crate::session) fn note(&mut self, ctr: u64, size: u16, frame: &[u8]) {
-        if frame[0] & 63 == 5 && frame.get(1..5) == Some(&[255; 4]) {
+    pub(in crate::session) fn note(&mut self, ctr: u64, size: u16, frame: &SentFrame) {
+        if frame.probe {
             if self.waiting.is_some() && self.tried.len() < 10 {
                 self.tried.push(Trial {
                     counter: ctr,
@@ -64,7 +79,7 @@ impl Reach {
                 });
             }
         } else if size > FLOOR
-            && matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 15 | 19..=24)
+            && matches!(frame.flags & 63, 1 | 2 | 7 | 8 | 15 | 19..=24)
             && self.waiting.is_none()
             && self.next.is_none()
             && !self.resting(Instant::now())
