@@ -10,10 +10,10 @@ import time
 
 from matrix import HOST, address, stop, udp
 from measure import PAIRS
-from migrate import SIZE
+from migrate import COUNTERS, SIZE, counters
 
 FIELDS = ("client server run case flows echo_bytes elapsed_us echo_mbps ports sids "
-          "up0 up1 down0 down1 cut_path lost_up lost_down after_up after_down first_reply_ms").split()
+          "up0 up1 down0 down1 cut_path lost_up lost_down after_up after_down first_reply_ms max_read_gap_ms").split() + COUNTERS
 
 
 def trial(client, server, mode, run=1):
@@ -98,7 +98,7 @@ def trial(client, server, mode, run=1):
             raise RuntimeError(("insufficient traffic after interruption", large, lost, after, gap))
         us = int(line[3])
         result = [client, server, run, mode, 16, SIZE, us, round(8*SIZE/us, 3), 2, 1,
-                  *large[0], *large[1], cut, *lost, *after, gap]
+                  *large[0], *large[1], cut, *lost, *after, gap, int(line[4]) / 1000, *counters(client, line[5:])]
         print(*result, flush=True)
         return result
 

@@ -3,8 +3,10 @@
 Each directory contains [an example summary](baseline/summary.csv), three
 UDP rounds per pairing and the two sets of 24 Streams trials. The first
 name is the client. The baseline is Rust 366f66c. All Go builds come from
-9d262116bb47a0c2b657286ba4baf90e4cadc79c. Tests run sequentially on a
-single x86-64 Linux host using IPv4 loopback. No change to the Go checkout
+9d262116bb47a0c2b657286ba4baf90e4cadc79c. Throughput tests run
+sequentially on a single x86-64 Linux host using IPv4 loopback.
+Low-rate discovery runs the four pairings concurrently on separate
+sockets for each scenario. No change to the Go checkout
 or to the published relay implementations is required.
 
 Run the following from the Rust repository in the interop shell.
@@ -154,6 +156,17 @@ finding stalls and regressions. They do not characterize a physical link.
   the median of the longest application gaps was 19.237, 123.152, 36.065
   and 211.530 ms. Rust clients can stall longer after a hard cut even
   when the relay is already seeing replies on the successor.
+- [Compact packet tails](compact/summary.csv) matched 560 Go
+  source encodings and 384 repair encodings. Two early loss tests hit
+  a 1-byte overflow at the 128-packet watermark boundary. Accounting for
+  the actual header fixed it. [Four extra sweeps](compact/boundary-repeat.csv)
+  then passed 96/96 short transfers. Clean median upload packet counts
+  fell from 306 to 232 for Rust → Go and 311 to 233 for Rust → Rust.
+  Across 48 Rust-client runs in the ordinary migration, pressure and
+  two-path suites, 290,709/302,729 sources and 16,479/16,479 repairs
+  used the compact forms. Maximum group sizes ranged from 64 to 256.
+  Application pauses under hard cutover were still long at 138.673 and
+  261.777 ms for Rust → Go and Rust → Rust, versus 29.569 ms for Go → Go.
 
 ## Migration fixture
 
@@ -185,3 +198,13 @@ rejected for size. The late case delivers delayed packets from retired
 paths. Cutover discards them. Smaller delivers them while rejecting
 packets above 948 bytes on both replacement paths. Three runs per pair
 and scenario verify 288 MiB of replies over 72 session changes.
+
+From the compact batch, the migration and two-port CSV files also
+record client-side Rust encoder counts. The Go relay does not publish
+the corresponding counters through this fixture, so Go client rows
+leave them blank. `rust_max_group` counts members in the largest
+closed stripe. `rust_compact_sources` counts LAST frames.
+`rust_compact_repairs` includes LREPAIR for either coding layout.
+`rust_whole` counts repairs whose source packets were coded whole.
+`rust_halved` counts changes of layout on already closed stripes. A
+stripe first closed as halves does not contribute to that column.

@@ -118,6 +118,15 @@ struct Block {
 const REPAIR_ROOM: usize = 42;
 
 impl Block {
+    fn whole_size(&self, pn: u64, compact: bool, head: usize) -> usize {
+        let first = self.members[0].0;
+        let header = if compact && pn - first < 1 << 24 && self.sent < 1 << 16 {
+            11
+        } else {
+            13 + wire::uv_len(first)
+        };
+        head + header + self.longest
+    }
     fn halve(&mut self) -> bool {
         if self.cut != 1 {
             return false;
@@ -136,7 +145,15 @@ impl Block {
         if self.cut != 0 {
             return;
         }
-        self.cut = if policy.whole(self.longest, mtu) {
+        let next = self.members.last().unwrap().0 + 1;
+        self.cut = if policy.whole(mtu)
+            && self.longest > mtu / 2
+            && self.whole_size(
+                next,
+                policy.compact,
+                wire::uv_len(next) + wire::uv_len(next - self.members[0].0),
+            ) <= mtu
+        {
             1
         } else {
             2
@@ -155,16 +172,20 @@ impl Block {
         }
     }
 
-    fn repair(&mut self, pn: u64, lane: usize) -> Vec<u8> {
+    fn repair(&mut self, pn: u64, lane: usize, compact: bool) -> Vec<u8> {
         let k = self.members.len();
         let first = self.members[0].0;
         let last = self.members[k - 1].0;
         let seed = crate::fec::seed(0, self.sent);
-        let mut f = vec![if self.cut == 1 { 20 } else { 7 }];
-        numbers(&mut f, &[first, last - first, k as u64]);
-        f.extend(seed.to_be_bytes());
         let width = self.longest.div_ceil(self.cut) + 2;
-        put(&mut f, width as u64);
+        let mut f = wire::SymbolHeader {
+            first,
+            span: last - first,
+            k,
+            index: self.sent,
+            whole: self.cut == 1,
+        }
+        .encode(pn, compact, width);
         let start = f.len();
         f.resize(start + width, 0);
         let cs = mixed_seed(seed, k * self.cut);
@@ -205,7 +226,9 @@ impl Encoder {
             self.close(lane, mtu, false, true);
         }
         for b in self.blocks.values_mut() {
-            if b.longest + REPAIR_ROOM > mtu && b.halve() {
+            if b.whole_size(b.members.last().unwrap().0 + 1, self.policy.compact, 2) > mtu
+                && b.halve()
+            {
                 self.stats.halved += 1;
             }
         }
@@ -268,20 +291,24 @@ impl Encoder {
             }
         }
     }
-    pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize) -> Option<Vec<u8>> {
+    pub fn parity(&mut self, pn: u64, now: Instant, mtu: usize, head: usize) -> Option<Vec<u8>> {
         self.expire(pn, now, mtu);
         let b = self.blocks.values_mut().find(|b| b.due > 0)?;
-        if (b.longest + REPAIR_ROOM > mtu
-            || self.policy.drops != 0 && b.longest + REPAIR_ROOM >= self.policy.drops)
-            && b.halve()
-        {
+        // The watermark can be in an older stripe than the one we
+        // repair. Its larger varint also consumes packet space.
+        let whole = b.whole_size(pn, self.policy.compact, head);
+        if (whole > mtu || self.policy.drops != 0 && whole >= self.policy.drops) && b.halve() {
             self.stats.halved += 1;
         }
         self.stats.repairs += 1;
         if b.cut == 1 {
             self.stats.whole_repairs += 1;
         }
-        Some(b.repair(pn, self.lane))
+        let f = b.repair(pn, self.lane, self.policy.compact);
+        if f[0] >= 28 {
+            self.stats.compact_repairs += 1;
+        }
+        Some(f)
     }
     pub fn member(
         &mut self,
@@ -290,6 +317,7 @@ impl Encoder {
         now: Instant,
         mtu: usize,
         boundary: bool,
+        last: bool,
     ) {
         let slot = self.open[self.lane].get_or_insert((pn, now + QUIET));
         slot.1 = now + QUIET;
@@ -297,8 +325,8 @@ impl Encoder {
         let b = self.blocks.entry(first).or_default();
         b.policy = self.policy;
         b.lane = self.lane;
-        packet.push(11);
-        numbers(packet, &[b.members.len() as u64, pn - first]);
+        wire::membership(packet, b.members.len(), pn - first, last);
+        self.stats.compact_sources += u64::from(last);
         b.longest = b.longest.max(packet.len());
         b.size += packet.len();
         b.members.push((pn, packet.clone()));
@@ -393,6 +421,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_repair_reserves_the_actual_watermark_varint() {
+        let mut e = Encoder::default();
+        e.policy.compact = true;
+        e.policy.passed = 1426;
+        e.policy.loss.remember(0.03);
+        let now = Instant::now();
+        e.member(126, &mut vec![0; 1409], now, 1426, true, false);
+        assert_eq!(e.blocks[&126].cut, 1);
+        e.probe(1426);
+        let mut p = Vec::new();
+        numbers(&mut p, &[129, 128]);
+        p.extend(e.parity(129, now, 1426, p.len()).unwrap());
+        assert!(p.len() <= 1426);
+        assert_eq!(e.stats.halved, 1);
+        assert_eq!(e.stats.compact_repairs, 1);
+    }
+
+    #[test]
     fn late_whole_repair_does_not_erase_new_half_repairs() {
         for reason in 0..3 {
             let mut e = Encoder::default();
@@ -401,10 +447,10 @@ mod tests {
             e.policy.passed = 1400;
             let now = Instant::now();
             let mut source = vec![1; 1234];
-            e.member(1, &mut source, now, 1400, true);
+            e.member(1, &mut source, now, 1400, true, false);
             e.probe(1400);
             let mut old = vec![2, 1];
-            old.extend(e.parity(2, now, 1400).unwrap());
+            old.extend(e.parity(2, now, 1400, 2).unwrap());
             let Item::Repair(previous) = wire::parse(&old).unwrap().items.remove(0) else {
                 panic!()
             };
@@ -419,7 +465,7 @@ mod tests {
             for pn in 3..=4 {
                 let mut p = vec![pn, pn - 1];
                 p.extend(
-                    e.parity(u64::from(pn), now, if reason == 0 { 900 } else { 1400 })
+                    e.parity(u64::from(pn), now, if reason == 0 { 900 } else { 1400 }, 2)
                         .unwrap(),
                 );
                 assert!(p.len() <= 900);
@@ -451,7 +497,7 @@ mod tests {
                 let mut p = vec![];
                 numbers(&mut p, &[n, n - 1]);
                 p.resize(640 + n as usize % 7, n as u8);
-                e.member(n, &mut p, now, 1200, false);
+                e.member(n, &mut p, now, 1200, false, false);
                 if n <= 65 {
                     lost.push(p);
                 } else {
@@ -461,7 +507,7 @@ mod tests {
             assert_eq!(e.stats.largest_group, 256);
             let mut rebuilt = Vec::new();
             for pn in 257..=600 {
-                let Some(f) = e.parity(pn, now, 1200) else {
+                let Some(f) = e.parity(pn, now, 1200, 4) else {
                     break;
                 };
                 let mut wire = vec![];
@@ -492,7 +538,7 @@ fn interleaved_gaps_settle_on_their_own_path() {
         encoder.lane = (pn as usize - 1) % 2;
         let mut packet = Vec::new();
         numbers(&mut packet, &[pn, pn - 1, 6]);
-        encoder.member(pn, &mut packet, now, 1100, pn >= 7);
+        encoder.member(pn, &mut packet, now, 1100, pn >= 7, false);
         flight.insert(
             pn,
             Sent {
@@ -545,7 +591,7 @@ fn stalled_gap_can_still_emit_repairs_past_queue_limit() {
     let mut c = Connection::new(5, true);
     let now = Instant::now();
     let mut member = vec![1, 0, 6];
-    c.encoder.member(1, &mut member, now, c.mtu, true);
+    c.encoder.member(1, &mut member, now, c.mtu, true, false);
     c.encoder.probe(c.mtu);
     c.pn = MAX_PACKETS as u64;
     let data = c.poll_transmit(now).unwrap();
@@ -566,7 +612,7 @@ fn lost_repair_before_lost_member_keeps_the_received_prefix() {
     for pn in [1, 3, 4] {
         let mut bytes = vec![];
         numbers(&mut bytes, &[pn, pn - 1, 6]);
-        a.encoder.member(pn, &mut bytes, now, a.mtu, pn == 4);
+        a.encoder.member(pn, &mut bytes, now, a.mtu, pn == 4, false);
         a.sent.insert(
             pn,
             Sent {

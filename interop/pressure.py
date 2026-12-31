@@ -10,11 +10,11 @@ import time
 
 from matrix import HOST, address, stop, udp
 from measure import PAIRS
-from migrate import SIZE
+from migrate import COUNTERS, SIZE, counters
 
 COLUMNS = ("client server run case flows echo_bytes elapsed_us echo_mbps ports sids move1_at move2_at "
            "up0 up1 up2 down0 down1 down2 dropped_up dropped_down retired_up retired_down "
-           "late_up late_down mtu_up mtu_down gap1_ms gap2_ms max_read_gap_ms").split()
+           "late_up late_down mtu_up mtu_down gap1_ms gap2_ms max_read_gap_ms").split() + COUNTERS
 
 
 def trial(client, server, mode, run=1):
@@ -109,7 +109,7 @@ def trial(client, server, mode, run=1):
         line = c.stdout.read().split()
         if c.returncode or line[:3] != ["migrated", "16", str(SIZE)] or s.poll() is not None:
             raise RuntimeError((client, server, mode, total, lost, late, retired, large, line))
-        a, b, us, gap = map(int, line[3:])
+        a, b, us, gap = map(int, line[3:7])
         if not (SIZE // 4 <= a < SIZE * 2 // 3 <= b < SIZE):
             raise ValueError(("move times", line))
         if (len(sessions) != 3 or len(paths) != 3 or min(map(min, total)) < 16
@@ -120,7 +120,7 @@ def trial(client, server, mode, run=1):
         gaps = [round(1000 * max(0, first[i + 1] - last[i]), 3) for i in range(2)]
         row = [client, server, run, mode, 16, SIZE, us, round(8 * SIZE / us, 3),
                len(paths), len(sessions), a, b, *total[0], *total[1], *lost,
-               *retired, *late, *large, *gaps, gap / 1000]
+               *retired, *late, *large, *gaps, gap / 1000, *counters(client, line[7:])]
         print(*row, flush=True)
         return row
 

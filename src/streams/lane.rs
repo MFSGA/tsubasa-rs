@@ -354,7 +354,7 @@ impl Connection {
         let short = self.encoder.owed()
             || self.moved
             || self.announce
-            || first.is_none_or(|q| q.front().is_some_and(|p| p[0] == 10));
+            || first.is_none_or(|q| q.front().is_some_and(|p| p.tag() == 10));
         let left = id
             .and_then(|id| self.streams.get(&id))
             .map_or(0, |s| s.waiting_bytes);

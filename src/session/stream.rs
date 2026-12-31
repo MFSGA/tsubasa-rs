@@ -41,9 +41,8 @@ impl Packets {
     }
 }
 impl Session {
-    fn policy(&self, id: usize) -> crate::streams::policy::Policy {
+    fn policy(&self, id: usize, overhead: usize) -> crate::streams::policy::Policy {
         let mss = self.wire_limit();
-        let overhead = self.overhead() + 7;
         let path = &self.routes.entries[id].path;
         crate::streams::policy::Policy {
             loss: path.stream_loss,
@@ -59,10 +58,10 @@ impl Session {
     /// Refresh delivery estimates on the steady path. Use flush_stream for
     /// path-aware scheduling when multiple sockets are available.
     pub fn update_stream(&mut self, conn: &mut crate::streams::Connection) -> R<()> {
-        conn.follow_limit(self.stream_payload_limit())?;
+        let overhead = self.stream_overhead(conn.token());
+        conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
         let id = self.routes.steady();
-        let mut policy = self.policy(id);
-        let overhead = self.overhead() + 7;
+        let mut policy = self.policy(id, overhead);
         let path = &mut self.routes.entries[id].path;
         if let Some(p) = &mut path.pacer {
             policy.limited = p.offer(conn.backlog(), Instant::now());
@@ -93,18 +92,19 @@ impl Session {
             }
             return Ok(count);
         }
-        conn.follow_limit(self.stream_payload_limit())?;
+        let overhead = self.stream_overhead(conn.token());
+        conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
         let now = Instant::now();
         let waiting = conn.backlog();
         let (ids, limit) = self.routes.stream_paths(now, waiting > 0);
         let mut views = Vec::with_capacity(ids.len());
         for id in ids {
-            let policy = self.policy(id);
+            let policy = self.policy(id, overhead);
             let path = &self.routes.entries[id].path;
             let pacer = path.pacer.as_ref().ok_or("unconfigured path")?;
             let (confirmed, bytes) = pacer.flight();
             conn.tunnel_flight(id, confirmed, bytes, path.unconfirmed_since(confirmed), now);
-            views.push(pacer.stream_view(id, path, policy, self.overhead() + 7));
+            views.push(pacer.stream_view(id, path, policy, overhead));
         }
         let offers = conn.prepare_paths(&views, limit, now);
         for v in &mut views {
@@ -164,6 +164,19 @@ impl Session {
     pub fn take_stream_packet_on(&mut self) -> Option<(u32, u8, Vec<u8>)> {
         self.streams.queue.pop_front()
     }
+    fn short_stream(&self, token: u32) -> bool {
+        self.tx.short
+            && self.streams.heard.iter().find(|&&n| n as u8 == token as u8) == Some(&token)
+    }
+    fn stream_overhead(&self, token: u32) -> usize {
+        self.overhead() + if self.short_stream(token) { 2 } else { 7 }
+    }
+    /// Payload limit for the currently selected header of a known token.
+    pub fn stream_payload_limit_for(&self, token: u32) -> usize {
+        self.wire_limit()
+            .saturating_sub(self.stream_overhead(token))
+    }
+    /// Payload limit with the full token and an explicit length.
     pub fn stream_payload_limit(&self) -> usize {
         self.wire_limit().saturating_sub(self.overhead() + 7)
     }
@@ -186,8 +199,7 @@ impl Session {
         data: &[u8],
     ) -> R<()> {
         let mut shape = self.shape();
-        let short = self.tx.short
-            && self.streams.heard.iter().find(|&&n| n as u8 == token as u8) == Some(&token);
+        let short = self.short_stream(token);
         // A packet may already be coded into a stripe before the latest
         // path estimate arrived. It can never exceed the configured cap.
         let mut header = shape.header(data.len(), short.then_some(2));
@@ -198,7 +210,7 @@ impl Session {
             header = shape.header(data.len(), short.then_some(2));
         }
         if !self.streams_available() || data.is_empty() || header.is_none() {
-            return Err("stream not negotiated or exceeds wire limit".into());
+            return Err(format!("stream packet with {} payload bytes cannot fit a {} byte envelope (short header {short}, overhead {}, Streams {})", data.len(), shape.limit,self.overhead(),self.streams_available()).into());
         }
         let mut frame = if header == Some(2) {
             vec![19, token as u8]

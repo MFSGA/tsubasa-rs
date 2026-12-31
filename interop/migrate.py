@@ -11,8 +11,23 @@ from matrix import address, stop, udp, HOST
 from measure import PAIRS
 
 SIZE = 16 * 512 * 1024
+COUNTERS = ("rust_sources rust_groups rust_max_group rust_repairs rust_whole "
+            "rust_compact_sources rust_compact_repairs rust_halved").split()
 COLUMNS = ("client server run drop_every flows echo_bytes move1_at move2_at elapsed_us "
-           "echo_mbps ports sids up_large down_large up_drops down_drops gap1_ms gap2_ms max_read_gap_ms").split()
+           "echo_mbps ports sids up_large down_large up_drops down_drops gap1_ms gap2_ms max_read_gap_ms").split() + COUNTERS
+
+
+def counters(client, fields):
+    if client == "Go" and not fields:
+        return [""] * len(COUNTERS)
+    if client != "Rust" or len(fields) != len(COUNTERS):
+        raise RuntimeError(("unexpected coding statistics", client, fields))
+    data = list(map(int, fields))
+    sources, groups, largest, repairs, whole, compact, compact_repairs, halved = data
+    if not (0 < compact <= sources and 0 < groups <= sources and 1 <= largest <= 256
+            and 0 <= whole <= repairs and compact_repairs == repairs and 0 <= halved <= groups):
+        raise RuntimeError(("inconsistent coding statistics", data))
+    return data
 
 
 def trial(client, server, period, run=1):
@@ -73,7 +88,7 @@ def trial(client, server, period, run=1):
         line = c.stdout.read().split()
         if c.returncode or line[:3] != ["migrated", "16", str(SIZE)] or s.poll() is not None:
             raise RuntimeError((client, server, counts, drops, line, c.returncode, s.poll()))
-        at1, at2, us, gap = map(int, line[3:])
+        at1, at2, us, gap = map(int, line[3:7])
         if not (SIZE // 4 <= at1 < SIZE * 2 // 3 <= at2 < SIZE):
             raise RuntimeError(("switch outside transfer", line))
         groups = list(sessions.values())
@@ -83,7 +98,7 @@ def trial(client, server, period, run=1):
             raise RuntimeError(("expected three active sessions", len(by_client), groups, drops))
         gaps = [round(1000 * max(0, new[2] - old[3]), 3) for old, new in zip(groups, groups[1:])]
         result = [client, server, run, period, 16, SIZE, at1, at2, us, round(8 * SIZE / us, 3),
-                  len(ports), len(groups), *counts, *drops, *gaps, gap / 1000]
+                  len(ports), len(groups), *counts, *drops, *gaps, gap / 1000, *counters(client, line[7:])]
         print(*result, flush=True)
         return result
 

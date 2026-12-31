@@ -102,13 +102,11 @@ impl Policy {
     pub fn group(&self) -> usize {
         (self.bdp / self.mss.max(1)).clamp(64, 256)
     }
-    pub fn whole(&self, longest: usize, mtu: usize) -> bool {
+    pub fn whole(&self, mtu: usize) -> bool {
         self.compact
             && self.loss.share > 0.005
             && self.passed >= mtu * 15 / 16
             && (self.drops == 0 || mtu < self.drops)
-            && longest > mtu / 2
-            && longest + 42 <= mtu
     }
     pub(super) fn budget(&self, job: &Demand) -> usize {
         let conf = if job.critical {

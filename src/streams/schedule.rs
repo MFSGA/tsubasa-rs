@@ -247,7 +247,7 @@ impl Connection {
 
     fn priority(&self, id: u64) -> (u8, u64) {
         let frame = &self.pending[&id][0];
-        let priority = match frame[0] {
+        let priority = match frame.tag() {
             3 | 4 => 0,
             10 => 1,
             _ => 2,
@@ -271,63 +271,113 @@ impl Connection {
         if rank < 2 {
             return true;
         }
-        self.pending[&id].len() <= 4 && self.streams.values().any(|s| s.lately > 2 * recent)
+        self.streams
+            .get(&id)
+            .is_some_and(|s| s.waiting_bytes <= 4 * self.mtu)
+            && self.streams.values().any(|s| s.lately > 2 * recent)
     }
-    pub(super) fn take_frames(&mut self) -> Option<Vec<u8>> {
-        let mut packed = Vec::new();
-        let mut controls = 0;
-        while let Some(index) = self.choose() {
-            let id = self.scheduled[index];
-            let first = &self.pending[&id][0];
-            if !packed.is_empty() && (packed.len() + first.len() + 70 > self.mtu || first[0] == 10)
-            {
-                break;
-            }
-            self.scheduled.remove(index);
-            let queue = self.pending.get_mut(&id)?;
-            let mut frame = queue.pop_front()?;
-            if frame.len() + 70 > self.mtu
-                && let Some((prefix, rest)) = wire::split_stream(&frame, self.mtu - 96)
-            {
-                // Split lazily as the queue drains. A smaller MTU cannot
-                // multiply all queued frames or consume new stream credit.
-                let extra = prefix.len() + rest.len() - frame.len();
-                self.queued += extra;
-                if let Some(s) = self.streams.get_mut(&id) {
-                    s.waiting_bytes += extra;
-                }
-                self.frames += 1;
-                queue.push_front(rest);
-                frame = prefix;
-            }
-            if queue.is_empty() {
-                self.pending.remove(&id);
-            } else {
-                self.scheduled.push_back(id);
-            }
+    fn debit(&mut self, id: u64, index: usize, n: usize, done: bool) {
+        self.scheduled.remove(index);
+        self.queued -= n;
+        if let Some(s) = self.streams.get_mut(&id) {
+            s.waiting_bytes -= n;
+        }
+        let q = self.pending.get_mut(&id).unwrap();
+        if done {
             self.frames -= 1;
-            self.queued -= frame.len();
-            if let Some(s) = self.streams.get_mut(&id) {
-                s.waiting_bytes = s.waiting_bytes.saturating_sub(frame.len());
-            }
-            if frame[0] == 1
-                && frame[1] == 0
-                && let Some(s) = self.streams.get_mut(&id)
-            {
-                s.lately = s.lately.saturating_add(frame.len() as u64);
-            }
-            let datagram = frame[0] == 10;
-            if datagram && frame.len() + 12 > self.mtu {
-                self.encoder.stats.oversized_datagrams += 1;
-                continue;
-            }
-            packed.extend(frame);
-            controls += 1;
-            if datagram || self.clock.budget.is_none() || controls >= 64 {
+            q.pop_front();
+        }
+        if q.is_empty() {
+            self.pending.remove(&id);
+        } else {
+            self.scheduled.push_back(id);
+        }
+    }
+    // Only the last frame can omit its data length and include the
+    // membership in a fixed three-byte trailer.
+    pub(super) fn take_frames(&mut self, packet: &mut Vec<u8>, room: usize) -> Option<bool> {
+        let begin = packet.len();
+        let mut last = false;
+        for _ in 0..64 {
+            let Some(index) = self.choose() else { break };
+            let id = self.scheduled[index];
+            let available = room.saturating_sub(packet.len());
+            let next = self.pending.get_mut(&id)?.front_mut()?;
+            let old = next.len();
+            let consumed = match next {
+                Pending::Frame(f) => {
+                    if f[0] == 10 || f.len() > available {
+                        break;
+                    }
+                    packet.extend_from_slice(f);
+                    old
+                }
+                Pending::Bytes { offset, data, fin } => {
+                    let head =
+                        2 + wire::uv_len(id) + wire::uv_len(*offset) + wire::uv_len(room as u64);
+                    if available <= head {
+                        break;
+                    }
+                    let normal = available - head;
+                    last = self.encoder.policy.compact && data.len() > normal;
+                    let take = if last {
+                        // The shorter header and marker use all remaining
+                        // space, including the six reserved marker bytes.
+                        available + 6 - (1 + wire::uv_len(id) + wire::uv_len(*offset)) - 3
+                    } else {
+                        normal
+                    };
+                    let n = take.min(data.len());
+                    let finish = *fin && n == data.len();
+                    wire::stream_header(packet, id, *offset, n, finish, last);
+                    let (a, b) = data.as_slices();
+                    packet.extend_from_slice(&a[..a.len().min(n)]);
+                    if n > a.len() {
+                        packet.extend_from_slice(&b[..n - a.len()]);
+                    }
+                    data.drain(..n);
+                    if !data.is_empty()
+                        && data.capacity() > 65536
+                        && data.capacity() > data.len() * 4
+                    {
+                        data.shrink_to_fit();
+                    }
+                    *offset += n as u64;
+                    if let Some(s) = self.streams.get_mut(&id) {
+                        s.lately = s.lately.saturating_add(n as u64);
+                    }
+                    n + usize::from(finish)
+                }
+            };
+            self.debit(id, index, consumed, consumed == old);
+            if last || self.clock.budget.is_none() {
                 break;
             }
         }
-        (!packed.is_empty()).then_some(packed)
+        (packet.len() > begin).then_some(last)
+    }
+    pub(super) fn take_datagram(&mut self, packet: &mut Vec<u8>) -> bool {
+        while let Some(index) = self.choose() {
+            let id = self.scheduled[index];
+            let Pending::Frame(f) = &self.pending[&id][0] else {
+                break;
+            };
+            if f[0] != 10 {
+                break;
+            }
+            let n = f.len();
+            let fits = packet.len() + n <= self.mtu;
+            if fits {
+                packet.extend(f);
+            } else {
+                self.encoder.stats.oversized_datagrams += 1;
+            }
+            self.debit(id, index, n, true);
+            if fits {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -343,6 +393,59 @@ mod tests {
             srtt: Duration::from_millis(20),
             variation: Duration::from_millis(1),
             probing_rtt: false,
+        }
+    }
+
+    #[test]
+    fn compact_members_share_space_with_reports_but_code_only_numbered_data() {
+        for mtu in [320, 384, 508, 948, 1100, 1426, 2048] {
+            let mut c = Connection::new(1, true);
+            let mut peer = Connection::new(1, false);
+            c.set_packet_limit(mtu).unwrap();
+            c.set_send_budget(example()).unwrap();
+            c.encoder.policy.compact = true;
+            let now = Instant::now();
+            let id = c.open("echo").unwrap();
+            for _ in 0..400 {
+                c.write(id, b"abcde12").unwrap();
+            }
+            c.finish(id).unwrap();
+            assert_eq!(c.frames, 2);
+            let remote = peer.open("other").unwrap();
+            peer.write(remote, b"incoming").unwrap();
+            c.receive_at(&peer.poll_transmit(now).unwrap(), now)
+                .unwrap();
+            let p = c.poll_transmit(now).unwrap();
+            assert_eq!(p.len(), mtu);
+            let packet = wire::parse(&p).unwrap();
+            assert!(packet.ack.is_some());
+            assert_eq!(packet.own, c.sent[&packet.pn].packet);
+            assert_eq!(packet.member, Some((1, 0)));
+            assert_eq!(c.coding_stats().compact_sources, 1);
+            // Recover this packet from compact repair symbols.
+            c.encoder.probe(mtu);
+            let mut received = Vec::new();
+            let mut fin = false;
+            for i in 1..=100 {
+                let t = now + Duration::from_millis(i);
+                while let Some(p) = c.poll_transmit(t) {
+                    assert!(p.len() <= mtu);
+                    peer.receive_at(&p, t).unwrap();
+                }
+                while let Some(p) = peer.poll_transmit(t) {
+                    c.receive_at(&p, t).unwrap();
+                }
+                while let Some(e) = peer.poll_event() {
+                    match e {
+                        Event::Data { bytes, .. } => received.extend(bytes),
+                        Event::Finished { .. } => fin = true,
+                        _ => (),
+                    }
+                }
+            }
+            assert_eq!(received, b"abcde12".repeat(400));
+            assert!(fin && peer.rebuilt_packets() > 0);
+            assert!(c.coding_stats().compact_repairs >= 2);
         }
     }
 

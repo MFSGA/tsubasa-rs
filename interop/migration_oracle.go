@@ -138,7 +138,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 	}
 	if cfg.Paths == 2 {
 		wg.Wait()
-		fmt.Println("lanes", flows, received.Load(), time.Since(start).Microseconds())
+		fmt.Println("lanes", flows, received.Load(), time.Since(start).Microseconds(), longest.Microseconds())
 		return
 	}
 	var at [2]int64

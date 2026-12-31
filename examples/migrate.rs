@@ -279,17 +279,25 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
             }
         }
         work |= active.flush(&sockets.last().unwrap().1, addr)? != 0;
-        if two_paths && finished.iter().all(|v| *v) {
-            println!("lanes {N} {got} {}", start.elapsed().as_micros());
-            return Ok(());
-        }
-        if finished.iter().all(|v| *v) && switch.is_none() && at.len() == 2 {
+        if finished.iter().all(|v| *v) && (two_paths || switch.is_none() && at.len() == 2) {
+            let elapsed = start.elapsed().as_micros();
+            let stats = active.connection().coding_stats();
+            if two_paths {
+                print!("lanes {N} {got} ");
+            } else {
+                print!("migrated {N} {got} {} {} ", at[0], at[1]);
+            }
             println!(
-                "migrated {N} {got} {} {} {} {}",
-                at[0],
-                at[1],
-                start.elapsed().as_micros(),
-                longest_gap.as_micros()
+                "{elapsed} {} {} {} {} {} {} {} {} {}",
+                longest_gap.as_micros(),
+                stats.sources,
+                stats.groups,
+                stats.largest_group,
+                stats.repairs,
+                stats.whole_repairs,
+                stats.compact_sources,
+                stats.compact_repairs,
+                stats.halved
             );
             return Ok(());
         }

@@ -139,6 +139,12 @@ Repeat when either `Session::next_send` or `Connection::next_send` is due.
 Keep polling after the application consumes a FIN so the peer gets its
 last acknowledgement. The connection's `coding_stats` reports source and
 repair counts, the largest closed group and whole-packet repair use.
+With Cap312, a final full-sized byte segment can use LAST and a
+standalone repair can use LREPAIR. The encoder accounts for ACK space,
+the actual watermark and the negotiated token header before emitting
+a packet. Check `stream_payload_limit_for(token)` when providing your
+own send loop. `compact_sources` and `compact_repairs` count these
+encodings. Neither the report prefix nor tunnel padding enters FEC.
 
 A host that owns its own delivery estimator can call `set_send_budget`.
 Without an estimator, standalone connections use immediate reports, a

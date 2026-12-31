@@ -67,30 +67,138 @@ pub(crate) fn carries(packet: &[u8]) -> bool {
     }
 }
 
-/// Reframe only an unsent STREAM. Packet numbers, ACK state and the
-/// contents of closed stripes remain unchanged. FIN follows the suffix.
-pub(super) fn split_stream(frame: &[u8], n: usize) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut r = Reader(frame);
-    if r.byte().ok()? != 1 {
-        return None;
+pub(super) fn uv_len(n: u64) -> usize {
+    ((u64::BITS - n.leading_zeros()).max(1) as usize).div_ceil(7)
+}
+
+pub(super) fn stream_header(
+    out: &mut Vec<u8>,
+    id: u64,
+    offset: u64,
+    n: usize,
+    fin: bool,
+    last: bool,
+) {
+    if last {
+        out.push(24 | u8::from(fin));
+        numbers(out, &[id, offset]);
+    } else {
+        out.extend([1, u8::from(fin)]);
+        numbers(out, &[id, offset, n as u64]);
     }
-    let flags = r.byte().ok()?;
-    let id = r.number().ok()?;
-    let off = r.number().ok()?;
-    let data = r.sized().ok()?;
-    if !r.0.is_empty() || data.len() <= n {
-        return None;
+}
+
+pub(super) fn membership(out: &mut Vec<u8>, index: usize, back: u64, last: bool) {
+    debug_assert!(index < 256 && back < 1024);
+    if last {
+        out.push(index as u8);
+        out.extend((back as u16).to_be_bytes());
+    } else {
+        numbers(out, &[11, index as u64, back]);
     }
-    let part = |flags, offset, bytes: &[u8]| {
-        let mut out = vec![1, flags];
-        numbers(&mut out, &[id, offset, bytes.len() as u64]);
-        out.extend(bytes);
+}
+
+pub(super) struct SymbolHeader {
+    pub first: u64,
+    pub span: u64,
+    pub k: usize,
+    pub index: u32,
+    pub whole: bool,
+}
+impl SymbolHeader {
+    pub fn encode(&self, pn: u64, compact: bool, width: usize) -> Vec<u8> {
+        let back = pn - self.first;
+        let mut out = Vec::with_capacity(width + 22);
+        debug_assert!((1..=256).contains(&self.k) && self.span < 1024);
+        if compact && back < 1 << 24 && self.index < 1 << 16 {
+            out.push(28 | u8::from(self.whole));
+            out.extend(&back.to_be_bytes()[5..]);
+            out.extend((self.span as u16).to_be_bytes());
+            out.push((self.k - 1) as u8);
+            out.extend((self.index as u16).to_be_bytes());
+        } else {
+            out.push(if self.whole { 20 } else { 7 });
+            numbers(&mut out, &[self.first, self.span, self.k as u64]);
+            out.extend(crate::fec::seed(0, self.index).to_be_bytes());
+            put(&mut out, width as u64);
+        }
         out
+    }
+}
+
+#[test]
+fn compact_trace() {
+    let data = [0x80, 0, 0xff, 0x1a, 0x08, 0x34, 0x00];
+    let show = |name: &str, out: &[u8]| {
+        print!("{name} ");
+        for n in out {
+            print!("{n:02x}")
+        }
+        println!();
     };
-    Some((
-        part(0, off, &data[..n]),
-        part(flags, off + n as u64, &data[n..]),
-    ))
+    for id in [1, 127, 128, 65536] {
+        for off in [0, 127, 128, 16383, 16384, 1 << 32, 1 << 58] {
+            for fin in [false, true] {
+                for i in [0, 1, 127, 128, 255] {
+                    for short in [false, true] {
+                        let mut out = vec![];
+                        let back = (i * 4 + 3) as u64;
+                        stream_header(&mut out, id, off, data.len(), fin, short);
+                        out.extend(data);
+                        membership(&mut out, i, back, short);
+                        show("member", &out);
+                        let mut p = vec![];
+                        numbers(&mut p, &[1024, back]);
+                        p.extend(&out);
+                        let decoded = parse(&p).unwrap();
+                        assert_eq!(decoded.member, Some((1024 - back, i)));
+                        assert!(
+                            matches!(decoded.items.as_slice(),[Item::Data(a,b,d,f)] if (*a,*b,*d,*f)==(id,off,data.as_slice(),fin))
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for k in [1, 64, 128, 256] {
+        for back in [1024, 65536, (1 << 24) - 1, 1 << 24] {
+            for index in [0, 1, 255, 256, 65535, 65536] {
+                for whole in [false, true] {
+                    for short in [false, true] {
+                        let first = 1 << 33;
+                        let pn = first + back;
+                        let mut out = SymbolHeader {
+                            first,
+                            span: 1023,
+                            k,
+                            index,
+                            whole,
+                        }
+                        .encode(pn, short, data.len());
+                        out.extend(data);
+                        show("symbol", &out);
+                        let mut p = vec![];
+                        numbers(&mut p, &[pn, back]);
+                        p.extend(&out);
+                        let Item::Repair(r) = parse(&p).unwrap().items.remove(0) else {
+                            panic!()
+                        };
+                        assert_eq!(
+                            (r.first, r.span, r.k, r.whole, r.seed, r.data),
+                            (
+                                first,
+                                1023,
+                                k as u64,
+                                whole,
+                                crate::fec::seed(0, index),
+                                data.as_slice()
+                            )
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) enum Item<'a> {

@@ -96,12 +96,38 @@ pub struct CodingStats {
     pub largest_group: usize,
     pub repairs: u64,
     pub whole_repairs: u64,
+    pub compact_sources: u64,
+    pub compact_repairs: u64,
     /// Closed stripes whose repairs switched to halves after a size change or timeout.
     pub halved: u64,
     /// Queued in-band datagrams that no longer fit the current path.
     pub oversized_datagrams: u64,
 }
 
+/// Defer byte framing until the path and packet header are known. A stream
+/// queue can also contain OPEN, control traffic and inline datagrams.
+enum Pending {
+    Frame(Vec<u8>),
+    Bytes {
+        offset: u64,
+        data: VecDeque<u8>,
+        fin: bool,
+    },
+}
+impl Pending {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Frame(f) => f[0],
+            Self::Bytes { .. } => 1,
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Frame(f) => f.len(),
+            Self::Bytes { data, fin, .. } => data.len() + usize::from(*fin),
+        }
+    }
+}
 struct Sent {
     at: Instant,
     packet: Vec<u8>,
@@ -120,7 +146,7 @@ pub struct Connection {
     credit: u64,
     written: u64,
     initial: u64,
-    pending: BTreeMap<u64, VecDeque<Vec<u8>>>,
+    pending: BTreeMap<u64, VecDeque<Pending>>,
     scheduled: VecDeque<u64>,
     frames: usize,
     queued: usize,
@@ -308,6 +334,9 @@ impl Connection {
         Ok(id)
     }
     fn enqueue(&mut self, id: u64, frame: Vec<u8>) {
+        self.queue(id, Pending::Frame(frame));
+    }
+    fn queue(&mut self, id: u64, frame: Pending) {
         self.queued += frame.len();
         if let Some(s) = self.streams.get_mut(&id) {
             s.waiting_bytes += frame.len();
@@ -328,18 +357,33 @@ impl Connection {
         let n = data
             .len()
             .min(BUFFER.saturating_sub(self.queued))
-            .min(MAX_PACKETS.saturating_sub(self.frames) * (self.mtu - 96))
+            .min(if self.frames < MAX_PACKETS { BUFFER } else { 0 })
             .min(s.limit.saturating_sub(s.sending) as usize)
             .min(self.credit.saturating_sub(self.written) as usize);
-        let mut off = s.sending;
+        if n == 0 {
+            return Ok(0);
+        }
+        let offset = s.sending;
         s.sending += n as u64;
         self.written += n as u64;
-        for part in data[..n].chunks(self.mtu - 96) {
-            let mut f = vec![1, 0];
-            numbers(&mut f, &[id, off, part.len() as u64]);
-            f.extend(part);
-            off += part.len() as u64;
-            self.enqueue(id, f);
+        if let Some(Pending::Bytes {
+            data: tail,
+            fin: false,
+            ..
+        }) = self.pending.get_mut(&id).and_then(|q| q.back_mut())
+        {
+            tail.extend(&data[..n]);
+            s.waiting_bytes += n;
+            self.queued += n;
+        } else {
+            self.queue(
+                id,
+                Pending::Bytes {
+                    offset,
+                    data: data[..n].iter().copied().collect(),
+                    fin: false,
+                },
+            );
         }
         Ok(n)
     }
@@ -403,9 +447,24 @@ impl Connection {
         let s = self.streams.get_mut(&id).ok_or("unknown stream")?;
         if !s.finished {
             s.finished = true;
-            let mut f = vec![1, 1];
-            numbers(&mut f, &[id, s.sending, 0]);
-            self.enqueue(id, f);
+            let offset = s.sending;
+            if self.clock.budget.is_some()
+                && let Some(Pending::Bytes { fin, .. }) =
+                    self.pending.get_mut(&id).and_then(|q| q.back_mut())
+            {
+                *fin = true;
+                s.waiting_bytes += 1;
+                self.queued += 1;
+            } else {
+                self.queue(
+                    id,
+                    Pending::Bytes {
+                        offset,
+                        data: VecDeque::new(),
+                        fin: true,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -783,32 +842,33 @@ impl Connection {
                 stream.lately >>= trips;
             }
         }
-        let report = self.feedback.due.is_some();
-        if self.feedback.due.is_some_and(|at| at <= now) {
+        // Unnumbered reports precede the reliable region. Budget them
+        // before filling a LAST, but keep them out of the coded bytes.
+        let report = self.feedback.due.map(|at| {
             let (ack, expanded) = self.tally(now);
-            if ack.len() > 32 {
-                self.feedback.clear(now, expanded);
-                self.clock.charge(0, ack.len(), 0, now);
-                return Some(ack);
-            }
-        }
+            (ack, expanded, self.clock.budget.is_none() || at <= now)
+        });
+        let reserve = report.as_ref().map_or(0, |(ack, ..)| ack.len());
         let before = self.pn;
-        let mut data = self.poll_numbered(now);
-        let carries = report && data.is_some();
-        if self
-            .feedback
-            .due
-            .is_some_and(|at| self.clock.budget.is_none() || at <= now)
-            || carries
+        let mut data = if report.as_ref().is_some_and(|(_, _, due)| *due)
+            && (reserve > self.mtu / 2
+                || self.encoder.owed()
+                || self
+                    .choose()
+                    .is_some_and(|i| self.pending[&self.scheduled[i]][0].tag() == 10))
         {
-            let (mut ack, expanded) = self.tally(now);
+            None
+        } else {
+            self.poll_numbered(now, reserve)
+        };
+        if let Some((mut ack, expanded, due)) = report {
             if let Some(ref packet) = data {
                 if ack.len() + packet.len() <= self.mtu {
                     ack.extend(packet);
                     data = Some(ack);
                     self.feedback.clear(now, expanded);
                 }
-            } else {
+            } else if due {
                 self.feedback.clear(now, expanded);
                 self.clock.charge(0, ack.len(), 0, now);
                 return Some(ack);
@@ -824,7 +884,7 @@ impl Connection {
     fn needs_probe(&self) -> bool {
         !self.sent.is_empty() || self.clock.in_flight() && !self.pending.is_empty()
     }
-    fn poll_numbered(&mut self, now: Instant) -> Option<Vec<u8>> {
+    fn poll_numbered(&mut self, now: Instant, reserve: usize) -> Option<Vec<u8>> {
         if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
             let first = self.encoder.earliest().unwrap_or(self.pn);
@@ -894,60 +954,63 @@ impl Connection {
         {
             return None;
         }
-        let first = self.encoder.earliest();
-        let (f, parity) = if let Some(f) = self.encoder.parity(self.pn + 1, now, self.mtu) {
-            (f, true)
-        } else {
-            if self.clock.budget.is_none() && self.sent.len() >= 32 {
-                return None;
-            }
-            let f = self.take_frames()?;
-            (f, false)
-        };
-        self.pn += 1;
+        let pn = self.pn + 1;
         let oldest = self
             .sent
             .keys()
             .next()
             .copied()
             .into_iter()
-            .chain(first)
+            .chain(self.encoder.earliest())
             .min()
-            .unwrap_or(self.pn);
-        let mut p = vec![];
-        numbers(&mut p, &[self.pn, self.pn - oldest]);
-        let datagram = f[0] == 10;
-        if !parity
-            && !datagram
-            && self.desired_delay != 0
+            .unwrap_or(pn);
+        let mut p = Vec::with_capacity(self.mtu);
+        numbers(&mut p, &[pn, pn - oldest]);
+        if let Some(f) = self.encoder.parity(pn, now, self.mtu, p.len()) {
+            p.extend(f);
+            self.pn = pn;
+            return Some(p);
+        }
+        if self.clock.budget.is_none() && self.sent.len() >= 32 {
+            return None;
+        }
+        if self.take_datagram(&mut p) {
+            self.pn = pn;
+            return Some(p);
+        }
+        let mut room = self.mtu - 6;
+        if self.encoder.policy.whole(self.mtu) {
+            room -= p.len() + 1 + 11;
+        }
+        let request = self.desired_delay != 0
             && (self.desired_every != self.requested_every
-                || self.desired_delay.abs_diff(self.requested_delay) * 4 >= self.requested_delay)
-        {
-            self.request_seq += 1;
-            self.requested_delay = self.desired_delay;
-            self.requested_every = self.desired_every;
+                || self.desired_delay.abs_diff(self.requested_delay) * 4 >= self.requested_delay);
+        if request {
             numbers(
                 &mut p,
                 &[
                     9,
-                    self.request_seq,
+                    self.request_seq + 1,
                     self.desired_every,
-                    self.requested_delay,
+                    self.desired_delay,
                 ],
             );
         }
-        p.extend(f);
-        if datagram || parity {
-            return Some(p);
+        let last = self.take_frames(&mut p, room.saturating_sub(reserve))?;
+        if request {
+            self.request_seq += 1;
+            self.requested_delay = self.desired_delay;
+            self.requested_every = self.desired_every;
         }
-        // Keep best-effort packets outside the reliable stripe's span.
+        self.pn = pn;
         let boundary = self
             .scheduled
             .front()
             .and_then(|id| self.pending.get(id)?.front())
-            .is_some_and(|next| next[0] == 10);
+            .is_some_and(|next| next.tag() == 10);
         self.encoder
-            .member(self.pn, &mut p, now, self.mtu, boundary);
+            .member(pn, &mut p, now, self.mtu, boundary, last);
+        debug_assert!(p.len() <= self.mtu);
         self.sent.insert(
             self.pn,
             Sent {

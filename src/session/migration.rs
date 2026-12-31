@@ -133,7 +133,7 @@ impl<K: Eq> StreamPeer<K> {
             return Err("missing Streams capability".into());
         }
         let mut connection = Connection::new(token, session.initiator);
-        connection.follow_limit(session.stream_payload_limit())?;
+        connection.follow_limit(session.stream_payload_limit_for(token))?;
         session.enable_cc();
         session.update_stream(&mut connection)?;
         Ok(Self {
@@ -180,7 +180,8 @@ impl<K: Eq> StreamPeer<K> {
             return Err("incompatible stream replacement".into());
         }
         next.inherit_reach(old, now);
-        self.connection.check_move(next.stream_payload_limit())?;
+        self.connection
+            .check_move(next.stream_payload_limit_for(self.connection.token()))?;
         if next.initiator {
             next.start_move(old, now)?;
         } else {
@@ -204,7 +205,8 @@ impl<K: Eq> StreamPeer<K> {
             first.pacer.as_mut().unwrap().resume(best);
             first.stream_loss.remember(best.observed);
         }
-        self.connection.follow_limit(next.stream_payload_limit())?;
+        self.connection
+            .follow_limit(next.stream_payload_limit_for(self.connection.token()))?;
         self.connection.moved(now);
         let retired = std::mem::replace(&mut self.live, next);
         self.retired.push_back((now + GRACE, retired));
