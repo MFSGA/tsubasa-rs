@@ -40,6 +40,9 @@ def trial(client, server, case, run, paired=False, rpc=False):
         queue = []
         counts, lost, big = [0, 0], [0, 0], [0, 0]
         free = [0., 0.]
+        wire_bytes = [0, 0]
+        small = [0, 0]
+        queued = [0., 0.]
         resume = None
         begin = time.monotonic()
         while c.poll() is None:
@@ -68,6 +71,8 @@ def trial(client, server, case, run, paired=False, rpc=False):
                     peers[src], backs[other] = other, src
                 tx, dst = peers[src], wire
             counts[down] += 1
+            wire_bytes[down] += len(data)
+            small[down] += len(data) <= 200
             # Go can send preflight probes on another session. Check
             # the session of every large packet in the transfer.
             if paired and not down and data[:4] != bytes(4):
@@ -94,7 +99,9 @@ def trial(client, server, case, run, paired=False, rpc=False):
             if resume is not None and time.monotonic() < resume:
                 lost[down] += 1
                 continue
-            free[down] = max(free[down], time.monotonic()) + len(data) / (2_500_000 if rpc else 10_000_000)
+            arrival = time.monotonic()
+            queued[down] = max(queued[down], free[down] - arrival)
+            free[down] = max(free[down], arrival) + len(data) / (2_500_000 if rpc else 10_000_000)
             heapq.heappush(queue, (free[down] + .004, sum(counts), tx, data, dst))
         line = c.stdout.read().split()
         if rpc:
@@ -109,7 +116,8 @@ def trial(client, server, case, run, paired=False, rpc=False):
                 raise ValueError(("insufficient overlap", line))
             stats = line[20:] if client == "Rust" else [""] * 4
             row = [client, server, run, case, size, round(median(times), 4), max(times),
-                   *counts, *lost, us, round(size * 8 / us, 3), overlap, *stats, *times]
+                   *counts, *lost, us, round(size * 8 / us, 3), overlap, *stats, *times,
+                   *wire_bytes, *small, *(round(v * 1000, 3) for v in queued)]
             print(*row, flush=True)
             return row
         if case == "pause":
@@ -141,7 +149,8 @@ if __name__ == "__main__":
         w = csv.writer(f, lineterminator="\n")
         if mode == "rpc":
             w.writerow(COLUMNS[:11] + ("elapsed_us mbps overlap rust_sources rust_groups "
-                                     "rust_repairs rust_beside").split() + COLUMNS[14:])
+                                     "rust_repairs rust_beside").split() + COLUMNS[14:] +
+                       "wire_up wire_down small_up small_down max_queue_up_ms max_queue_down_ms".split())
         else:
             w.writerow(COLUMNS + ("up0 up1 down0 down1 rust_copies".split() if paired else []))
         for i in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):

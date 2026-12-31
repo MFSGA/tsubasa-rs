@@ -157,6 +157,10 @@ the actual watermark and the negotiated token header before emitting
 a packet. Check `stream_payload_limit_for(token)` when providing your
 own send loop. `compact_sources` and `compact_repairs` count these
 encodings. Neither the report prefix nor tunnel padding enters FEC.
+With `Session::flush_stream`, the sender also reserves space for
+outstanding path reports before framing data. It prefers the sending
+path when only some reports fit. Feedback shares the wire budget and
+stays outside the numbered payload tracked by Streams.
 
 A pacing delay keeps the current FEC group open. A full congestion
 window starts a separate timer for the affected path, normally 2 ms.

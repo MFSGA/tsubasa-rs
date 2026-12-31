@@ -899,9 +899,9 @@ impl Connection {
     /// Drain until None on input, writes and timer expiry. A retransmission uses
     /// a fresh authenticated tunnel counter and retains its stream packet number.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.poll_reserved(now, 0)
+        self.poll_reserved(now, 0, 0)
     }
-    fn poll_reserved(&mut self, now: Instant, room: usize) -> Option<Vec<u8>> {
+    fn poll_reserved(&mut self, now: Instant, room: usize, link: usize) -> Option<Vec<u8>> {
         if self.closed {
             return None;
         }
@@ -923,6 +923,13 @@ impl Connection {
             (ack, expanded, self.clock.budget.is_none() || at <= now)
         });
         let reserve = report.as_ref().map_or(0, |(ack, ..)| ack.len());
+        // The TALLY and its accompanying path feedback are outside the
+        // numbered bytes. Leave their room before coalescing stream frames.
+        let link = if report.is_some() && room + reserve + link + 64 <= self.mtu {
+            link
+        } else {
+            0
+        };
         let before = self.pn;
         self.encoder.expire(self.pn + 1, now, self.mtu);
         if !self.encoder.owed() && self.pending.is_empty() {
@@ -937,7 +944,7 @@ impl Connection {
         {
             None
         } else {
-            self.poll_numbered(now, reserve + room)
+            self.poll_numbered(now, reserve + room + link)
         };
         if self.pending.is_empty() && !self.encoder.owed() {
             self.encoder.stop(now, false, self.mtu);
@@ -952,7 +959,7 @@ impl Connection {
             } else if due {
                 self.feedback.clear(now, expanded);
                 self.clock
-                    .charge(0, ack.len(), 0, now, schedule::Kind::Other);
+                    .charge(0, ack.len(), link, 0, now, schedule::Kind::Other);
                 return Some(ack);
             }
         }
@@ -969,7 +976,13 @@ impl Connection {
                 schedule::Kind::Other
             };
             self.encoder.account_brief(self.pn, p.len());
-            self.clock.charge(self.pn, p.len(), self.queued, now, kind);
+            let report_bytes = if p[0] == 0 && p.len() + link <= self.mtu {
+                link
+            } else {
+                0
+            };
+            self.clock
+                .charge(self.pn, p.len(), report_bytes, self.queued, now, kind);
         }
         data
     }

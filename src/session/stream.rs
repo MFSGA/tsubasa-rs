@@ -3,6 +3,19 @@
 use super::*;
 use std::collections::VecDeque;
 
+fn report_size(short: bool, bitmap: bool) -> usize {
+    // One type octet, one length, the counters and optional delivery map.
+    2 + if short { 17 } else { 37 } + if bitmap { 16 } else { 0 }
+}
+
+fn reserved(count: usize, short: bool, bitmap: bool) -> usize {
+    if count == 0 {
+        0
+    } else {
+        count * report_size(short, bitmap) + 2
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Packets {
     sent: VecDeque<u32>,
@@ -136,7 +149,9 @@ impl Session {
             }
         }
         while count < 64 {
-            let Some(tx) = conn.poll_on(&views, Instant::now(), 64 - count)? else {
+            let Some(tx) =
+                conn.poll_on(&views, Instant::now(), 64 - count, self.feedback_room())?
+            else {
                 break;
             };
             self.send_stream_on(tx.id, sock, peer, conn.token(), &tx.data, false)?;
@@ -230,6 +245,24 @@ impl Session {
         let id = self.routes.steady();
         self.send_stream_on(id, sock, peer, token, data, false)
     }
+    fn untold(&self, id: usize) -> bool {
+        let r = &self.routes.entries[id].stats;
+        r.bytes > r.told.map_or(0, |(_, n)| n)
+    }
+    fn feedback_room(&self) -> usize {
+        let mut count = 0;
+        let mut bitmap = self.along.is_some();
+        for (id, r) in self.routes.entries.iter().enumerate() {
+            if self.untold(id) {
+                count += 1;
+                bitmap |= r.stats.probe;
+            }
+        }
+        // Owed reserves space for a map on every path when probing.
+        // Encoding still includes maps only for paths that need them.
+        reserved(count, self.caps & BRIEF != 0, bitmap)
+    }
+
     fn send_stream_on(
         &mut self,
         id: usize,
@@ -253,6 +286,32 @@ impl Session {
         if !self.streams_available() || data.is_empty() || header.is_none() {
             return Err(format!("stream packet with {} payload bytes cannot fit a {} byte envelope (short header {short}, overhead {}, Streams {})", data.len(), shape.limit,self.overhead(),self.streams_available()).into());
         }
+        // Select reports before padding. Short headers cannot carry
+        // padding inside the data. A size exclusion can therefore change
+        // the choice of header after adding a report.
+        let mut selected = 0u16;
+        let mut fields = 0;
+        let mut fallback = false;
+        if !copy && data[0] == 0 {
+            let ids =
+                std::iter::once(id).chain((0..self.routes.entries.len()).filter(|&i| i != id));
+            for reported in ids {
+                if !self.untold(reported) {
+                    continue;
+                }
+                let stats = &mut self.routes.entries[reported].stats;
+                let len = report_size(self.caps & BRIEF != 0, self.along.is_some() || stats.probe);
+                if let Some(h) = shape.header(data.len() + fields + len + 2, short.then_some(2)) {
+                    header = Some(h);
+                    selected |= 1 << reported;
+                    fields += len;
+                    stats.requested = false;
+                } else {
+                    stats.requested = true;
+                    fallback = true;
+                }
+            }
+        }
         let mut frame = if header == Some(2) {
             vec![19, token as u8]
         } else {
@@ -262,31 +321,23 @@ impl Session {
             h
         };
         frame.extend(data);
-        frame.resize(shape.padded(frame.len()), 0);
-        // The upstream stream sender paces from tunnel reports. Include
-        // the delivery sample in the same datagram as the stream TALLY.
-        if !copy
-            && data[0] == 0
-            && let Some((reported, _)) = self
-                .routes
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (i, r.stats.bytes - r.stats.told.map_or(0, |t| t.1)))
-                .filter(|(_, n)| *n > 0)
-                .max_by_key(|&(_, n)| n)
-        {
-            let (tag, value) = self.report_value(reported);
-            let full = frame.len() + value.len() + 4;
-            if shape.fits(full) && shape.padded(full) == full {
-                frame[0] |= 128;
+        let trailer = if fields == 0 { 0 } else { fields + 2 };
+        frame.resize(shape.padded(frame.len() + trailer) - trailer, 0);
+        if selected != 0 {
+            frame[0] |= 128;
+            let start = frame.len();
+            while selected != 0 {
+                let reported = selected.trailing_zeros() as usize;
+                selected &= selected - 1;
+                let (tag, value) = self.report_value(reported);
                 frame.extend([tag, value.len() as u8]);
-                frame.extend(&value);
-                frame.extend(((value.len() + 2) as u16).to_be_bytes());
-            } else {
-                self.routes.entries[reported].stats.requested = true;
-                self.answer(sock, peer)?;
+                frame.extend(value);
             }
+            debug_assert_eq!(frame.len() - start, fields);
+            frame.extend((fields as u16).to_be_bytes());
+        }
+        if fallback {
+            self.answer(sock, peer)?;
         }
         self.write_on(
             id,
@@ -308,4 +359,67 @@ fn require_known_token() {
     packets.receive(3, 19, &[1, 5]).unwrap();
     assert_eq!(packets.queue.pop_front(), Some((0x101, 3, vec![5])));
     assert!(packets.receive(3, 15, &[0, 2, 0, 0, 0, 0, 1]).is_err());
+}
+
+#[test]
+fn owed_trace() {
+    for i in 0..1024usize {
+        let mask = if i % 29 == 0 {
+            0u16
+        } else {
+            (i * 37073 + 31415) as u16
+        };
+        let n = reserved(mask.count_ones() as usize, i % 2 == 1, i % 4 >= 2);
+        println!("owed {i} {n}");
+    }
+}
+
+#[test]
+fn padded_stream_packet_can_report_two_paths_without_padding_inside_the_token() {
+    use std::time::Duration;
+    let (mut a, mut b) = migration::streams_pair();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dst = UdpSocket::bind("127.0.0.1:0").unwrap();
+    dst.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    a.configure_profile(
+        Sizes {
+            largest: 1100,
+            low: 390,
+            high: 530,
+        },
+        false,
+    )
+    .unwrap();
+    let token = 0x12345;
+    remember(&mut a.streams.heard, token);
+    a.tx.short = true;
+    a.routes.entries.resize_with(2, Default::default);
+    a.caps |= BRIEF;
+    for (i, r) in a.routes.entries.iter_mut().enumerate() {
+        r.stats.bytes = 127;
+        r.stats.packets = 1;
+        r.stats.probe = i == 1;
+    }
+    assert_eq!(a.feedback_room(), 72);
+    let data = vec![0; 349];
+    a.send_stream_packet(&socket, dst.local_addr().unwrap(), token, &data)
+        .unwrap();
+    let mut buf = [0u8; 1200];
+    let n = dst.recv(&mut buf).unwrap();
+    assert_eq!(n, 531);
+    let plain = b.rx.open(&buf[..n]).unwrap();
+    let packet = decode(&plain).unwrap();
+    assert_eq!(a.feedback_room(), 0);
+    let Frame::Other { kind: 15, body } = packet.frame else {
+        panic!("expected length-bearing frame")
+    };
+    b.streams.receive(0, 15, body).unwrap();
+    assert_eq!(b.take_stream_packet(), Some((token, data)));
+    let reports: Vec<_> = packet
+        .fields
+        .iter()
+        .filter(|f| f.tag == 5)
+        .map(|f| (f.value[0], f.value.len()))
+        .collect();
+    assert_eq!(reports, [(0, 17), (1, 33)]);
 }

@@ -286,36 +286,38 @@ impl<K: Eq> StreamPeer<K> {
 }
 
 #[cfg(test)]
+pub(super) fn streams_pair() -> (Session, Session) {
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    a.connect(b.local_addr().unwrap()).unwrap();
+    b.connect(a.local_addr().unwrap()).unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut hs = HybridResponder::with_streams();
+        let mut buf = [0; 601];
+        loop {
+            let n = b.recv(&mut buf).unwrap();
+            let (replies, peer) = hs
+                .receive(b.peer_addr().unwrap().ip(), &buf[..n], &[9; 32], false)
+                .unwrap();
+            for p in replies {
+                b.send(&p).unwrap();
+            }
+            if let Some(link) = peer {
+                return link;
+            }
+        }
+    });
+    let client = HybridCache::default().dial_streams(&a, &[9; 32]).unwrap();
+    (client, worker.join().unwrap())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::streams::Event;
 
-    fn pair() -> (Session, Session) {
-        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
-        a.connect(b.local_addr().unwrap()).unwrap();
-        b.connect(a.local_addr().unwrap()).unwrap();
-        b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let worker = std::thread::spawn(move || {
-            let mut hs = HybridResponder::with_streams();
-            let mut buf = [0; 601];
-            loop {
-                let n = b.recv(&mut buf).unwrap();
-                let (replies, peer) = hs
-                    .receive(b.peer_addr().unwrap().ip(), &buf[..n], &[9; 32], false)
-                    .unwrap();
-                for p in replies {
-                    b.send(&p).unwrap();
-                }
-                if let Some(link) = peer {
-                    return link;
-                }
-            }
-        });
-        let client = HybridCache::default().dial_streams(&a, &[9; 32]).unwrap();
-        (client, worker.join().unwrap())
-    }
-
+    use super::streams_pair as pair;
     #[test]
     fn congestion_threshold_tracks_the_link_on_every_path() {
         let (mut c, mut s) = pair();

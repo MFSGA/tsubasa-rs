@@ -150,9 +150,17 @@ impl Clock {
         }
         true
     }
-    pub fn charge(&mut self, pn: u64, size: usize, queued: usize, now: Instant, kind: Kind) {
+    pub fn charge(
+        &mut self,
+        pn: u64,
+        size: usize,
+        report: usize,
+        queued: usize,
+        now: Instant,
+        kind: Kind,
+    ) {
         let Some(b) = self.budget else { return };
-        let wire = size + b.overhead;
+        let wire = size + b.overhead + report;
         let t = &mut self.ticks[self.lane];
         if pn == 0 {
             t.spoken = t.spoken.saturating_add(wire);
@@ -865,10 +873,11 @@ mod tests {
         assert!(c.clock.ticks[0].held_at.is_none());
         c.clock.ticks[0].bytes = 0;
         assert!(!c.clock.open(now + QUANTUM, 1100, Service::Ordinary));
-        c.clock.charge(0, 100, 0, now + 3 * QUANTUM, Kind::Other);
+        c.clock.charge(0, 100, 0, 0, now + 3 * QUANTUM, Kind::Other);
         assert_eq!(c.take_pacing_gap(0), None);
         assert!(c.clock.open(now + 6 * QUANTUM, 1100, Service::Ordinary));
-        c.clock.charge(1, 1100, 0, now + 6 * QUANTUM, Kind::Payload);
+        c.clock
+            .charge(1, 1100, 0, 0, now + 6 * QUANTUM, Kind::Payload);
         assert_eq!(c.take_pacing_gap(0), Some(5 * QUANTUM));
         assert_eq!(c.take_pacing_gap(0), None);
     }
@@ -899,7 +908,7 @@ mod tests {
         for i in 0..64 {
             let now = start + Duration::from_micros(i * 200);
             let size = 900 + (i % 5) * 40;
-            c.charge(i + 1, size as usize, 0, now, Kind::Other);
+            c.charge(i + 1, size as usize, 0, 0, now, Kind::Other);
             let at = c.ticks[0]
                 .next
                 .unwrap()
@@ -917,7 +926,7 @@ mod tests {
         };
         let now = Instant::now();
         for pn in 1..=4 {
-            clock.charge(pn, 1050, 0, now, Kind::Other);
+            clock.charge(pn, 1050, 0, 0, now, Kind::Other);
         }
         assert!(!clock.open(now + MAX_ACK, 1100, Service::Ordinary));
         assert!(clock.open(now + MAX_ACK, 1100, Service::Prompt));

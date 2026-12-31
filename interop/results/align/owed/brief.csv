@@ -1,0 +1,13 @@
+run,client,server,mode,streams,sent_bytes,echoed_bytes,up_packets,down_packets,up_drops,down_drops,last_echo_us,echoes,rust_sources,rust_groups,rust_repairs,rust_dropped,rust_expired,rust_rebuilt
+1,Go,Go,brief,4,32768,32768,67,72,2,2,3158,64,,,,,,
+1,Rust,Go,brief,4,32768,32768,82,65,2,2,2314,64,32,2,7,0,0,2
+1,Go,Rust,brief,4,32768,32768,61,69,2,2,1791,64,,,,,,
+1,Rust,Rust,brief,4,32768,32768,77,61,2,2,1366,64,32,2,9,0,0,2
+2,Go,Go,brief,4,32768,32768,69,63,2,2,2898,64,,,,,,
+2,Rust,Go,brief,4,32768,32768,95,68,2,2,2141,64,32,2,8,0,0,1
+2,Go,Rust,brief,4,32768,32768,64,72,2,2,1884,64,,,,,,
+2,Rust,Rust,brief,4,32768,32768,75,59,2,2,1335,64,32,2,9,0,0,2
+3,Go,Go,brief,4,32768,32768,62,60,2,2,2413,64,,,,,,
+3,Rust,Go,brief,4,32768,32768,83,64,2,2,2143,64,32,2,8,0,0,2
+3,Go,Rust,brief,4,32768,32768,63,73,2,2,2341,64,,,,,,
+3,Rust,Rust,brief,4,32768,32768,77,60,2,2,1466,64,32,2,9,0,0,2

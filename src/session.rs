@@ -476,7 +476,7 @@ impl Session {
             self.started.elapsed().as_micros() as u64,
             self.caps & BRIEF != 0,
         );
-        if self.along.is_some() || std::mem::take(&mut s.probe) {
+        if std::mem::take(&mut s.probe) || self.along.is_some() {
             value.extend((s.came as u64).to_be_bytes());
             value.extend(((s.came >> 64) as u64).to_be_bytes());
         }

@@ -321,6 +321,15 @@ finding stalls and regressions. They do not characterize a physical link.
   In an [interrupted run](quiet/quick-incomplete.csv) the first Go → Go
   loss trial observed a path-1 packet on the path-0 port. That trial
   produced no row. The entire batch was repeated with the same assertions.
+- [Combined delivery reports](owed/summary.csv) matched 1,024
+  reservations. Across [five repeats](owed/rpc-repeat.csv) per pair
+  and case, Rust → Go and Rust → Rust clean p50 medians went from
+  53.534 and 54.134 to 18.592 and 15.033 ms. Clean overlap rose from
+  55 to 80 of 80 replies in both. Compared with the
+  [instrumented baseline](owed/before.csv), median upstream small packet
+  counts went from 1,400 and 1,334 to 48 and 10. Maximum simulated upload
+  queue medians fell from 93.929 and 92.554 to 25.071 and 26.012 ms.
+  With periodic loss, p50 medians were 22.133, 18.933, 23.553 and 16.966 ms.
 
 ## Migration fixture
 
@@ -484,3 +493,12 @@ direction. `overlap` counts short replies completed before the final bulk
 byte. At least eight must overlap. The latency columns include all 16
 replies, and `mbps` includes all five streams. `rust_beside` counts
 reliable source packets in the separate interactive FEC class.
+
+From the owed batch, `small_up` and `small_down` count UDP packets up
+to and including 200 bytes. Wire counts include all UDP payloads seen
+by the relay before losses. Maximum queue delay is the largest time a
+packet admitted by the relay would wait for its direction's transmit
+clock, before serialization and propagation. It excludes kernel queues.
+The instrumented baseline used the quiet batch binaries and ran alongside
+other local tests. The separate quiet repeat has the original latency
+columns without instrumentation. Compare repeated medians, as timing varies.

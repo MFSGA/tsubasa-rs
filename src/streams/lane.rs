@@ -464,6 +464,7 @@ impl Connection {
         views: &[View],
         now: Instant,
         remaining: usize,
+        reports: usize,
     ) -> R<Option<Transmission>> {
         let demand = self.demand();
         let view = self.picker.first(views, &self.clock, demand, now, true);
@@ -482,7 +483,8 @@ impl Connection {
             && view.policy.compact
             && !self.encoder.owed()
             && (self.waiting() || self.queued > 0 && self.queued <= 4 * self.mtu);
-        let Some(data) = self.poll_reserved(now, if duplicate { copy::ROOM } else { 0 }) else {
+        let Some(data) = self.poll_reserved(now, if duplicate { copy::ROOM } else { 0 }, reports)
+        else {
             if self.queued > 0 {
                 for other in views {
                     if self.picker.search.uses(other.id) || self.picker.main == Some(other.id) {
@@ -576,6 +578,7 @@ fn lane_trace() {
                 1,
                 22000 - v.budget.overhead,
                 0,
+                0,
                 now - elapsed,
                 schedule::Kind::Other,
             );
@@ -601,11 +604,11 @@ fn a_full_lane_does_not_charge_another_lanes_window() {
         budget: Some(example(0).budget),
         ..Default::default()
     };
-    c.charge(1, FIRST - 31, 0, now, schedule::Kind::Other);
+    c.charge(1, FIRST - 31, 0, 0, now, schedule::Kind::Other);
     assert!(!c.open(now, 1100, schedule::Service::Ordinary));
     c.lane = 1;
     assert!(c.open(now, 1100, schedule::Service::Ordinary));
-    c.charge(2, 1000, 0, now, schedule::Kind::Other);
+    c.charge(2, 1000, 0, 0, now, schedule::Kind::Other);
     let mut ways = [0; crate::auth::PATHS];
     ways[1] = 3;
     c.progress(1, &ways);
@@ -631,7 +634,7 @@ fn reports_do_not_free_another_tunnels_window() {
     conn.tunnel_flight(0, b.window as u64, 0, None);
     assert!(conn.clock.open(now, 1100, schedule::Service::Ordinary));
     conn.set_send_budget(b).unwrap();
-    conn.clock.charge(42, 900, 0, now, schedule::Kind::Other);
+    conn.clock.charge(42, 900, 0, 0, now, schedule::Kind::Other);
     conn.clock.progress(43, &Default::default());
     assert!(!conn.clock.in_flight());
 }
@@ -651,4 +654,27 @@ fn idle_backup_is_not_offered_primary_backlog() {
     conn.tunnel_flight(1, 0, 1400, Some(now));
     let offers = conn.prepare_paths(&views, 1, now);
     assert_eq!(offers[1], Some(0));
+}
+
+#[test]
+fn path_reports_share_the_packet_but_are_charged_outside_the_stream() {
+    let t = Instant::now();
+    for reserved in [21, 41, 72, 172] {
+        let mut c = Connection::new(11, true);
+        c.set_packet_limit(1120).unwrap();
+        let id = c.open("echo").unwrap();
+        c.write(id, &[1; 5000]).unwrap();
+        let views = [example(0)];
+        c.prepare_paths(&views, 1, t);
+        c.feedback.received(t, true, true);
+        let tx = c.poll_on(&views, t, 2, reserved).unwrap().unwrap();
+        assert_eq!(tx.data[0], 0);
+        assert!(tx.data.len() + reserved <= 1120);
+        assert!(wire::carries(&tx.data));
+        assert_eq!(c.unsettled_bytes(), tx.data.len());
+        assert_eq!(
+            c.clock.ticks[0].bytes,
+            tx.data.len() + reserved + views[0].budget.overhead
+        );
+    }
 }
