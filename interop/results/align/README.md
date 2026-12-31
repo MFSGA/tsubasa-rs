@@ -368,6 +368,13 @@ finding stalls and regressions. They do not characterize a physical link.
   were 360.191, 25.129, 23.146 and 8.542 ms. The separate [dense survey](idle/dense.csv)
   timed out after 90 s on Rust → Rust twice, including a [repeat](idle/dense-repeat.csv).
   Both records are retained. The ordinary band and combined cases passed.
+- [Quiet response probes](lull/summary.csv) matched 2,048 timer checks.
+  In [24 transfers](lull/rest.csv) all 384 requests completed. The 12
+  Rust initiators emitted 85 idle PINGs. The median worst latency after
+  the pause was 8.733, 24.071, 23.113 and 8.548 ms with path zero cut
+  and 441.613, 25.082, 23.088 and 8.551 ms with path one cut. The
+  independent [dense UDP survey](lull/dense.csv) still exceeded 90 s on
+  Rust → Rust. Go → Rust needed 79.756 s.
 
 ## Migration fixture
 
@@ -457,7 +464,10 @@ blocked path to the first packet of at least 400 bytes after the pause.
 The `after_*` counts and byte totals use that same 400-byte threshold.
 `mid_*` counts lengths 400–799 including possible split repairs. They
 are length bins only. The relay cannot identify the encrypted frames.
-The Rust responder must report the blocked path as stale.
+The Rust responder must report the blocked path as stale. From the
+lull batch, the Rust initiator must send at least one idle PING. The
+`rust_idle_pings` count covers the whole transfer, including all 16
+requests. Go has no corresponding counter in the fixture.
 
 ## Exchanging the fast directions
 

@@ -154,6 +154,11 @@ def trial(client, server, case, run, paired=False, rpc=False):
         times = [int(v) / 1000 for v in line[2:18]]
         stats = line[18:] if client == "Rust" else [""] * 3
         extra = []
+        pings = ""
+        if rest and client == "Rust":
+            pings = int(stats.pop())
+            if pings == 0:
+                raise RuntimeError(("no idle ping", client, server, case, line))
         if paired:
             if len(set(ports.values())) != 2 or min(big[d] + medium[d] // 2 for d in (0, 1)) < 16:
                 raise RuntimeError(("missing second path", client, server, ports, big))
@@ -166,7 +171,7 @@ def trial(client, server, case, run, paired=False, rpc=False):
                 if paths != [blocked]:
                     raise RuntimeError(("stale path", client, server, blocked, paths, lost, after))
                 observed = paths[0]
-            extra += [blocked, round(after_at - last_pass, 3), *after, *resumed_bytes, *medium, observed]
+            extra += [blocked, round(after_at - last_pass, 3), *after, *resumed_bytes, *medium, observed, pings]
         if len(times) != 16 or len(stats) != 3 or min(times) <= 0:
             raise ValueError(line)
         row = [client, server, run, case, size, round(median(times), 4), max(times), *counts, *lost,
@@ -182,7 +187,7 @@ if __name__ == "__main__":
         w = csv.writer(f, lineterminator="\n")
         if mode == "rest":
             w.writerow(COLUMNS + ("up0 up1 down0 down1 rust_copies blocked quiet_s "
-                                  "after_up after_down bytes_up bytes_down mid_up mid_down rust_stale").split())
+                                  "after_up after_down bytes_up bytes_down mid_up mid_down rust_stale rust_idle_pings").split())
             with ThreadPoolExecutor(4) as pool:
                 for i in range(int(sys.argv[2])):
                     for kind in ("rest0", "rest1"):

@@ -94,15 +94,17 @@ pub(super) enum Kind {
 impl Clock {
     // The timer is anchored to a send. A later tunnel delivery can
     // lower the backoff, but cannot move the anchor forward.
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn timeout(&self) -> Option<Duration> {
         let mut b = self.budget?;
         if let Some(other) = self.slow
             && other.variation * 4 + other.srtt > b.variation * 4 + b.srtt
         {
             b = other;
         }
-        self.eliciting?
-            .checked_add(b.probe_timeout() * (1 << self.probes))
+        Some(b.probe_timeout() * (1 << self.probes))
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.eliciting?.checked_add(self.timeout()?)
     }
     pub fn fire(&mut self, now: Instant) -> bool {
         if self.forced != 0 || self.deadline().is_none_or(|at| now < at) {
@@ -525,6 +527,9 @@ impl Connection {
                     }
                     *offset += n as u64;
                     if let Some(s) = self.streams.get_mut(&id) {
+                        if n > 0 {
+                            self.lull.asks(id);
+                        }
                         s.lately = s.lately.saturating_add(n as u64);
                         s.answered = s.answered.saturating_add(n as u64);
                     }

@@ -8,6 +8,7 @@ mod arrival;
 mod burst;
 pub use burst::BurstEstimate;
 pub(crate) mod lane;
+mod lull;
 pub(crate) mod policy;
 mod schedule;
 pub use schedule::SendBudget;
@@ -95,6 +96,8 @@ impl Stream {
 /// Cumulative sender-side coding counters for the current stream token.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodingStats {
+    /// Numbered PINGs sent during a lull with an open stream.
+    pub idle_pings: u64,
     pub sources: u64,
     pub groups: u64,
     pub largest_group: usize,
@@ -189,6 +192,7 @@ pub struct Connection {
     feedback: schedule::Feedback,
     arrivals: arrival::Arrivals,
     clock: schedule::Clock,
+    lull: lull::Lull,
     picker: lane::Picker,
     active_bdp: usize,
     requested_every: u64,
@@ -233,6 +237,7 @@ impl Connection {
             feedback: Default::default(),
             arrivals: Default::default(),
             clock: Default::default(),
+            lull: lull::Lull::new(initiator),
             active_bdp: 0,
             picker: Default::default(),
             requested_every: 0,
@@ -550,6 +555,7 @@ impl Connection {
             return Err("stream still active".into());
         }
         self.streams.remove(&id);
+        self.lull.answered(id);
         Ok(())
     }
     pub fn reset(&mut self, id: u64, code: u8) -> R<()> {
@@ -677,6 +683,7 @@ impl Connection {
     fn process(&mut self, id: usize, bytes: &[u8], rebuilt: bool, now: Instant) -> R<()> {
         let packet = wire::parse(bytes)?;
         if !rebuilt {
+            self.lull.heard = Some(now);
             if packet.gone {
                 self.closed = true;
                 self.events.push_back(Event::Closed);
@@ -779,6 +786,7 @@ impl Connection {
             }
             touched.insert(first);
         }
+        let mut tail = None;
         for f in packet.items {
             match f {
                 Item::Open(id, target) => {
@@ -797,7 +805,13 @@ impl Connection {
                 }
                 Item::Frequency(seq, every, us) => self.feedback.request(seq, every, us),
                 Item::Datagram(id, data) => self.datagram(id, data)?,
-                Item::Data(id, off, data, fin) => self.data(id, off, data, fin)?,
+                Item::Data(id, off, data, fin) => {
+                    self.data(id, off, data, fin)?;
+                    if !data.is_empty() {
+                        self.lull.answered(id);
+                    }
+                    tail = Some(fin);
+                }
                 Item::Reset(id, code) => {
                     let s = self.remote(id)?;
                     if !s.ended || !s.finished {
@@ -841,6 +855,9 @@ impl Connection {
                     touched.insert(r.first);
                 }
             }
+        }
+        if let Some(fin) = tail {
+            self.lull.expects(bytes.len(), fin);
         }
         for first in touched {
             let set = self.stripes.get_mut(&first).unwrap();
@@ -976,6 +993,7 @@ impl Connection {
         if self.pn != before
             && let Some(ref p) = data
         {
+            self.lull.sent(now);
             let kind = if self.sent.contains_key(&self.pn) {
                 schedule::Kind::Member
             } else if self.encoder.burst_repair {
@@ -1009,6 +1027,7 @@ impl Connection {
         helper: Option<u16>,
     ) -> Option<Vec<u8>> {
         self.encoder.burst_repair = false;
+        self.check_lull(now);
         if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
             let first = self.encoder.earliest().unwrap_or(self.pn);
@@ -1063,7 +1082,7 @@ impl Connection {
             self.clock.wake = None;
             return None;
         }
-        if !self.encoder.owed() && self.pending.is_empty() {
+        if !self.encoder.owed() && self.pending.is_empty() && !self.lull.due {
             self.clock.wake = None;
             return None;
         }
@@ -1093,6 +1112,12 @@ impl Connection {
             .unwrap_or(pn);
         let mut p = Vec::with_capacity(self.mtu);
         numbers(&mut p, &[pn, pn - oldest]);
+        if self.lull.due && self.pending.is_empty() && !self.encoder.owed() && helper.is_none() {
+            self.encoder.stats.idle_pings += 1;
+            p.push(6);
+            self.pn = pn;
+            return Some(p);
+        }
         if datagram {
             if self.take_datagram(&mut p, now) {
                 self.encoder
@@ -1195,6 +1220,7 @@ impl Connection {
         };
         [
             retry,
+            self.ping_at(),
             self.encoder.quiet(),
             self.clock.wake,
             self.feedback.due,

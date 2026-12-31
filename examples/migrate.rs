@@ -484,6 +484,9 @@ fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool, rest: bool) -> R<()
                     if paired {
                         print!(" {}", connection.coding_stats().copies);
                     }
+                    if rest {
+                        print!(" {}", connection.coding_stats().idle_pings);
+                    }
                     println!();
                     return Ok(());
                 }

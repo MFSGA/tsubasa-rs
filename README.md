@@ -302,6 +302,15 @@ later. Read `PathMetrics::stale` for the current assessment. The sender
 keeps at least one candidate and avoids copying short writes onto a stale
 path. Traffic on the path makes it eligible again.
 
+A clocked initiator with open streams and no outstanding packets sends
+an idle PING after 35–50 seconds. Responders have no periodic timer by
+default. Use `Connection::set_keepalive(Some(interval))` to set a fixed
+period, or pass `None` to disable it. A request awaiting a reply can
+still trigger a PING after four probe timeouts. An apparently unfinished
+large reply starts this check after one timeout. The delay doubles until
+it would exceed two seconds. New work takes priority over the PING.
+`CodingStats::idle_pings` counts the numbered packets sent by both timers.
+
 When the preferred path is paced or has a full send window, a helper
 path can take bytes from a busy stream. Short responses and feedback can
 then wait for the preferred path. The sender also accounts for repairs

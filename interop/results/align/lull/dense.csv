@@ -1,0 +1,5 @@
+client,server,case,detect_s,verify_s,search_sent,search_replies,initial_drops,verified,verify_bytes,padded_up,padded_down,max_down,verify_drops
+Go,Go,dense,19.404,19.513,1822,838,1062,51,65745,18,18,1452,0
+Rust,Go,dense,21.991,22.117,2074,953,1199,51,65745,18,18,1452,0
+Go,Rust,dense,79.756,79.864,7765,3538,4314,51,65745,18,18,1452,0
+Rust,Rust,dense,,,8787,3995,4792,0,0,0,0,0,0
