@@ -3,16 +3,16 @@
 //! their coefficients. Grouping five adjacent bits gives small XOR tables.
 //! The same tables serve all requested repairs, one 64-byte slice at a time.
 use super::cast;
-use crate::fec::batch::{MIN_SOURCES, TILE};
+use crate::fec::batch::{MIN_SOURCES, Source, TILE};
 use pulp::x86::V3;
 use std::arch::x86_64::__m256i as Lane;
 
 type Pair = [Lane; 2];
 type Tables = [[Pair; 32]; 13];
 
-pub(in crate::fec) fn add(
+pub(in crate::fec) fn add<S: Source>(
     rows: &mut [Vec<u8>],
-    sources: &[Vec<u8>],
+    sources: &[S],
     coefficients: &[Vec<u8>],
     start: usize,
 ) -> usize {
@@ -26,10 +26,10 @@ pub(in crate::fec) fn add(
     })
 }
 
-struct Job<'a> {
+struct Job<'a, S> {
     simd: V3,
     rows: &'a mut [Vec<u8>],
-    sources: &'a [Vec<u8>],
+    sources: &'a [S],
     coefficients: &'a [Vec<u8>],
     start: usize,
 }
@@ -96,7 +96,7 @@ fn sum(simd: V3, tables: &Tables, planes: &[u64; 8]) -> Pair {
 }
 
 // Keep the complete inner loop inside pulp's runtime-selected AVX2 entry.
-impl pulp::NullaryFnOnce for Job<'_> {
+impl<S: Source> pulp::NullaryFnOnce for Job<'_, S> {
     type Output = usize;
     #[inline(always)]
     fn call(self) -> usize {
@@ -126,7 +126,7 @@ impl pulp::NullaryFnOnce for Job<'_> {
                 // unused entries. Entry zero is never overwritten.
                 for (table, group) in tables.iter_mut().zip(input.chunks(5)) {
                     for (i, part) in group.iter().enumerate() {
-                        let x: Pair = cast(*part[pos..].first_chunk::<TILE>().unwrap());
+                        let x: Pair = cast(part.tile(pos));
                         let half = 1usize << i;
                         for j in 0..half {
                             table[half + j] = xor(simd, table[j], x);

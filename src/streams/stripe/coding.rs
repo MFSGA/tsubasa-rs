@@ -2,7 +2,8 @@
 //! when a repair actually leaves. Only cache the next symbols of a
 //! closed group, and never compute more symbols than are already due.
 use super::{Block, R, Stripe};
-use crate::fec::{add_scaled, batch, mixed_seed, recover_stripe, seed, symbol};
+use crate::fec::batch::{Part, Source};
+use crate::fec::{batch, mixed_seed, recover_stripe, seed};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -29,7 +30,10 @@ impl Repairs {
             let mut sources = Vec::with_capacity(inputs);
             for (_, packet) in &b.members {
                 for part in packet.chunks(packet.len().div_ceil(b.cut)) {
-                    sources.push(symbol(part, padded).ok()?);
+                    if part.len() + 2 > width {
+                        return None;
+                    }
+                    sources.push(Part(part));
                 }
             }
             if sources.len() != inputs {
@@ -49,20 +53,13 @@ impl Repairs {
     }
 }
 
-// A single repair or a small number of erasures needs no padded copies
-// of the known packets. Length bytes precede the payload on the wire.
-fn add_part(out: &mut [u8], part: &[u8], factor: u8) {
-    add_scaled(&mut out[..2], &(part.len() as u16).to_be_bytes(), factor);
-    add_scaled(&mut out[2..], part, factor);
-}
-
 impl Block {
     pub(super) fn single(&self, out: &mut [u8]) {
         let cs = mixed_seed(seed(0, self.sent), self.members.len() * self.cut);
         for (i, (_, packet)) in self.members.iter().enumerate() {
             let n = packet.len().div_ceil(self.cut);
             for (j, part) in packet.chunks(n).enumerate() {
-                add_part(out, part, cs[i * self.cut + j]);
+                Part(part).apply(out, cs[i * self.cut + j]);
             }
         }
     }
@@ -95,7 +92,7 @@ impl Stripe {
 
         let count = self.repairs.len();
         let many = batch::worthwhile(count, known.len(), width);
-        let stride = if many {
+        let stride = if many || need >= batch::TILE {
             width.next_multiple_of(batch::TILE)
         } else {
             width
@@ -112,7 +109,7 @@ impl Stripe {
                 target.resize(stride, 0);
             } else {
                 for &(pos, part) in &known {
-                    add_part(&mut target, part, cs[pos]);
+                    Part(part).apply(&mut target, cs[pos]);
                 }
             }
             if need == cs.len() {
@@ -129,9 +126,8 @@ impl Stripe {
         if many {
             let sources = known
                 .iter()
-                .map(|&(_, part)| symbol(part, stride))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| "short repair")?;
+                .map(|&(_, part)| Part(part))
+                .collect::<Vec<_>>();
             batch::add(&mut bodies, &sources, &selected, 0);
             for body in &mut bodies {
                 body.truncate(width);

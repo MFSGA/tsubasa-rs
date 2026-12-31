@@ -17,11 +17,63 @@ pub(crate) fn worthwhile(outputs: usize, inputs: usize, width: usize) -> bool {
     false
 }
 
-// All rows have the same zero-padded width. A partial tile is worth
+// Raw packet parts do not need a whole padded allocation. A solved
+// equation already includes the length prefix and can be read as is.
+pub(crate) struct Part<'a>(pub &'a [u8]);
+
+pub(crate) trait Source {
+    fn apply(&self, out: &mut [u8], c: u8);
+    #[cfg(all(feature = "fast-fec", target_arch = "x86_64"))]
+    fn tile(&self, pos: usize) -> [u8; TILE];
+}
+
+impl Source for Vec<u8> {
+    #[inline(always)]
+    fn apply(&self, out: &mut [u8], c: u8) {
+        add_scaled(out, self, c);
+    }
+
+    #[cfg(all(feature = "fast-fec", target_arch = "x86_64"))]
+    #[inline(always)]
+    fn tile(&self, pos: usize) -> [u8; TILE] {
+        *self[pos..].first_chunk().unwrap()
+    }
+}
+
+impl Source for Part<'_> {
+    #[inline(always)]
+    fn apply(&self, out: &mut [u8], c: u8) {
+        let [hi, lo] = (self.0.len() as u16).to_be_bytes();
+        out[0] ^= super::mul(c, hi);
+        out[1] ^= super::mul(c, lo);
+        add_scaled(&mut out[2..], self.0, c);
+    }
+
+    #[cfg(all(feature = "fast-fec", target_arch = "x86_64"))]
+    #[inline(always)]
+    fn tile(&self, pos: usize) -> [u8; TILE] {
+        debug_assert!(pos.is_multiple_of(TILE));
+        let mut scratch = [0u8; TILE];
+        if pos == 0 {
+            let n = self.0.len().min(TILE - 2);
+            scratch[..2].copy_from_slice(&(self.0.len() as u16).to_be_bytes());
+            scratch[2..2 + n].copy_from_slice(&self.0[..n]);
+        } else {
+            let src = self.0.get(pos - 2..).unwrap_or(&[]);
+            if let Some(full) = src.first_chunk::<TILE>() {
+                return *full;
+            }
+            scratch[..src.len()].copy_from_slice(src);
+        }
+        scratch
+    }
+}
+
+// All output rows have the same zero-padded width. A partial tile is worth
 // building for at least 48 inputs. Apply any smaller remainder directly.
-pub(crate) fn add(
+pub(crate) fn add<S: Source>(
     outputs: &mut [Vec<u8>],
-    sources: &[Vec<u8>],
+    sources: &[S],
     coefficients: &[Vec<u8>],
     start: usize,
 ) {
@@ -30,7 +82,7 @@ pub(crate) fn add(
     }
     debug_assert_eq!(coefficients.len(), outputs.len());
     let width = outputs[0].len();
-    debug_assert!(outputs.iter().chain(sources).all(|v| v.len() == width));
+    debug_assert!(outputs.iter().all(|v| v.len() == width));
     debug_assert!(
         coefficients
             .iter()
@@ -47,7 +99,7 @@ pub(crate) fn add(
     if used != sources.len() {
         for (out, row) in outputs.iter_mut().zip(coefficients) {
             for (part, &factor) in sources[used..].iter().zip(&row[start + used..]) {
-                add_scaled(out, part, factor);
+                part.apply(out, factor);
             }
         }
     }
@@ -129,7 +181,32 @@ pub(super) fn recover(k: usize, rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fec::{mixed_seed, mul, recover_stripe, solve};
+    use crate::fec::{mixed_seed, mul, recover_stripe, solve, symbol};
+
+    #[test]
+    fn unpadded_parts_match_length_prefixed_symbols() {
+        // A full tile, a partial tile and a short tail exercise both paths.
+        let lengths = [
+            0, 1, 2, 60, 61, 62, 63, 64, 65, 125, 126, 127, 253, 254, 255, 256, 510,
+        ];
+        let source: Vec<_> = (0..119)
+            .map(|i| mixed_seed(i as u32 + 1, lengths[i % lengths.len()]))
+            .collect();
+        let parts: Vec<_> = source.iter().map(|data| Part(data)).collect();
+        for n in [1, 47, 48, 63, 64, 65, 112, 119] {
+            let cs: Vec<_> = (0..16).map(|i| mixed_seed(i + 100, n)).collect();
+            let mut rows = vec![vec![0x53; 512]; cs.len()];
+            let mut expected = rows.clone();
+            for (i, data) in source[..n].iter().enumerate() {
+                let full = symbol(data, 512).unwrap();
+                for (row, c) in expected.iter_mut().zip(&cs) {
+                    add_scaled(row, &full, c[i]);
+                }
+            }
+            add(&mut rows, &parts[..n], &cs, 0);
+            assert_eq!(rows, expected, "parts={n}");
+        }
+    }
 
     #[test]
     fn tiles_and_leftovers_match_individual_products() {
