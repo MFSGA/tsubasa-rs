@@ -6,7 +6,16 @@ use super::{
     *,
 };
 
-pub(super) const FIRST: usize = 32 * 1452;
+#[cfg(test)]
+const FIRST: usize = crate::INITIAL_PACKETS * crate::DEFAULT_WIRE as usize;
+pub(super) fn initial(mss: usize) -> usize {
+    let size = if mss == 0 {
+        crate::DEFAULT_WIRE as usize
+    } else {
+        mss
+    };
+    crate::INITIAL_PACKETS.saturating_mul(size)
+}
 pub(super) const INIT: f64 = 2.885;
 const SLACK: Duration = Duration::from_millis(2);
 
@@ -42,7 +51,7 @@ struct Lane<'a> {
 impl Lane<'_> {
     fn rate(&self) -> f64 {
         let b = self.path.budget;
-        let base = FIRST.min(b.window) as f64 / b.trip().as_secs_f64();
+        let base = initial(self.path.policy.mss).min(b.window) as f64 / b.trip().as_secs_f64();
         self.path.bandwidth.max(base)
     }
     fn duration(&self, bytes: usize) -> i64 {
@@ -96,7 +105,7 @@ impl Lane<'_> {
                 .tick
                 .last
                 .is_none_or(|t| now.saturating_duration_since(t) > rtt)
-                && self.tick.bytes < FIRST / 8
+                && self.tick.bytes < initial(self.path.policy.mss) / 8
     }
     fn arrival_with(&self, size: usize, windows: usize, now: Instant, rested: bool) -> i64 {
         let (due, mut late) = self.wait_for_report(now);
@@ -164,7 +173,7 @@ impl Picker {
     ) -> View {
         let old = self.main.and_then(|id| views.iter().find(|p| p.id == id));
         let mut best = lane(clock, old.unwrap_or(&views[0]));
-        if old.is_none() || all > FIRST {
+        if old.is_none() || all > initial(best.path.policy.mss) {
             for o in views.iter().map(|p| lane(clock, p)) {
                 if o.path.id == best.path.id {
                     continue;
@@ -481,6 +490,7 @@ fn lane_trace() {
     let now = Instant::now();
     for i in 0_usize..192 {
         let mut v = example(0);
+        v.policy.mss = [1452, 508, 948, 1273, 2048][i % 5];
         v.bandwidth = [0., 1.5e6, 14e6][i % 3];
         v.budget.window = if i.is_multiple_of(2) { 20000 } else { 100000 };
         v.budget.srtt = Duration::from_millis([0, 10, 100, 270][i / 2 % 4]);

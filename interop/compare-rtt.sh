@@ -11,6 +11,21 @@ cat >"$work/internal/cc/compare_test.go" <<'GO'
 package cc
 import ("time";"testing";"fmt")
 func TestRustSeeds(t *testing.T){
+ for offset:=0;offset<5;offset++ {
+    start:=time.UnixMilli(500)
+    e:=NewAt(start)
+    trip:=40*time.Millisecond
+    e.Seed(trip)
+    for i:=0;i<=16;i++ {
+        e.Sizes([]int{508,948,1273,1452,2048}[(i+offset)%5])
+        v:=e.View()
+        fmt.Printf("ceiling %d %d %d %d %d %d %.3f %.0f\n",offset,i,v.MSS,v.First,v.Window,v.BDP,v.Pacing,v.Bandwidth)
+        now:=start.Add(time.Duration(i)*50*time.Millisecond)
+        e.rate.onAck(now,uint64(i+1)*40000,rateSample{rate:1e6,priorDelivered:uint64(i)*40000,
+            rtt:trip,sent:now.Add(-trip)},0)
+        if i==5 {e.rate.cycleIdx=7}
+    }
+ }
  for _,delay:=range []int{0,50,500,1000,5000,25000,300000,1500000} {
     start:=time.Now()
     e:=NewAt(start)
@@ -34,8 +49,9 @@ func TestRustSeeds(t *testing.T){
  }
 }
 GO
-(cd "$work" && go test -count=1 -run '^TestRustSeeds$' -v ./internal/cc) | grep -E '^(seed|measured) ' >"$work/go.out"
-cargo test --locked --lib path::rtt_trace -- --nocapture | grep -E '^(seed|measured) ' >"$work/rust.out"
-test "$(wc -l <"$work/go.out")" -eq 1032
+(cd "$work" && go test -count=1 -run '^TestRustSeeds$' -v ./internal/cc) | grep -E '^(seed|measured|ceiling) ' >"$work/go.out"
+cargo test --locked --lib controller::tests::size_trace -- --nocapture | grep '^ceiling ' >"$work/rust.out"
+cargo test --locked --lib path::rtt_trace -- --nocapture | grep -E '^(seed|measured) ' >>"$work/rust.out"
+test "$(wc -l <"$work/go.out")" -eq 1117
 diff -u "$work/go.out" "$work/rust.out"
-echo "Matched 8 handshake estimates and 1,024 RTT, variance and forward-delay updates"
+echo "Matched 85 controller resize states, 8 handshake estimates and 1,024 RTT, variance and forward-delay updates"

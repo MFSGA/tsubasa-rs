@@ -185,6 +185,16 @@ finding stalls and regressions. They do not characterize a physical link.
   produced median maximum read gaps of 26.837, 128.883, 28.671 and
   158.441 ms. In the [asymmetric rerun](initial/skew-repeat.csv),
   Rust → Go favored the fast path in 7/10 uploads and 8/10 downloads.
+- [Resizing](resizing/summary.csv) matched 85 controller states with
+  changing 508, 948, 1,273, 1,452 and 2,048 byte ceilings. Window and
+  rate, BDP and bandwidth were compared through startup and probing.
+  Both paths changed size on a peer declaration even when a temporary
+  exclusion reduced the application payload further. Migration to a
+  smaller path delivered 81.279, 199.309, 89.721 and 168.445 Mbit/s.
+  [40 additional hard cuts](resizing/cutover-repeat.csv) discarded
+  40,662 old-session packets. Median maximum read gaps were 19.268,
+  115.262, 31.996 and 183.918 ms. [40 additional asymmetric transfers](resizing/skew-repeat.csv)
+  all finished. Rust → Go favored the fast path on 8/10 runs each way.
 
 ## Migration fixture
 

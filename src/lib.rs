@@ -343,6 +343,9 @@ pub mod keys;
 mod adapt;
 mod along;
 mod chance;
+const DEFAULT_WIRE: u16 = 1452;
+const INITIAL_PACKETS: usize = 32;
+
 mod controller;
 mod generation;
 mod pacing;

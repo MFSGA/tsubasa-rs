@@ -14,7 +14,8 @@ func TestLanePlans(t *testing.T){
  for i:=0;i<192;i++ {
     l:=&lane{}
     v:=&l.pv
-    v.First,v.Window=46464,100000
+    v.MSS=[]int{1452,508,948,1273,2048}[i%5]
+    v.First,v.Window=32*v.MSS,100000
     if i%2==0 {v.Window=20000}
     v.SRTT=time.Duration([]int{0,10,100,270}[(i/2)%4])*time.Millisecond
     v.RTTVar=2*time.Millisecond

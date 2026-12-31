@@ -42,7 +42,7 @@ impl Packets {
 }
 impl Session {
     fn policy(&self, id: usize, overhead: usize) -> crate::streams::policy::Policy {
-        let mss = self.wire_limit();
+        let mss = self.outbound_max() as usize;
         let path = &self.routes.entries[id].path;
         crate::streams::policy::Policy {
             loss: path.stream_loss,
@@ -105,10 +105,11 @@ impl Session {
             return Ok(count);
         }
         let overhead = self.stream_overhead(conn.token());
-        conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
         let now = Instant::now();
         let waiting = conn.backlog();
         let (ids, limit) = self.routes.stream_paths(now, waiting > 0);
+        self.refresh_mss();
+        conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
         let mut views = Vec::with_capacity(ids.len());
         for id in ids {
             let policy = self.policy(id, overhead);

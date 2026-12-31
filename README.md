@@ -182,12 +182,16 @@ one dedicated connection with sixteen concurrent streams and switches
 its UDP socket twice.
 
 A replacement takes the largest delivery estimate from the previous
-session. It waits for a new RTT and more than 46,464 queued bytes before
-trying half the remembered bandwidth. A different RTT or an unhelpful
+session. It waits for a new RTT and more than 32 packets of queued data
+before trying half the remembered bandwidth. This is 46,464 bytes at
+the default 1,452-byte ceiling or 30,336 at 948 bytes. A different RTT or an unhelpful
 lower bound skips the trial. The sender counts only bytes sent in the
 trial round when deciding to resume or retreat. Use `Session::paths` to
 inspect each path's `resume` status, delivery rate in bytes per second and
-congestion window in bytes. Refreshing the stream estimate mutates the
+congestion window in bytes. `PathMetrics::mss` is the UDP ceiling used
+by congestion control and stripe sizing. It follows the active paths and
+the peer size declaration. A temporary padding exclusion or FEC reserve
+only reduces the packet payload. Refreshing the stream estimate mutates the
 session because the controller needs the connection's current backlog.
 
 ## Path selection

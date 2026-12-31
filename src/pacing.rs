@@ -52,6 +52,9 @@ pub(crate) struct Pacer {
     queue: VecDeque<(Instant, u32, Vec<u8>)>,
 }
 impl Pacer {
+    pub fn resize(&mut self, limit: u16) {
+        self.model.resize(limit);
+    }
     pub fn stream_budget(
         &self,
         srtt: Duration,

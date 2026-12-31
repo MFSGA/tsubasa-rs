@@ -3,7 +3,7 @@ use super::*;
 use std::{collections::BTreeMap, time::Duration};
 
 const FLOOR: u16 = 508;
-const DEFAULT: u16 = 1452;
+use crate::DEFAULT_WIRE as DEFAULT;
 pub(super) const PROBED: u64 = 1 << 21;
 const WAIT: Duration = Duration::from_millis(600);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -221,12 +221,25 @@ impl Link {
     }
 }
 impl Session {
-    fn outbound_max(&self) -> u16 {
+    pub(super) fn outbound_max(&self) -> u16 {
         self.routes
             .entries
             .iter()
             .filter(|r| r.open && r.active)
             .fold(self.link.limit(), |n, r| n.min(r.reach.limit()))
+    }
+    // The temporary size window and FEC reserve affect packetization,
+    // not the packet count used for the congestion window.
+    pub(super) fn refresh_mss(&mut self) {
+        if self.routes.entries[0].path.pacer.is_none() {
+            return;
+        }
+        let mss = self.outbound_max();
+        for route in &mut self.routes.entries {
+            if let Some(p) = &mut route.path.pacer {
+                p.resize(mss);
+            }
+        }
     }
     pub fn wire_limit(&self) -> usize {
         self.link
@@ -250,6 +263,7 @@ impl Session {
         let r = &mut self.routes.entries[id];
         let gap = signal.vanished > 0 && signal.vanished != r.path.lengths.drops;
         let found = r.reach.report(v, now, &mut r.path, signal, limits);
+        self.refresh_mss();
         if found || gap {
             if self.initiator {
                 self.link.look(now);
@@ -272,6 +286,7 @@ impl Session {
         for (new, prior) in self.routes.entries.iter_mut().zip(&old.routes.entries) {
             new.reach.inherit(&prior.reach, max, now);
         }
+        self.refresh_mss();
     }
     pub(super) fn reach_deadline(&self) -> Option<Instant> {
         if self.caps & PROBED == 0 {
@@ -344,6 +359,7 @@ impl Session {
             self.link.declaration = None;
             self.link.local = Sizes::default();
         }
+        self.refresh_mss();
         Ok(())
     }
     /// Request a new reverse survey when calibration is enabled. An
@@ -374,7 +390,9 @@ impl Session {
                 }
             }
         }
-        for (id, frame) in self.link.due(Instant::now())? {
+        let frames = self.link.due(Instant::now())?;
+        self.refresh_mss();
+        for (id, frame) in frames {
             self.send_on(id, sock, peer, frame)?;
         }
         Ok(())

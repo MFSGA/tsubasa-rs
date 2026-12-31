@@ -395,6 +395,7 @@ impl Session {
     }
     fn transmit(&mut self, sock: &UdpSocket, peer: SocketAddr, frame: Vec<u8>) -> R<()> {
         let id = self.routes.pick(Instant::now());
+        self.refresh_mss();
         self.send_on(id, sock, peer, frame)
     }
     pub fn next_send(&self) -> Option<Instant> {
@@ -416,6 +417,7 @@ impl Session {
         for r in &mut self.routes.entries {
             r.path.pacer.get_or_insert_with(Default::default);
         }
+        self.refresh_mss();
     }
     pub fn enable_fec(&mut self) {
         if self.along.is_none() {
@@ -519,6 +521,7 @@ impl Session {
     pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
         let now = Instant::now();
         let id = self.routes.pick(now);
+        self.refresh_mss();
         let path = &mut self.routes.entries[id].path;
         if let Some(pacer) = &mut path.pacer {
             pacer.enqueue(seq, data, path.srtt, now);
@@ -638,13 +641,19 @@ impl Session {
         }
         let packet = decode(&bytes)?;
         let id = (wire[4] & 127) as usize;
-        self.routes.learn(id, addr, ctr)?;
+        let changed = self.routes.learn(id, addr, ctr)?;
         self.long_received |= wire.len() >= 600;
         self.link
             .incoming(id, &packet.frame, wire.len(), self.overhead());
+        if changed {
+            self.refresh_mss();
+        }
         for field in &packet.fields {
             let now = Instant::now();
             self.link.field(field, &mut self.seen);
+            if field.tag == 17 {
+                self.refresh_mss();
+            }
             self.reports.observe(field);
             self.migration.observe(field, &mut self.seen);
             if !self.initiator {

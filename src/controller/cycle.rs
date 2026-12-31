@@ -1,5 +1,7 @@
 //! Attribute late reports to the gain and cycle at transmission.
-use super::{Controller, MSS, Mode};
+#[cfg(test)]
+use super::MSS;
+use super::{Controller, Mode};
 use std::time::Duration;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +115,9 @@ impl Controller {
         }
     }
     pub(super) fn finish_round(&mut self) {
+        let mss = self.mss();
         let h = &mut self.history;
-        if h.cruise.sent >= 30. * MSS {
+        if h.cruise.sent >= 30. * mss {
             h.rounds = (h.rounds + 1).min(32);
             let weight = 1. / f64::from(h.rounds);
             let delta = h.cruise.loss() - h.mean;
@@ -122,7 +125,7 @@ impl Controller {
             h.variance = (1. - weight) * (h.variance + weight * delta * delta);
             h.cruise = Fate::default();
         }
-        if h.quiet[0].sent * 0.875 >= 64. * MSS {
+        if h.quiet[0].sent * 0.875 >= 64. * mss {
             for f in &mut h.quiet {
                 f.age(0.875);
             }
@@ -130,7 +133,7 @@ impl Controller {
     }
     pub fn random_loss(&self) -> Option<f64> {
         let low = self.history.quiet[0];
-        (low.sent >= 32. * MSS).then(|| low.loss())
+        (low.sent >= self.first()).then(|| low.loss())
     }
     pub(super) fn seed_loss(&mut self, loss: f64) {
         if loss > 0. && self.random_loss().is_none() {
@@ -143,7 +146,7 @@ impl Controller {
     pub(super) fn loss_factor(&self) -> f64 {
         let [low, steady] = self.history.quiet;
         let loss = low.loss();
-        if low.sent < 32. * MSS || loss >= 1. || steady.loss() > loss + 0.02f64.max(loss / 2.) {
+        if low.sent < self.first() || loss >= 1. || steady.loss() > loss + 0.02f64.max(loss / 2.) {
             1.
         } else {
             1. / (1. - loss)
@@ -160,6 +163,7 @@ impl Controller {
         h.weight = 0.;
     }
     pub(super) fn judge_probe(&mut self) {
+        let mss = self.mss();
         // Wait through the next up and down phases before closing a sample.
         let h = &mut self.history;
         let last = h.slots[(h.current as usize + 3) % 4];
@@ -173,7 +177,7 @@ impl Controller {
             f.age(0.75);
             f.add(more);
         }
-        if a.cruise <= 0. || a.by_gain.iter().any(|f| f.sent < 30. * MSS) {
+        if a.cruise <= 0. || a.by_gain.iter().any(|f| f.sent < 30. * mss) {
             return;
         }
         let total = a.by_gain.iter().map(|f| f.sent).sum::<f64>();
@@ -185,7 +189,7 @@ impl Controller {
             } else {
                 h.weight
             };
-            (h.variance / rounds + pooled * (1. - pooled) * MSS / a.by_gain[i].sent).sqrt()
+            (h.variance / rounds + pooled * (1. - pooled) * mss / a.by_gain[i].sent).sqrt()
         });
         let congested = steady - low > 0.02f64.max(2. * errors[0].hypot(errors[1]));
         let extra = 5. * (1. - up) - 4. * (1. - steady);

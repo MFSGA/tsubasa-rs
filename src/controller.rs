@@ -13,9 +13,10 @@ use std::{
 };
 
 const START: f64 = 2.885;
-const MSS: f64 = 1452.;
+#[cfg(test)]
+const MSS: f64 = crate::DEFAULT_WIRE as f64;
+#[cfg(test)]
 const FIRST: f64 = 32. * MSS;
-const FLOOR: f64 = 4. * MSS;
 const HORIZON: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub(crate) struct Sample {
 
 #[derive(Default)]
 pub(crate) struct Controller {
+    ceiling_bytes: Option<std::num::NonZeroU16>,
     mode: Mode,
     still: Option<Instant>,
     resume: resume::Resume,
@@ -109,6 +111,18 @@ pub(crate) struct Controller {
     step: f64,
 }
 impl Controller {
+    // The delivery history survives a change in UDP size. Only thresholds
+    // expressed in packets are converted again at the new ceiling.
+    pub fn resize(&mut self, limit: u16) {
+        self.ceiling_bytes = std::num::NonZeroU16::new(limit);
+    }
+    fn mss(&self) -> f64 {
+        self.ceiling_bytes
+            .map_or(crate::DEFAULT_WIRE as f64, |n| f64::from(n.get()))
+    }
+    fn first(&self) -> f64 {
+        crate::INITIAL_PACKETS as f64 * self.mss()
+    }
     pub fn steady(&self) -> bool {
         self.mode == Mode::ProbeBw
     }
@@ -159,7 +173,7 @@ impl Controller {
     }
     pub fn short_offer(&self, inflight: u64, waiting: u64) -> bool {
         if self.bandwidth() == 0. {
-            waiting < MSS as u64 && inflight < self.window()
+            waiting < self.mss() as u64 && inflight < self.window()
         } else {
             inflight.saturating_add(waiting) < (self.bdp() as u64).saturating_add(self.unheard())
         }
@@ -167,7 +181,7 @@ impl Controller {
     pub fn bdp(&self) -> f64 {
         let bw = self.bandwidth();
         if bw == 0. || self.min_rtt.is_zero() {
-            FIRST
+            self.first()
         } else {
             bw * self.min_rtt.as_secs_f64()
         }
@@ -189,25 +203,25 @@ impl Controller {
         let bw = self.bandwidth();
         let factor = self.loss_factor();
         if self.mode == Mode::ProbeRtt {
-            return (self.probe_share * bw * self.recent_min.as_secs_f64() * factor).max(FLOOR)
-                as u64;
+            return (self.probe_share * bw * self.recent_min.as_secs_f64() * factor)
+                .max(4. * self.mss()) as u64;
         }
         let gain = if self.mode == Mode::ProbeBw || self.holding() {
             2.
         } else {
             START
         };
-        let mut w = (gain * bw * self.min_rtt.as_secs_f64()).floor() * factor + 3. * MSS;
+        let mut w = (gain * bw * self.min_rtt.as_secs_f64()).floor() * factor + 3. * self.mss();
         if self.mode == Mode::ProbeBw && !self.own.is_zero() && self.own < self.min_rtt {
-            w = bw * (self.min_rtt + self.own).as_secs_f64() * factor + 3. * MSS;
+            w = bw * (self.min_rtt + self.own).as_secs_f64() * factor + 3. * self.mss();
         }
         if self.mode == Mode::Startup {
             w += (bw * self.trip.saturating_sub(self.min_rtt).as_secs_f64()).floor();
         }
-        if bw == 0. || !self.sampled && w < FIRST {
-            w = FIRST;
+        if bw == 0. || !self.sampled && w < self.first() {
+            w = self.first();
         }
-        w.max(FLOOR) as u64
+        w.max(4. * self.mss()) as u64
     }
     pub fn window(&self) -> u64 {
         self.flight().saturating_add(self.unheard())
@@ -218,8 +232,8 @@ impl Controller {
         } else {
             srtt.as_secs_f64()
         };
-        let initial = self.effective_gain() * FIRST / rtt;
-        let mut floor = FLOOR / rtt;
+        let initial = self.effective_gain() * self.first() / rtt;
+        let mut floor = (4. * self.mss()) / rtt;
         if !self.filled || self.bandwidth() == 0. {
             floor = floor.max(initial)
         }
@@ -353,7 +367,7 @@ impl Controller {
         } else {
             self.inflated = 0;
         }
-        if fate.sent >= 32. * MSS && fate.loss() > 0.5 {
+        if fate.sent >= 32. * self.mss() && fate.loss() > 0.5 {
             self.losses += 1;
         } else {
             self.losses = 0;
@@ -501,6 +515,35 @@ mod tests {
             Mode::ProbeRtt => "probe-rtt",
         };
         println!("sample {n} {name} {:.3} {}", c.gain(), c.window());
+    }
+    #[test]
+    fn size_trace() {
+        let base = Instant::now();
+        let trip = Duration::from_millis(40);
+        for offset in 0..5 {
+            let mut c = Controller::default();
+            for n in 0..=16u64 {
+                let size = [508, 948, 1273, 1452, 2048][(n as usize + offset) % 5];
+                c.resize(size);
+                if n == 0 {
+                    assert_eq!(c.window(), u64::from(size) * 32);
+                    assert!(c.short_offer(0, u64::from(size) - 1));
+                    assert!(!c.short_offer(0, u64::from(size)));
+                }
+                println!(
+                    "ceiling {offset} {n} {size} {} {} {} {:.3} {:.0}",
+                    c.first() as usize,
+                    c.window(),
+                    c.bdp() as u64,
+                    c.rate(trip),
+                    c.bandwidth()
+                );
+                tick(&mut c, base + Duration::from_millis(n * 50), n, 40, false);
+                if n == 5 {
+                    c.phase = 7;
+                }
+            }
+        }
     }
     #[test]
     fn full_cycle() {

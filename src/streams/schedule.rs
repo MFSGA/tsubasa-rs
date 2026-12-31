@@ -118,15 +118,16 @@ impl Clock {
             t.spoken = t.spoken.saturating_add(wire);
             return;
         }
+        let first_window = lane::initial(t.bursts.mss());
         if t.last
             .is_none_or(|at| now.saturating_duration_since(at) > b.srtt)
-            && t.bytes < lane::FIRST / 8
+            && t.bytes < first_window / 8
         {
             t.run = Some(now);
         }
         t.last = Some(now);
         t.bursts.expire(now, b.trip(), false);
-        let rested = t.bytes == 0 || t.bytes < t.bursts.mss() && t.bytes < lane::FIRST / 2;
+        let rested = t.bytes == 0 || t.bytes < t.bursts.mss() && t.bytes < first_window / 2;
         if kind != Kind::Other && rested && !self.long {
             let first = (queued + size).min(256 << 10) as f64 * 4. / b.trip().as_secs_f64();
             t.bursts.start(b.bytes_per_second, first, now);

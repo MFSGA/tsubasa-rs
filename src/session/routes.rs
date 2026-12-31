@@ -216,7 +216,8 @@ impl Routes {
     }
     // Only called after authentication and replay checks. Older packets on a
     // previous port may deliver data but must not move the return address.
-    pub(super) fn learn(&mut self, id: usize, addr: Option<SocketAddr>, counter: u64) -> R<()> {
+    pub(super) fn learn(&mut self, id: usize, addr: Option<SocketAddr>, counter: u64) -> R<bool> {
+        let mut changed = false;
         if id >= PATHS {
             return Err("path number".into());
         }
@@ -239,6 +240,7 @@ impl Routes {
                     r.path.pacer.get_or_insert_with(Default::default);
                 }
                 if r.peer.is_none() {
+                    changed = true;
                     r.path.seed(self.handshake);
                 }
                 r.peer = Some(addr);
@@ -248,7 +250,7 @@ impl Routes {
         if !self.entries.get(id).is_some_and(|r| r.open) {
             return Err("unopened path".into());
         }
-        Ok(())
+        Ok(changed)
     }
     pub(super) fn report(&mut self, id: usize, v: &[u8], now: Instant) -> crate::path::Signal {
         self.entries[id].report(v, now, self.epoch)
@@ -308,6 +310,9 @@ pub struct PathMetrics {
     /// Delivery model in bytes per second. Zero before the first rate sample.
     pub bandwidth: f64,
     pub congestion_window: u64,
+    /// Packet size used for congestion thresholds before temporary padding
+    /// exclusions and FEC reservations. Shared across the active path set.
+    pub mss: u16,
     pub resume: ResumeStatus,
     /// Provisional path ceiling in UDP payload bytes, before the profile limit.
     pub max_wire: Option<u16>,
@@ -327,6 +332,7 @@ impl Session {
     /// Snapshot for the embedding application's own diagnostics.
     pub fn paths(&self) -> impl Iterator<Item = PathMetrics> + '_ {
         let now = Instant::now();
+        let mss = self.outbound_max();
         self.routes
             .entries
             .iter()
@@ -341,6 +347,7 @@ impl Session {
                 rtt_variance: r.path.variance,
                 loss: r.path.loss,
                 bandwidth: r.path.pacer.as_ref().map_or(0., |p| p.bandwidth()),
+                mss,
                 congestion_window: r.path.pacer.as_ref().map_or(0, |p| p.window()),
                 resume: r
                     .path
@@ -364,10 +371,12 @@ impl Session {
         self.routes.carry = count;
         self.routes.evaluated = None;
         self.routes.evaluate(Instant::now());
+        self.refresh_mss();
         Ok(())
     }
     pub fn add_path(&mut self, socket: &UdpSocket) -> R<()> {
         self.routes.add(socket)?;
+        self.refresh_mss();
         self.reports.arm(true, false, Instant::now());
         Ok(())
     }

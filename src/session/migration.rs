@@ -305,6 +305,39 @@ mod tests {
     }
 
     #[test]
+    fn congestion_threshold_tracks_the_link_on_every_path() {
+        let (mut c, mut s) = pair();
+        c.configure_link(948, false).unwrap();
+        c.enable_cc();
+        let spare = UdpSocket::bind("127.0.0.1:0").unwrap();
+        spare.connect("127.0.0.1:4567").unwrap();
+        c.add_path(&spare).unwrap();
+        assert_eq!(c.paths().count(), 2);
+        for n in [948, 2048, 1273, 1452] {
+            c.configure_link(n, false).unwrap();
+            assert!(
+                c.paths()
+                    .all(|p| p.mss == n && p.congestion_window == 32 * u64::from(n))
+            );
+        }
+        let f = encode(&Packet {
+            frame: Frame::Empty,
+            report_requested: false,
+            fields: vec![crate::Field {
+                tag: 17,
+                value: &[0, 1, 3, 132, 3, 182, 3, 180],
+            }],
+        })
+        .unwrap();
+        c.receive(&s.tx.seal(&f).unwrap()).unwrap();
+        // 900..950 is excluded. The permanent peer ceiling is 948.
+        assert_eq!(c.wire_limit(), 899);
+        assert!(
+            c.paths()
+                .all(|p| p.mss == 948 && p.congestion_window == 32 * 948)
+        );
+    }
+    #[test]
     fn first_round_trip_is_a_hint_until_delivery_is_measured() {
         let (mut c, mut s) = pair();
         let trip = c.handshake_rtt().unwrap();

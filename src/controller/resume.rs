@@ -70,7 +70,7 @@ impl Controller {
     }
     pub fn offer(&mut self, now: Instant, bytes: usize) {
         match self.resume.status {
-            ResumeStatus::Waiting if !self.min_rtt.is_zero() && bytes > FIRST as usize => {
+            ResumeStatus::Waiting if !self.min_rtt.is_zero() && bytes > self.first() as usize => {
                 let prior = self.resume.hint;
                 let rtt = self.min_rtt;
                 if rtt < prior.rtt / 2 || rtt > prior.rtt.saturating_mul(2) {
@@ -78,7 +78,7 @@ impl Controller {
                     return;
                 }
                 let trial = prior.rate * 0.5;
-                if prior.lower_bound && trial * rtt.as_secs_f64() < FIRST {
+                if prior.lower_bound && trial * rtt.as_secs_f64() < self.first() {
                     self.resume.status = ResumeStatus::BelowInitial;
                     return;
                 }
