@@ -2,7 +2,7 @@ use std::{
     env,
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tsubasa_wire_research::{
     keys::derive_psk,
@@ -14,13 +14,26 @@ pub fn run(role: &str) -> R<()> {
     let client = role == "client";
     let args: Vec<_> = env::args().skip(1).collect();
     let option = if client { "-server" } else { "-upstream" };
-    if args.len() != 4 || args[0] != "-listen" || args[2] != option {
+    if args.len() < 4 || args[0] != "-listen" || args[2] != option {
         return Err(format!("expected -listen 127.0.0.1:PORT {option} 127.0.0.1:PORT").into());
     }
     let listen: SocketAddrV4 = args[1].parse()?;
     let dest: SocketAddrV4 = args[3].parse()?;
     if !listen.ip().is_loopback() || !dest.ip().is_loopback() || dest.port() == 0 {
         return Err("loopback addresses required".into());
+    }
+    let mut interval = Duration::from_secs(if client { 15 } else { 120 });
+    let mut options = args[4..].iter();
+    while let Some(flag) = options.next() {
+        if flag != if client { "-keepalive" } else { "-idle" } {
+            return Err("unsupported option".into());
+        }
+        let v = options.next().ok_or("missing duration")?;
+        interval = if let Some(ms) = v.strip_suffix("ms") {
+            Duration::from_millis(ms.parse()?)
+        } else {
+            Duration::from_secs(v.strip_suffix('s').unwrap_or(v).parse()?)
+        };
     }
     let password = Zeroizing::new(env::var("TSUBASA_PASSWORD")?);
     if password.is_empty() {
@@ -30,31 +43,77 @@ pub fn run(role: &str) -> R<()> {
     drop(password);
     let local = UdpSocket::bind(listen)?;
     if !client {
-        return serve(local, dest, &psk);
+        if interval.is_zero() {
+            interval = Duration::from_secs(120);
+        }
+        return serve(local, dest, &psk, interval);
     }
-    let remote = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-    remote.connect(dest)?;
-    remote.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut session = initiate(&remote, &psk)?;
-    let (app, wire) = (local, remote);
-    drop(psk);
-    app.set_nonblocking(true)?;
-    wire.set_nonblocking(true)?;
+    local.set_nonblocking(true)?;
     let mut connected = false;
+    loop {
+        let wire = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        wire.connect(dest)?;
+        let started = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let mut retry = Duration::from_millis(250);
+        while started.elapsed() < timeout {
+            let wait = retry.min(timeout.saturating_sub(started.elapsed()));
+            if wait.is_zero() {
+                break;
+            }
+            wire.set_read_timeout(Some(wait))?;
+            let sent = Instant::now();
+            if let Ok(session) = initiate(&wire, &psk) {
+                wire.set_nonblocking(true)?;
+                if let Err(e) = exchange(&local, &wire, session, interval, &mut connected) {
+                    eprintln!("session ended: {e}");
+                }
+                break;
+            }
+            std::thread::sleep(wait.saturating_sub(sent.elapsed()));
+            retry *= 2;
+        }
+    }
+}
+
+fn exchange(
+    app: &UdpSocket,
+    wire: &UdpSocket,
+    mut session: Session,
+    interval: Duration,
+    connected: &mut bool,
+) -> R<()> {
+    let mut last = Instant::now();
+    let mut missed = 0;
     let mut seq = 0u32;
     let mut buf = [0; 65536];
     loop {
         let mut idle = true;
+        if !interval.is_zero()
+            && last.elapsed()
+                >= if missed == 0 {
+                    interval
+                } else {
+                    interval.min(Duration::from_secs(1))
+                }
+        {
+            if missed >= 3 {
+                return Err("unanswered probes".into());
+            }
+            session.probe(wire)?;
+            missed += 1;
+            last = Instant::now();
+        }
         match app.recv_from(&mut buf) {
             Ok((n, peer)) => {
-                if !connected {
+                if !*connected {
                     if !peer.ip().is_loopback() {
                         continue;
                     }
                     app.connect(peer)?;
-                    connected = true;
+                    *connected = true;
                 }
-                session.send(&wire, seq, &buf[..n])?;
+                session.send(wire, seq, &buf[..n])?;
                 seq = seq.wrapping_add(1);
                 idle = false;
             }
@@ -63,10 +122,18 @@ pub fn run(role: &str) -> R<()> {
         }
         match wire.recv(&mut buf) {
             Ok(n) => {
-                if let Ok(Some(data)) = session.open(&buf[..n])
-                    && connected
-                {
-                    app.send(&data)?;
+                if let Ok(data) = session.open(&buf[..n]) {
+                    if session.closed() {
+                        return Ok(());
+                    }
+                    missed = 0;
+                    last = Instant::now();
+                    session.answer(wire, wire.peer_addr()?)?;
+                    if let Some(data) = data
+                        && *connected
+                    {
+                        app.send(&data)?;
+                    }
                 }
                 idle = false;
             }
@@ -88,7 +155,7 @@ struct Peer {
     reply: Vec<u8>,
 }
 
-fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32]) -> R<()> {
+fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32], timeout: Duration) -> R<()> {
     use std::{collections::HashMap, net::SocketAddr, time::Instant};
     let mut peers = HashMap::<SocketAddr, Peer>::new();
     let mut seen = HashMap::<[u8; 32], Instant>::new();
@@ -96,7 +163,7 @@ fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32]) -> R<()> {
     let mut buf = [0; 65536];
     loop {
         let mut idle = true;
-        peers.retain(|_, p| p.last.elapsed() < Duration::from_secs(120));
+        peers.retain(|_, p| p.last.elapsed() < timeout);
         match wire.recv_from(&mut buf) {
             Ok((n, addr)) if addr.ip().is_loopback() => {
                 idle = false;
@@ -138,6 +205,11 @@ fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32]) -> R<()> {
                     && let Ok(data) = peer.session.open(packet)
                 {
                     peer.last = Instant::now();
+                    if peer.session.closed() {
+                        peers.remove(&addr);
+                        continue;
+                    }
+                    peer.session.answer(&wire, addr)?;
                     if let Some(data) = data {
                         let _ = peer.upstream.send(&data);
                     }
@@ -150,6 +222,7 @@ fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32]) -> R<()> {
         for (&addr, peer) in &mut peers {
             if let Ok(n) = peer.upstream.recv(&mut buf) {
                 peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;
+                peer.last = Instant::now();
                 peer.seq = peer.seq.wrapping_add(1);
                 idle = false;
             }

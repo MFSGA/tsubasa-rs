@@ -12,11 +12,11 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
 
 ## Remaining compatibility and release work
 
-- The client serves one local application socket and one server. It makes
-  one handshake attempt. Automatic reconnect, path changes, key updates
+- The client serves one local application socket and one server. It retries
+  handshakes and reconnects. Adaptive path selection, key updates
   and long-running session recovery still need implementation and testing.
 - The server caps active peers at 32, expires them after 120 seconds of
-  inbound inactivity and tracks up to 4096 recent handshake keys.
+  inactivity and tracks up to 4096 recent handshake keys.
   Limits, overload behavior and upstream error handling need load tests.
 - Only ordinary phase-zero, single-path UDP is implemented. Fragment
   reassembly does not reorder complete datagrams. Offline FEC math is

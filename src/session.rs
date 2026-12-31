@@ -125,6 +125,7 @@ fn session(
         rx: Receiver::new(sid, &receive).map_err(|_| "receive session")?,
         tx: Sender::new(sid, &send).map_err(|_| "send session")?,
         fragments: Reassembler::new(64),
+        stats: Stats::default(),
     })
 }
 pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
@@ -189,12 +190,54 @@ pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
     }
     session(psk, shared, transcript, sid, true)
 }
+#[derive(Default)]
+struct Stats {
+    highest: u64,
+    packets: u64,
+    bytes: u64,
+    received: u64,
+    requested: bool,
+    closed: bool,
+    start: Option<std::time::Instant>,
+}
+
 pub struct Session {
     tx: Sender,
     rx: Receiver,
     fragments: Reassembler,
+    stats: Stats,
 }
 impl Session {
+    pub fn closed(&self) -> bool {
+        self.stats.closed
+    }
+    pub fn probe(&mut self, sock: &UdpSocket) -> R<()> {
+        sock.send(&self.tx.seal(&[0x43]).map_err(|_| "probe")?)?;
+        Ok(())
+    }
+    pub fn answer(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
+        let s = &mut self.stats;
+        if !std::mem::take(&mut s.requested) {
+            return Ok(());
+        }
+        let mut value = vec![0];
+        for n in [s.highest, s.packets, s.bytes, s.received] {
+            value.extend(n.to_be_bytes())
+        }
+        let now = s.start.unwrap().elapsed().as_micros() as u64;
+        value.extend((now.saturating_sub(s.received).min(u32::MAX as u64) as u32).to_be_bytes());
+        let bytes = encode(&Packet {
+            frame: Frame::Empty,
+            report_requested: false,
+            fields: vec![crate::Field {
+                tag: 1,
+                value: &value,
+            }],
+        })?;
+        sock.send_to(&self.tx.seal(&bytes).map_err(|_| "report")?, peer)?;
+        Ok(())
+    }
+
     pub fn send(&mut self, sock: &UdpSocket, seq: u32, data: &[u8]) -> R<()> {
         self.send_to(sock, sock.peer_addr()?, seq, data)
     }
@@ -228,6 +271,26 @@ impl Session {
     pub fn open_sequenced(&mut self, wire: &[u8]) -> R<Option<(u32, Vec<u8>)>> {
         let bytes = self.rx.open(wire).map_err(|_| "open")?;
         let packet = decode(&bytes)?;
+        let s = &mut self.stats;
+        let ctr = u64::from_be_bytes(wire[4..12].try_into()?);
+        if ctr >= s.highest {
+            s.highest = ctr;
+            s.received = s
+                .start
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                .as_micros() as u64;
+        }
+        s.packets += 1;
+        s.bytes += wire.len() as u64;
+        s.requested |= packet.report_requested;
+        s.closed |= matches!(
+            packet.frame,
+            Frame::Other {
+                kind: 3,
+                body: [2, _, ..]
+            }
+        );
         match packet.frame {
             Frame::Data { payload, seq } => Ok(Some((seq, payload.to_vec()))),
             Frame::Fragment { seq, .. } => {

@@ -33,3 +33,4 @@ export GOPROXY=${GOPROXY:-https://proxy.golang.org}
 cargo build --release --locked
 TSUBASA_LOCAL_GO_ORACLE="$work/loopback" cargo test --locked --test go_server_loopback -- --ignored --nocapture
 python3 interop/matrix.py
+python3 -B interop/lifecycle.py

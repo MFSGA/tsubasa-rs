@@ -71,3 +71,20 @@ OFFICIAL_GO_CLIENT_CORE_LOOPBACK_ECHO_OK
 This is a controlled one-shot echo test, not the official client executable
 as a fully functional proxy and not a deployable server. It exercises no
 traffic disguise, multipath, third-party forwarding, or network policy changes.
+
+## Session lifecycle
+
+The check script also runs `interop/lifecycle.py`. With a 250 ms client
+keepalive it delays server startup, checks the upstream source port after
+two seconds idle, restarts the server and checks a fresh reply from the
+same client process. Rust servers use a one-second idle limit in this test.
+The test retries application requests during outages. UDP messages sent
+during an outage are not guaranteed delivery.
+
+The Rust client retries a fresh handshake after 250 ms, doubling the wait
+within a five-second attempt window. It keeps the application socket across
+attempts. Unlike Go it does not retain earlier in-flight handshakes.
+It uses a fixed three unanswered probes for silence detection instead of
+the upstream adaptive path estimate. Authenticated session-end notices
+also trigger reconnect. The client accepts `-keepalive 15s` (0 disables
+probing) and the server accepts `-idle 120s`. Both also accept milliseconds.
