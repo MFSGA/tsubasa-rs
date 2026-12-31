@@ -200,7 +200,7 @@ class Traffic:
         return {**percentiles("tcp", samples),
                 "tcp_bytes": size * FLOWS, "tcp_mbps": mbps(size * FLOWS, elapsed)}
 
-    def udp(self, count=COUNT):
+    def udp(self, count=COUNT, warmup=0):
         with ExitStack() as stack:
             sock = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
             sock.bind((HOST, 0))
@@ -213,6 +213,11 @@ class Traffic:
                 header = b"\0\0\0" + socks_address(self.target)
             sock.connect((HOST, port))
             sock.settimeout(3)
+            for i in range(warmup):
+                payload = struct.pack("!I", i) + b"w" * 124
+                sock.send(header + payload)
+                if sock.recv(65536) != header + payload.translate(FLIP):
+                    raise ValueError(f"warm-up UDP response {i}")
             samples = []
             for i in range(SAMPLES):
                 payload = bytes([i]) * 128

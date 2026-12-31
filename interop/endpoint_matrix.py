@@ -118,11 +118,11 @@ def endpoint(kind, role, root, port, target, app, password, options):
 
 
 @contextmanager
-def running(kind, role, work, cmd, port, password, env=None):
+def running(kind, role, work, cmd, port, password, env=None, protocol=None):
     with (work / "run.log").open("w+") as log:
         process = subprocess.Popen(cmd, cwd=work, env=env, stdout=log, stderr=log)
         try:
-            wait_for_port(process, port, "tcp" if role == "client" else "udp")
+            wait_for_port(process, port, protocol or ("tcp" if role == "client" else "udp"))
             if kind == "Mihomo":
                 # hub/executor binds before loading providers, runtime.GC and
                 # tunnel.OnRunning. A bound listener can still drop requests.

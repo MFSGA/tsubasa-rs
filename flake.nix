@@ -13,6 +13,8 @@
       let
         pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
         rust = pkgs.rust-bin.stable.latest.default.override { extensions = [ "rust-src" ]; };
+        muslTarget = pkgs.pkgsStatic.stdenv.hostPlatform.config;
+        muslCC = pkgs.pkgsStatic.stdenv.cc;
         arch = { x86_64-linux = "amd64"; aarch64-linux = "arm64"; }.${system};
         archive = pkgs.fetchurl {
           url = "https://dl.google.com/go/go1.27.5.linux-${arch}.tar.gz";
@@ -33,6 +35,16 @@
         interop = pkgs.mkShell {
           packages = [ rust go pkgs.git (pkgs.python3.withPackages (p: [ p.jsonschema p.pyyaml ])) ];
           GOTOOLCHAIN = "local";
+        };
+        package = pkgs.mkShell {
+          packages = [
+            (pkgs.rust-bin.stable.latest.default.override { targets = [ muslTarget ]; })
+            pkgs.git
+            pkgs.python3
+          ];
+          TSUBASA_TARGET = muslTarget;
+          "CC_${builtins.replaceStrings [ "-" ] [ "_" ] muslTarget}" =
+            "${muslCC}/bin/${muslCC.targetPrefix}cc";
         };
       });
   };

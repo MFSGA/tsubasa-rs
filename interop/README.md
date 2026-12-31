@@ -242,6 +242,24 @@ and local scheduling are part of the measurement.
 nix develop .#interop -c python3 -B interop/measure.py --cc --output target/cc.json
 ```
 
+For longer Linux comparisons, extract the old release into a directory
+containing both commands and [build the new archive](../docs/releases.md#check-a-linux-archive-locally).
+Keep the same Go commands in `target` for both measurements.
+
+```sh
+taskset -c 0-3 python3 -B interop/compare_relays.py target/relay-run target/old-bin \
+  --rust-dir target/x86_64-unknown-linux-musl/release --cc --fec --paths 2 \
+  --client-cpus 4,6 --server-cpus 5,7 --rounds 6 --udp-count 16384
+```
+
+Adjust the CPU lists and target triple for the host. Each sample starts
+fresh processes, checks 16 warm-up replies, measures 128 serial requests
+and checks the specified bulk count at depth 16 against a separate echo
+process. Any missing or incorrect response fails the run. The two builds
+alternate order every round. Omit `--cc --fec --paths 2` to test a
+single path without CC or FEC. Both profiles keep
+authentication enabled and disable client calibration.
+
 ## Wire v2 key phases
 
 `-pq` is a Rust-only policy flag. It requires capability bit 0 and refuses

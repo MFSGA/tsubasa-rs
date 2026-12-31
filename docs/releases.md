@@ -26,6 +26,20 @@ The workflow can create the tag at the tested commit. To use a signed
 tag, create and push it at that exact commit before dispatch. A tag
 pointing elsewhere stops the run. No personal signing key goes to CI.
 
+## Check a Linux archive locally
+
+On x86-64 or ARM64 Linux, the Nix packaging shell includes the pinned
+Rust toolchain, its native musl target and a matching C compiler. Run
+from a clean checkout so the recorded revision describes the build.
+
+```sh
+nix develop .#package -c bash -ec 'python3 -B scripts/package.py "$TSUBASA_TARGET" --build'
+```
+
+The smoke test runs both static commands on this host. The archive and
+checksum are written to `target/dist`. This command has no GitHub side
+effects.
+
 ## Checks and recovery
 
 The release uses a successful push run of the interoperability workflow

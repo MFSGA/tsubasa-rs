@@ -182,6 +182,13 @@ impl Client {
 
 pub(crate) mod heartbeat;
 
+// Share each turn between application traffic and returning wire packets.
+// A single pending credit wait ends the application drain immediately.
+const DRAIN: usize = 16;
+fn share(active: usize) -> usize {
+    (DRAIN / active.max(1)).max(1)
+}
+
 fn exchange(
     app: &UdpSocket,
     wires: &[UdpSocket],
@@ -192,6 +199,7 @@ fn exchange(
 ) -> R<()> {
     let wire = &wires[0];
     let addr = wire.peer_addr()?;
+    let per_path = share(wires.len());
     let mut beat = heartbeat::Beat::new(interval, Instant::now());
     let mut seq = 0u32;
     let mut buf = [0; 65536];
@@ -199,44 +207,55 @@ fn exchange(
         let mut idle = true;
         beat.tick(session, wire)?;
         session.flush(wire, addr)?;
-        // Leave further writes in the socket while one datagram is
-        // waiting for credit. Keep polling feedback and other routes.
-        if session.datagram_stats().pending == 0 {
-            match app.recv_from(&mut buf) {
-                Ok((n, peer)) => {
-                    if !*connected {
+        for _ in 0..per_path {
+            if session.datagram_stats().pending != 0 {
+                break;
+            }
+            let incoming = if *connected {
+                app.recv(&mut buf)
+            } else {
+                match app.recv_from(&mut buf) {
+                    Ok((n, peer)) => {
                         app.connect(peer)?;
                         *connected = true;
+                        Ok(n)
                     }
-                    session.send(wire, seq, &buf[..n])?;
+                    Err(e) => Err(e),
+                }
+            };
+            match incoming {
+                Ok(n) => {
+                    session.send_to(wire, addr, seq, &buf[..n])?;
                     seq = seq.wrapping_add(1);
                     idle = false;
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
         }
         for inbound in wires {
-            match inbound.recv(&mut buf) {
-                Ok(n) => {
-                    if let Ok(data) =
-                        session.receive_packet(crate::auth::Input::Socket(&mut buf[..n]), None)
-                    {
-                        if session.closed() {
-                            return Ok(());
-                        }
-                        beat.heard(Instant::now());
-                        session.answer(wire, addr)?;
-                        if *connected {
-                            for (_, message) in data {
-                                app.send(&message)?;
+            for _ in 0..per_path {
+                match inbound.recv(&mut buf) {
+                    Ok(n) => {
+                        if let Ok(data) =
+                            session.receive_packet(crate::auth::Input::Socket(&mut buf[..n]), None)
+                        {
+                            if session.closed() {
+                                return Ok(());
+                            }
+                            beat.heard(Instant::now());
+                            session.answer(wire, addr)?;
+                            if *connected {
+                                for (_, message) in data {
+                                    app.send(&message)?;
+                                }
                             }
                         }
+                        idle = false;
                     }
-                    idle = false;
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
             }
         }
         if idle {
@@ -299,106 +318,114 @@ impl Server {
         while !stop.load(Ordering::Relaxed) {
             let mut idle = true;
             peers.retain(|_, p| p.last.elapsed() < timeout);
-            match wire.recv_from(&mut buf) {
-                Ok((n, addr)) => {
-                    idle = false;
-                    if n < 4 {
-                        continue;
-                    }
-                    let packet = &buf[..n];
-                    // An authenticated path can arrive from a different IP. The id
-                    // selects the candidate only. receive_from authenticates before learning.
-                    let key = u32::from_be_bytes(packet[..4].try_into()?);
-                    if packet.starts_with(&[0; 4]) && (128..=600).contains(&n) {
-                        if mode != Handshake::Hybrid
-                            && let Some((_, peer)) = peers
-                                .iter()
-                                .find(|(_, p)| p.initial == addr && p.hello == packet)
-                        {
-                            wire.send_to(&peer.reply, addr)?;
+            for _ in 0..DRAIN {
+                match wire.recv_from(&mut buf) {
+                    Ok((n, addr)) => {
+                        idle = false;
+                        if n < 4 {
                             continue;
                         }
-                        let public = packet[4..36].try_into()?;
-                        seen.retain(|_, at| at.elapsed() < Duration::from_secs(241));
-                        let used = seen.contains_key(&public);
-                        if !used && (seen.len() >= 4096 || peers.len() >= 32) {
-                            continue;
-                        }
-                        let result = if mode == Handshake::Hybrid {
-                            hybrid.receive(addr.ip(), packet, psk, used)
-                        } else if used {
-                            continue;
-                        } else {
-                            respond_with_policy(packet, psk, mode == Handshake::Upgrade)
-                                .map(|(reply, s)| (vec![reply], Some(s)))
-                        };
-                        let Ok((replies, new)) = result else { continue };
-                        if let Some(mut session) = new {
-                            if peers.contains_key(&session.id()) {
+                        let packet = &buf[..n];
+                        // An authenticated path can arrive from a different IP. The id
+                        // selects the candidate only. receive_from authenticates before learning.
+                        let key = u32::from_be_bytes(packet[..4].try_into()?);
+                        if packet.starts_with(&[0; 4]) && (128..=600).contains(&n) {
+                            if mode != Handshake::Hybrid
+                                && let Some((_, peer)) = peers
+                                    .iter()
+                                    .find(|(_, p)| p.initial == addr && p.hello == packet)
+                            {
+                                wire.send_to(&peer.reply, addr)?;
                                 continue;
                             }
-                            session.configure_profile(
-                                Sizes {
-                                    low,
-                                    high,
-                                    largest: mtu,
-                                },
-                                calibrate,
-                            )?;
-                            if cc {
-                                session.enable_cc()
+                            let public = packet[4..36].try_into()?;
+                            seen.retain(|_, at| at.elapsed() < Duration::from_secs(241));
+                            let used = seen.contains_key(&public);
+                            if !used && (seen.len() >= 4096 || peers.len() >= 32) {
+                                continue;
                             }
-                            if fec {
-                                session.enable_fec()
-                            }
-                            let upstream = outbound(dest)?;
-                            if cc {
-                                tune_buffers(&upstream);
-                            }
-                            upstream.set_nonblocking(true)?;
+                            let result = if mode == Handshake::Hybrid {
+                                hybrid.receive(addr.ip(), packet, psk, used)
+                            } else if used {
+                                continue;
+                            } else {
+                                respond_with_policy(packet, psk, mode == Handshake::Upgrade)
+                                    .map(|(reply, s)| (vec![reply], Some(s)))
+                            };
+                            let Ok((replies, new)) = result else { continue };
+                            if let Some(mut session) = new {
+                                if peers.contains_key(&session.id()) {
+                                    continue;
+                                }
+                                session.configure_profile(
+                                    Sizes {
+                                        low,
+                                        high,
+                                        largest: mtu,
+                                    },
+                                    calibrate,
+                                )?;
+                                if cc {
+                                    session.enable_cc()
+                                }
+                                if fec {
+                                    session.enable_fec()
+                                }
+                                let upstream = outbound(dest)?;
+                                if cc {
+                                    tune_buffers(&upstream);
+                                }
+                                upstream.set_nonblocking(true)?;
 
-                            seen.insert(public, Instant::now());
-                            peers.insert(
-                                session.id(),
-                                Peer {
-                                    session,
-                                    initial: addr,
-                                    upstream,
-                                    seq: 0,
-                                    last: Instant::now(),
-                                    hello: packet.to_vec(),
-                                    reply: replies[0].clone(),
-                                },
-                            );
-                        }
-                        for reply in replies {
-                            wire.send_to(&reply, addr)?;
-                        }
-                    } else if let Some(peer) = peers.get_mut(&key)
-                        && let Ok(data) = peer
-                            .session
-                            .receive_packet(crate::auth::Input::Socket(&mut buf[..n]), Some(addr))
-                    {
-                        peer.last = Instant::now();
-                        if peer.session.closed() {
-                            peers.remove(&key);
-                            continue;
-                        }
-                        peer.session.answer(&wire, peer.initial)?;
-                        for (_, data) in data {
-                            let _ = peer.upstream.send(&data);
+                                seen.insert(public, Instant::now());
+                                peers.insert(
+                                    session.id(),
+                                    Peer {
+                                        session,
+                                        initial: addr,
+                                        upstream,
+                                        seq: 0,
+                                        last: Instant::now(),
+                                        hello: packet.to_vec(),
+                                        reply: replies[0].clone(),
+                                    },
+                                );
+                            }
+                            for reply in replies {
+                                wire.send_to(&reply, addr)?;
+                            }
+                        } else if let Some(peer) = peers.get_mut(&key)
+                            && let Ok(data) = peer.session.receive_packet(
+                                crate::auth::Input::Socket(&mut buf[..n]),
+                                Some(addr),
+                            )
+                        {
+                            peer.last = Instant::now();
+                            if peer.session.closed() {
+                                peers.remove(&key);
+                                continue;
+                            }
+                            peer.session.answer(&wire, peer.initial)?;
+                            for (_, data) in data {
+                                let _ = peer.upstream.send(&data);
+                            }
                         }
                     }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
             }
+            let limit = share(peers.len());
             for peer in peers.values_mut() {
                 let addr = peer.initial;
                 peer.session.flush(&wire, addr)?;
-                if peer.session.datagram_stats().pending == 0
-                    && let Ok(n) = peer.upstream.recv(&mut buf)
-                {
+                for _ in 0..limit {
+                    if peer.session.datagram_stats().pending != 0 {
+                        break;
+                    }
+                    let Ok(n) = peer.upstream.recv(&mut buf) else {
+                        break;
+                    };
                     peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;
                     peer.last = Instant::now();
                     peer.seq = peer.seq.wrapping_add(1);
