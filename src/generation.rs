@@ -28,6 +28,9 @@ pub(crate) struct Codec {
     ack: Option<[u8; 3]>,
     // Half-token units. Each new source earns half a repair, up to 256.
     spent: usize,
+    adapt: crate::adapt::Adapt,
+    remote_version: Option<u16>,
+    redundancy: usize,
 }
 
 #[derive(Default)]
@@ -35,6 +38,8 @@ struct Group {
     first: Option<Instant>,
     last: Option<Instant>,
     copies: u8,
+    original: u128,
+    sampled: bool,
     sources: BTreeMap<usize, Vec<u8>>,
     shape: Option<(usize, usize)>,
     repairs: BTreeMap<u32, Vec<u8>>,
@@ -98,7 +103,9 @@ impl Codec {
             next_seed: seed,
             answered: 0,
         };
-        let frame = sent.frame()?;
+        let frames = (0..self.redundancy.clamp(1, k))
+            .map(|_| sent.frame())
+            .collect::<R<Vec<_>>>()?;
         self.spent = self.spent.saturating_sub(k);
         if self.sent.len() == WINDOW {
             self.sent.pop_front();
@@ -107,7 +114,7 @@ impl Codec {
         self.pending.clear();
         self.id = self.id.wrapping_add(1);
         self.started = None;
-        Ok(vec![frame])
+        Ok(frames)
     }
 
     pub fn receive(&mut self, kind: u8, body: &[u8]) -> R<Vec<Vec<u8>>> {
@@ -135,6 +142,18 @@ impl Codec {
         let newest = self.newest.get_or_insert(id);
         if (id.wrapping_sub(*newest) as i32) > 0 {
             *newest = id;
+            for (old, g) in &mut self.incoming {
+                if !g.sampled
+                    && id.wrapping_sub(*old) >= 2
+                    && let Some((k, _)) = g.shape
+                {
+                    g.sampled = true;
+                    if self.adapt.sample(k, g.original.count_ones() as usize) {
+                        self.acknowledged = false;
+                        self.declared = None;
+                    }
+                }
+            }
             self.incoming
                 .retain(|(old, _)| id.wrapping_sub(*old) < WINDOW as u32);
         }
@@ -163,6 +182,7 @@ impl Codec {
             {
                 return Err("inconsistent source".into());
             }
+            g.original |= 1u128 << n;
             if g.sources.contains_key(&n) {
                 return Ok(ready);
             }
@@ -247,10 +267,28 @@ impl Codec {
         for field in &packet.fields {
             if field.tag == 0x10 && field.value.len() == 7 {
                 let version = &field.value[..2];
+                let serial = u16::from_be_bytes(version.try_into()?);
+                if self
+                    .remote_version
+                    .is_some_and(|v| (serial.wrapping_sub(v) as i16) < 0)
+                {
+                    continue;
+                }
+                self.remote_version = Some(serial);
+                let r = u16::from_be_bytes(field.value[2..4].try_into()?).clamp(1, 16) as usize;
+                self.redundancy = if field.value[6] & 4 != 0 {
+                    self.redundancy.max(r)
+                } else {
+                    r
+                };
                 self.peer_harq = field.value[6] & 1 != 0;
                 self.ack = Some([0x10, version[0], version[1]]);
             }
-            if field.tag == 2 && field.value.as_chunks::<3>().0.contains(&[0x10, 0, 1]) {
+            if field.tag == 2
+                && field.value.as_chunks::<3>().0.iter().any(|v| {
+                    v[0] == 16 && u16::from_be_bytes([v[1], v[2]]) == self.adapt.version.max(1)
+                })
+            {
                 self.acknowledged = true;
             }
         }
@@ -299,15 +337,20 @@ impl Codec {
         if let Some(ref value) = ack {
             fields.push(crate::Field { tag: 2, value })
         }
+        let mut config = [0u8; 7];
         if !self.acknowledged
             && self
                 .declared
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
             self.declared = Some(Instant::now());
+            config[..2].copy_from_slice(&self.adapt.version.max(1).to_be_bytes());
+            config[2..4].copy_from_slice(&self.adapt.repairs.max(1).to_be_bytes());
+            config[4..6].copy_from_slice(&self.adapt.loss.to_be_bytes());
+            config[6] = 1;
             fields.push(crate::Field {
                 tag: 0x10,
-                value: &[0, 1, 0, 1, 0, 0, 1],
+                value: &config,
             });
         }
         if !fields.is_empty() {

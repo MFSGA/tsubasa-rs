@@ -94,9 +94,9 @@ probing) and the server accepts `-idle 120s`. Both also accept milliseconds.
 
 Append `-fec` to both commands. The full-header Wire v2 codec sends each
 DATA or FRAG immediately and closes a generation at 16 sources or 25 ms.
-It emits one initial repair, with a fresh seed. The receiver retains a
+It starts with one repair and adapts to peer feedback. The receiver retains a
 16-generation window and accepts up to 128 sources and 2048-byte symbols.
-These local limits and the fixed repair policy differ from upstream.
+These local limits differ from upstream.
 
 `interop/loss.py` pumps the handshake through a loopback UDP relay, warms
 up the session, then drops the first packet over 900 bytes in each direction
@@ -129,3 +129,13 @@ and another reply.
 It delivers the first reply and discards the second. A warmup request
 and its reversed response must cross the resulting session. This covers
 the race where an earlier handshake succeeds after the next retry starts.
+
+## Adaptive redundancy
+
+The receiver counts original sources separately from reconstructed ones.
+It samples groups of known size after two newer groups, retaining 64 samples.
+After 64 sources it estimates the one-sided Wilson upper bound (z=1.645)
+and sizes the binomial loss tail to 0.001, requesting 1–16 repairs via
+versioned field 0x10. The sender limits repairs to the source count.
+The sampling window and change threshold are local choices. Upstream's
+wide and resting generation policies remain outside this implementation.

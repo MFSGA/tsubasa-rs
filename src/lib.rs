@@ -340,6 +340,7 @@ pub mod negotiation;
 
 pub mod keys;
 
+mod adapt;
 mod generation;
 pub mod reassembly;
 pub mod session;
