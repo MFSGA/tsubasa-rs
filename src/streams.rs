@@ -104,6 +104,8 @@ pub struct CodingStats {
     pub halved: u64,
     /// Queued in-band datagrams that no longer fit the current path.
     pub oversized_datagrams: u64,
+    /// Additional transmissions of a numbered packet on a second path.
+    pub copies: u64,
 }
 
 /// Defer byte framing until the path and packet header are known. A stream
@@ -659,6 +661,9 @@ impl Connection {
             return Ok(());
         }
         if pn < self.next || self.seen.contains(&pn) {
+            if !rebuilt {
+                self.arrivals.duplicate(id, pn, now);
+            }
             self.feedback
                 .received(now, true, self.clock.budget.is_some());
             return Ok(());
@@ -686,14 +691,15 @@ impl Connection {
         if pn - self.next > RECEIVE_SPAN {
             return Err("packet window".into());
         }
-        let gap = packet.member.is_some_and(|(first, index)| {
-            let expected = self
-                .stripes
-                .get(&first)
-                .and_then(|b| b.members.keys().next_back())
-                .map_or(0, |i| i + 1);
-            index > expected
-        });
+        let gap = !packet.copy
+            && packet.member.is_some_and(|(first, index)| {
+                let expected = self
+                    .stripes
+                    .get(&first)
+                    .and_then(|b| b.members.keys().next_back())
+                    .map_or(0, |i| i + 1);
+                index > expected
+            });
         let immediate = rebuilt || self.arrivals.note(id, pn, now, gap, self.trip());
         self.feedback.received(
             now,
@@ -842,6 +848,9 @@ impl Connection {
     /// Drain until None on input, writes and timer expiry. A retransmission uses
     /// a fresh authenticated tunnel counter and retains its stream packet number.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.poll_reserved(now, 0)
+    }
+    fn poll_reserved(&mut self, now: Instant, room: usize) -> Option<Vec<u8>> {
         if self.closed {
             return None;
         }
@@ -872,11 +881,11 @@ impl Connection {
         {
             None
         } else {
-            self.poll_numbered(now, reserve)
+            self.poll_numbered(now, reserve + room)
         };
         if let Some((mut ack, expanded, due)) = report {
             if let Some(ref packet) = data {
-                if ack.len() + packet.len() <= self.mtu {
+                if ack.len() + packet.len() + room <= self.mtu {
                     ack.extend(packet);
                     data = Some(ack);
                     self.feedback.clear(now, expanded);

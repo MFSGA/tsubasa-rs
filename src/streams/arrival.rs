@@ -111,6 +111,11 @@ impl Arrivals {
         self.all.advance(to);
         lost
     }
+    // The packet already counted towards the connection. Its second
+    // arrival still advances this path's ordering clock.
+    pub fn duplicate(&mut self, id: usize, pn: u64, now: Instant) {
+        self.paths.entry(id).or_default().visit(pn, now);
+    }
     pub fn note(&mut self, id: usize, pn: u64, now: Instant, gap: bool, trip: Duration) -> bool {
         let late = pn < self.settled();
         if !late {

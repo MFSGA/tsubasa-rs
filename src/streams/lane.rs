@@ -147,7 +147,9 @@ impl Lane<'_> {
     }
 }
 
+mod copy;
 mod search;
+pub(crate) use copy::Transmission;
 pub(crate) use search::Action;
 use search::Search;
 
@@ -156,6 +158,7 @@ pub(super) struct Picker {
     main: Option<usize>,
     quick: Option<usize>,
     search: Search,
+    spread: usize,
 }
 fn lane<'a>(clock: &'a Clock, path: &View) -> Lane<'a> {
     Lane {
@@ -352,6 +355,11 @@ impl Connection {
         count: usize,
         now: Instant,
     ) -> [Option<usize>; crate::auth::PATHS] {
+        self.picker.spread = if count == 0 {
+            views.len()
+        } else {
+            count.min(views.len())
+        };
         let queued = self.backlog();
         let m = self.picker.main(views, &self.clock, self.mtu, queued, now);
         self.picker
@@ -418,7 +426,12 @@ impl Connection {
     }
     /// Choose before making a packet so pacing, stripe membership and
     /// tunnel delivery samples all use the same path.
-    pub(crate) fn poll_on(&mut self, views: &[View], now: Instant) -> R<Option<(usize, Vec<u8>)>> {
+    pub(crate) fn poll_on(
+        &mut self,
+        views: &[View],
+        now: Instant,
+        remaining: usize,
+    ) -> R<Option<Transmission>> {
         let demand = self.demand();
         let view = self.picker.first(views, &self.clock, demand, now, true);
         self.clock.lane = view.id;
@@ -426,7 +439,12 @@ impl Connection {
         self.install_budget(view.budget)?;
         self.set_policy(view.policy);
         let before = self.pn;
-        let Some(data) = self.poll_transmit(now) else {
+        let duplicate = remaining > 1
+            && views.len() > 1
+            && view.policy.compact
+            && !self.encoder.owed()
+            && (self.waiting() || self.queued > 0 && self.queued <= 4 * self.mtu);
+        let Some(data) = self.poll_reserved(now, if duplicate { copy::ROOM } else { 0 }) else {
             if self.queued > 0 {
                 for other in views {
                     if self.picker.search.uses(other.id) || self.picker.main == Some(other.id) {
@@ -454,7 +472,17 @@ impl Connection {
                 now,
             );
         }
-        Ok(Some((view.id, data)))
+        let copies = if duplicate && before != self.pn && self.sent.contains_key(&self.pn) {
+            let count = remaining.min(self.picker.spread.max(2)) - 1;
+            self.copies(views, view, &data, count, now)?
+        } else {
+            vec![]
+        };
+        Ok(Some(Transmission {
+            id: view.id,
+            data,
+            copies,
+        }))
     }
 }
 

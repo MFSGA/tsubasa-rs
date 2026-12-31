@@ -19,7 +19,7 @@ const totalBytes = flows * perFlow
 
 func sample(j, n int) byte { return byte((j*7 + n*31 + (n>>8)*19) % 251) }
 
-func duplex(c net.Conn) {
+func duplex(c net.Conn, expected int) {
 	defer c.Close()
 	var buf [16384]byte
 	total := 0
@@ -34,7 +34,7 @@ func duplex(c net.Conn) {
 			check(e)
 		}
 		if err != nil {
-			if err != io.EOF || total != perFlow {
+			if err != io.EOF || total != expected {
 				panic(fmt.Sprint("unexpected stream close ", total, " ", err))
 			}
 			return
@@ -53,7 +53,11 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 				if e != nil {
 					return
 				}
-				go duplex(c)
+				expected := perFlow
+				if bursts && cfg.Paths == 2 {
+					expected = 16 * 1024
+				}
+				go duplex(c, expected)
 			}
 		}()
 		cfg.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -80,10 +84,14 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		check(err)
 		defer st.Close()
 		check(st.SetDeadline(time.Now().Add(40 * time.Second)))
-		const length = 32768
-		var payload, reply [length]byte
+		length := 32768
+		if cfg.Paths == 2 {
+			length = 1024
+		}
+		size := 16 * length
+		payload, reply := make([]byte, length), make([]byte, length)
 		var times []int64
-		for off := 0; off < perFlow; off += length {
+		for off := 0; off < size; off += length {
 			for j := range payload {
 				payload[j] = sample(0, off+j)
 			}
@@ -93,7 +101,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 			if n != length {
 				panic("short write")
 			}
-			if off+length == perFlow {
+			if off+length == size {
 				check(st.(interface{ CloseWrite() error }).CloseWrite())
 			}
 			_, e = io.ReadFull(st, reply[:])
@@ -104,14 +112,14 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 					panic("wrong reply")
 				}
 			}
-			if off+length != perFlow {
+			if off+length != size {
 				time.Sleep(6 * time.Millisecond)
 			}
 		}
 		if n, e := st.Read(reply[:]); n != 0 || e != io.EOF {
 			panic("expected end of stream")
 		}
-		fmt.Print("bursts ", perFlow)
+		fmt.Print("bursts ", size)
 		for _, t := range times {
 			fmt.Print(" ", t)
 		}

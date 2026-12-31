@@ -71,6 +71,7 @@ pub(super) struct Clock {
     pub repeat: Option<Instant>,
     pub probes: u32,
     pub long: bool,
+    pub last_rate: f64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -139,6 +140,7 @@ impl Clock {
             now,
             b.bytes_per_second,
         );
+        self.last_rate = rate;
         let cost = wire + t.spoken.min(wire);
         t.spoken = 0;
         t.pace(cost, rate, now);

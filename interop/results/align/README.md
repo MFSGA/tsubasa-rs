@@ -215,6 +215,14 @@ finding stalls and regressions. They do not characterize a physical link.
   100 of each run, followed by 600/600. [Skewed Streams](unforced/skew-repeat.csv)
   preferred the fast leg in 10/10, 9/10, 10/10 and 10/10 uploads, and
   10/10, 10/10, 10/10 and 9/10 downloads.
+- [Alternate deliveries](copies/summary.csv) matched 512 selections.
+  [Ten more runs per case](copies/quick-repeat.csv) verified 1,280 short
+  replies and all stream ends. Median p50 with no loss was 8.633, 8.572,
+  8.532 and 8.474 ms. Median maximum under loss was 29.513, 32.132,
+  38.586 and 41.872 ms. The Rust server still showed a longer tail here.
+  In [40 more skewed transfers](copies/skew-repeat.csv) the faster path
+  carried 87.7%, 77.1%, 77.2% and 91.2% of large uploads, and 83.6%,
+  78.6%, 87.4% and 75.1% of large downloads.
 
 ## Migration fixture
 
@@ -268,6 +276,12 @@ clock of 10 MB/s each way. The loss case drops the 120th, 121st and
 each request in ms, p50 and the maximum. Summary values are medians of
 three trials, including the median of the three maxima. Learned rates
 are in bytes per second. Application scheduling is part of each timing.
+
+From the copies batch, `python3 interop/bursts.py out.csv 3 quick`
+uses two paths in one session and 16 requests of 1 KiB. It drops the
+4th, 7th and 13th packets of at least 800 bytes per direction in the
+loss case. The four path counters count large packets before loss.
+`rust_copies` comes from the Rust client and is empty for Go clients.
 
 ## Repair computation
 

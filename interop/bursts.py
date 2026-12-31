@@ -16,13 +16,13 @@ COLUMNS = ("client server run case echo_bytes p50_ms max_ms up_packets down_pack
                f"request_{i}_ms" for i in range(1, 17)]
 
 
-def trial(client, server, case, run):
+def trial(client, server, case, run, paired=False):
     if HOST != "127.0.0.1" or case not in ("clean", "loss"):
         raise ValueError("local fixture")
     with ExitStack() as stack:
         def launch(lang, role, addr):
             exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
-            p = subprocess.Popen([exe, role, addr, "bursts"], stdout=subprocess.PIPE, text=True)
+            p = subprocess.Popen([exe, role, addr, "quick" if paired else "bursts"], stdout=subprocess.PIPE, text=True)
             stack.callback(stop, p)
             return p
 
@@ -33,6 +33,10 @@ def trial(client, server, case, run):
         time.sleep(.15)
         c = launch(client, "client", address(sock))
         peers, backs, sid = {}, {}, None
+        ports = {}
+        records = [[0, 0], [0, 0]]
+        drops = (4, 7, 13) if paired else (120, 121, 250)
+        size = 16384 if paired else 524288
         queue = []
         counts, lost, big = [0, 0], [0, 0], [0, 0]
         free = [0., 0.]
@@ -57,7 +61,7 @@ def trial(client, server, case, run):
                 tx, dst = sock, backs[rx]
             else:
                 if src not in peers:
-                    if len(peers) >= 8 or data[:4] != bytes(4):
+                    if len(peers) >= 8 or not paired and data[:4] != bytes(4):
                         raise ValueError(("unexpected data port", len(peers), len(data)))
                     other = stack.enter_context(udp())
                     peers[src], backs[other] = other, src
@@ -65,36 +69,53 @@ def trial(client, server, case, run):
             counts[down] += 1
             # Go can send preflight probes on another session. Check
             # the session of every large packet in the transfer.
-            if data[:4] != bytes(4) and len(data) >= 800:
+            if paired and not down and data[:4] != bytes(4):
+                sid = sid or data[:4]
+                if data[:4] != sid:
+                    raise ValueError("unexpected additional session")
+            if paired and sid and data[:4] == sid:
+                path = data[4] & 127
+                port = dst if down else src
+                if not data[4] & 128 or path >= 2 or ports.setdefault(path, port) != port:
+                    raise RuntimeError(("port changed", client, server, run, down, path, port, ports))
+            if data[:4] != bytes(4) and len(data) >= 800 and (not paired or sid):
                 sid = sid or data[:4]
                 if data[:4] != sid:
                     raise ValueError(("unexpected additional data session", len(data), big))
                 big[down] += 1
-                if case == "loss" and big[down] in (120, 121, 250):
+                if paired:
+                    records[down][path] += 1
+                if case == "loss" and big[down] in drops:
                     lost[down] += 1
                     continue
             free[down] = max(free[down], time.monotonic()) + len(data) / 10_000_000
             heapq.heappush(queue, (free[down] + .004, sum(counts), tx, data, dst))
         line = c.stdout.read().split()
-        if (s.poll() is not None or c.returncode or line[:2] != ["bursts", "524288"]
+        if (s.poll() is not None or c.returncode or line[:2] != ["bursts", str(size)]
                 or not sid or lost != [3 if case == "loss" else 0] * 2):
             raise RuntimeError((client, server, case, counts, lost, line, c.returncode, s.poll()))
         times = [int(v) / 1000 for v in line[2:18]]
         stats = line[18:] if client == "Rust" else [""] * 3
+        extra = []
+        if paired:
+            if len(set(ports.values())) != 2 or min(big) < 16:
+                raise RuntimeError(("missing second path", client, server, ports, big))
+            extra = [*records[0], *records[1], stats.pop() if client == "Rust" else ""]
         if len(times) != 16 or len(stats) != 3 or min(times) <= 0:
             raise ValueError(line)
-        row = [client, server, run, case, 524288, round(median(times), 4), max(times), *counts, *lost,
-               *stats, *times]
+        row = [client, server, run, case, size, round(median(times), 4), max(times), *counts, *lost,
+               *stats, *times, *extra]
         print(*row, flush=True)
         return row
 
 
 if __name__ == "__main__":
+    paired = len(sys.argv) > 3 and sys.argv[3] == "quick"
     with open(sys.argv[1], "w") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow(COLUMNS)
+        w.writerow(COLUMNS + ("up0 up1 down0 down1 rust_copies".split() if paired else []))
         for i in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
             for kind in ("clean", "loss"):
                 for pair in PAIRS:
-                    w.writerow(trial(*pair, kind, i + 1))
+                    w.writerow(trial(*pair, kind, i + 1, paired))
                     f.flush()

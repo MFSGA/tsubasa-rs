@@ -225,6 +225,13 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
+For short reliable writes with multiple usable paths, the sender also
+samples stale alternatives. It can copy the write onto a current alternate
+when the expected time saved by avoiding a retry covers the extra send
+time. The copies use the same packet number and FEC member. The receiver
+delivers once and can report arrivals on both paths. The sender counts
+extra transmissions in `CodingStats::copies`.
+
 The relay and examples request 8 MiB send and receive buffers. System
 limits can reduce the actual sizes. For sockets created by an embedding
 application, opt in with `relay::tune_buffers(&socket)` on each wire

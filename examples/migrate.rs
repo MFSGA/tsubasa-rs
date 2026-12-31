@@ -46,7 +46,7 @@ struct Echo {
     out: VecDeque<Vec<u8>>,
     fin: bool,
 }
-fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>) -> R<bool> {
+fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>, expected: usize) -> R<bool> {
     while let Some(e) = c.poll_event() {
         match e {
             Event::Opened { id, target } if target == "echo.test:7" => {
@@ -57,7 +57,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>) -> R<bool> {
             Event::Data { id, mut bytes } => {
                 let f = flows.get_mut(&id).ok_or("unopened stream")?;
                 f.size += bytes.len();
-                if f.size > SIZE {
+                if f.size > expected {
                     return Err("too much data".into());
                 }
                 for v in &mut bytes {
@@ -67,7 +67,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>) -> R<bool> {
             }
             Event::Finished { id } => {
                 let f = flows.get_mut(&id).ok_or("unexpected fin")?;
-                if f.size != SIZE {
+                if f.size != expected {
                     return Err("early fin".into());
                 }
                 f.fin = true;
@@ -93,7 +93,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>) -> R<bool> {
     Ok(true)
 }
 
-fn server(addr: SocketAddr) -> R<()> {
+fn server(addr: SocketAddr, expected: usize) -> R<()> {
     let s = UdpSocket::bind(addr)?;
     tune_buffers(&s);
     s.set_nonblocking(true)?;
@@ -158,7 +158,7 @@ fn server(addr: SocketAddr) -> R<()> {
         }
         let mut due = None;
         if let Some(a) = &mut active {
-            if !serve(a.connection(), &mut flows)? {
+            if !serve(a.connection(), &mut flows, expected)? {
                 active = None;
                 flows.clear();
                 continue;
@@ -309,12 +309,21 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
 }
 // Sixteen request/reply bursts share the same stream. Continue servicing
 // reports and timers while the application pauses between requests.
-fn bursts(addr: SocketAddr) -> R<()> {
-    const STEP: usize = 32768;
-    let (socket, link) = dial(addr)?;
+fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool) -> R<()> {
+    let size = STEP * 16;
+    let (socket, mut link) = dial(addr)?;
+    let mut sockets = vec![socket];
+    if paired {
+        let extra = UdpSocket::bind("127.0.0.1:0")?;
+        tune_buffers(&extra);
+        extra.connect(addr)?;
+        extra.set_nonblocking(true)?;
+        link.add_path(&extra)?;
+        sockets.push(extra);
+    }
     let mut peer = StreamPeer::new(addr, link, 0x7a165782)?;
     let id = peer.connection().open("echo.test:7")?;
-    let bytes: Vec<_> = (0..SIZE).map(|i| byte(0, i)).collect();
+    let bytes: Vec<_> = (0..size).map(|i| byte(0, i)).collect();
     let start = Instant::now();
     let mut next = start;
     let mut issued = None;
@@ -322,15 +331,17 @@ fn bursts(addr: SocketAddr) -> R<()> {
     let mut got = 0;
     let mut buf = [0; 4096];
     while start.elapsed() < Duration::from_secs(40) {
-        for _ in 0..32 {
-            match socket.recv(&mut buf) {
-                Ok(n) => {
-                    if n >= 4 && buf[..4] == peer.session().id().to_be_bytes() {
-                        peer.receive(&buf[..n], addr, Instant::now())?;
+        for socket in &sockets {
+            for _ in 0..32 {
+                match socket.recv(&mut buf) {
+                    Ok(n) => {
+                        if n >= 4 && buf[..4] == peer.session().id().to_be_bytes() {
+                            peer.receive(&buf[..n], addr, Instant::now())?;
+                        }
                     }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e.into()),
             }
         }
         let connection = peer.connection();
@@ -341,7 +352,7 @@ fn bursts(addr: SocketAddr) -> R<()> {
                     bytes: part,
                 } if stream == id => {
                     let end = got + part.len();
-                    if end > SIZE
+                    if end > size
                         || end > (times.len() + 1) * STEP
                         || !part.iter().zip(&bytes[got..end]).all(|(&x, &y)| x == !y)
                     {
@@ -357,34 +368,38 @@ fn bursts(addr: SocketAddr) -> R<()> {
                         next = now + Duration::from_millis(6);
                     }
                 }
-                Event::Finished { id: stream } if stream == id && got == SIZE => {
+                Event::Finished { id: stream } if stream == id && got == size => {
                     let state = connection.burst_estimate(0).unwrap();
-                    print!("bursts {SIZE}");
+                    print!("bursts {size}");
                     for us in times {
                         print!(" {us}");
                     }
-                    println!(" {} {:.3} {}", state.samples, state.rate, state.held);
+                    print!(" {} {:.3} {}", state.samples, state.rate, state.held);
+                    if paired {
+                        print!(" {}", connection.coding_stats().copies);
+                    }
+                    println!();
                     return Ok(());
                 }
                 _ => return Err("unexpected burst event".into()),
             }
         }
-        if got < SIZE && issued.is_none() && Instant::now() >= next {
+        if got < size && issued.is_none() && Instant::now() >= next {
             issued = Some(Instant::now());
             if connection.write(id, &bytes[got..got + STEP])? != STEP {
                 return Err("short burst write".into());
             }
-            if got + STEP == SIZE {
+            if got + STEP == size {
                 connection.finish(id)?;
             }
         }
-        if peer.flush(&socket, addr)? == 0 {
+        if peer.flush(&sockets[0], addr)? == 0 {
             let timer = peer
                 .next_send()
                 .into_iter()
-                .chain((got < SIZE && issued.is_none()).then_some(next))
+                .chain((got < size && issued.is_none()).then_some(next))
                 .min();
-            idle(std::iter::once(&socket), timer)?;
+            idle(sockets.iter(), timer)?;
         }
     }
     Err("burst deadline".into())
@@ -399,10 +414,18 @@ fn main() -> R<()> {
     }
     match mode.as_str() {
         "client" => match args.next().as_deref() {
-            Some("bursts") => bursts(addr),
+            Some("bursts") => bursts::<32768>(addr, false),
+            Some("quick") => bursts::<1024>(addr, true),
             mode => client(addr, mode == Some("lanes")),
         },
-        "server" => server(addr),
+        "server" => server(
+            addr,
+            if args.next().as_deref() == Some("quick") {
+                16 * 1024
+            } else {
+                SIZE
+            },
+        ),
         _ => Err("role".into()),
     }
 }

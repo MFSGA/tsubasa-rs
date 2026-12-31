@@ -237,11 +237,21 @@ pub(super) enum Held {
 pub(super) struct Packet<'a> {
     pub ack: Option<Tally>,
     pub gone: bool,
+    pub copy: bool,
     pub pn: u64,
     pub watermark: u64,
     pub member: Option<(u64, usize)>,
     pub items: Vec<Item<'a>>,
     pub own: &'a [u8],
+}
+
+pub(super) fn parts(p: &[u8]) -> R<(&[u8], &[u8])> {
+    let mut r = Reader(p);
+    if p.first() != Some(&0) {
+        return Ok((&[], p));
+    }
+    r.byte()?;
+    Ok((r.sized()?, r.0))
 }
 
 pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
@@ -251,6 +261,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
     let mut r = Reader(p);
     let mut ack = None;
     let mut gone = false;
+    let mut copy = false;
     if p[0] == 0 {
         r.byte()?;
         let mut a = Reader(r.sized()?);
@@ -316,7 +327,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
                         *slot = (*slot).max(below);
                     }
                 }
-                21 => {}
+                21 => copy = true,
                 _ => return Err("unknown stream report".into()),
             }
         }
@@ -324,6 +335,7 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
     let mut parsed = Packet {
         ack,
         gone,
+        copy,
         pn: 0,
         watermark: 0,
         member: None,

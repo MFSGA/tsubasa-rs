@@ -130,11 +130,15 @@ impl Session {
             }
         }
         while count < 64 {
-            let Some((id, data)) = conn.poll_on(&views, Instant::now())? else {
+            let Some(tx) = conn.poll_on(&views, Instant::now(), 64 - count)? else {
                 break;
             };
-            self.send_stream_on(id, sock, peer, conn.token(), &data)?;
+            self.send_stream_on(tx.id, sock, peer, conn.token(), &tx.data, false)?;
             count += 1;
+            for (id, data) in tx.copies {
+                self.send_stream_on(id, sock, peer, conn.token(), &data, true)?;
+                count += 1;
+            }
         }
         Ok(count)
     }
@@ -202,7 +206,7 @@ impl Session {
         data: &[u8],
     ) -> R<()> {
         let id = self.routes.steady();
-        self.send_stream_on(id, sock, peer, token, data)
+        self.send_stream_on(id, sock, peer, token, data, false)
     }
     fn send_stream_on(
         &mut self,
@@ -211,6 +215,7 @@ impl Session {
         peer: SocketAddr,
         token: u32,
         data: &[u8],
+        copy: bool,
     ) -> R<()> {
         let mut shape = self.shape();
         let short = self.short_stream(token);
@@ -238,7 +243,8 @@ impl Session {
         frame.resize(shape.padded(frame.len()), 0);
         // The upstream stream sender paces from tunnel reports. Include
         // the delivery sample in the same datagram as the stream TALLY.
-        if data[0] == 0
+        if !copy
+            && data[0] == 0
             && let Some((reported, _)) = self
                 .routes
                 .entries
@@ -260,7 +266,13 @@ impl Session {
                 self.answer(sock, peer)?;
             }
         }
-        self.write_on(id, sock, peer, frame, crate::streams::carries(data))?;
+        self.write_on(
+            id,
+            sock,
+            peer,
+            frame,
+            !copy && crate::streams::carries(data),
+        )?;
         remember(&mut self.streams.sent, token);
         Ok(())
     }
