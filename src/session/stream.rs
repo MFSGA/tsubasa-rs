@@ -101,6 +101,7 @@ impl Session {
         let path = &self.routes.entries[id].path;
         crate::streams::policy::Policy {
             loss: path.stream_loss,
+            reverse: (0, 0),
             spell_loss: path.rates.spells(),
             bdp: path.pacer.as_ref().map_or(0, |p| p.bdp()),
             mss,

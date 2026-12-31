@@ -233,8 +233,34 @@ impl Block {
     }
 }
 
+// Delivery samples can change while a stripe waits for a report.
+// Always price a repair against the lane that carried its sources.
+// Reverse traffic is evidence only until this lane has an observation.
+#[derive(Default)]
+pub(super) struct Estimates {
+    pub reverse: (u64, u64),
+    lanes: Vec<Option<Policy>>,
+}
+impl Estimates {
+    pub fn update(&mut self, lane: usize, policy: Policy) {
+        if lane >= self.lanes.len() {
+            self.lanes.resize(lane + 1, None);
+        }
+        self.lanes[lane] = Some(policy);
+    }
+    fn apply(&self, b: &mut Block) {
+        b.policy.reverse = self.reverse;
+        if let Some(Some(latest)) = self.lanes.get(b.lane) {
+            b.policy.loss = latest.loss;
+            b.policy.background = latest.background;
+            b.policy.spell_loss = latest.spell_loss;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Encoder {
+    pub estimates: Estimates,
     schedule: brief::Schedule,
     // Reliable replies have an early FEC deadline and no abandonment timer.
     interactive: Option<(u64, Instant, Instant)>,
@@ -307,6 +333,7 @@ impl Encoder {
     fn close_interactive(&mut self, mtu: usize, ahead: bool) {
         if let Some((first, _, _)) = self.interactive.take() {
             let b = self.blocks.get_mut(&first).unwrap();
+            self.estimates.apply(b);
             b.close(b.policy, mtu, true, ahead);
             self.stats.groups += 1;
             self.stats.interactive_groups += 1;
@@ -319,6 +346,7 @@ impl Encoder {
     fn close(&mut self, lane: usize, mtu: usize, tail: bool, ahead: bool) {
         if let Some(first) = self.open[lane].take() {
             let b = self.blocks.get_mut(&first).unwrap();
+            self.estimates.apply(b);
             b.close(b.policy, mtu, tail, ahead);
             self.stats.groups += 1;
             self.stats.largest_group = self.stats.largest_group.max(b.members.len());
@@ -340,6 +368,7 @@ impl Encoder {
             self.close(lane, mtu, false, false);
         }
         if let Some(b) = self.blocks.values_mut().next() {
+            self.estimates.apply(b);
             let critical = b.critical();
             b.due = b.due.max(b.policy.probes(b.cut, critical));
         }
@@ -441,6 +470,48 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_samples_replace_the_reverse_estimate_only_on_their_lane() {
+        let mut e = Encoder::default();
+        e.policy.compact = true;
+        e.policy.passed = 1426;
+        e.estimates.reverse = (10, 64);
+        let now = Instant::now();
+        for n in 1..=3 {
+            e.lane = n - 1;
+            e.member(
+                n as u64,
+                &mut vec![0; 1200],
+                now,
+                1426,
+                false,
+                Packing::default(),
+            );
+        }
+        let mut perfect = e.policy;
+        perfect.loss.sample(1, 0);
+        e.estimates.update(0, perfect);
+        let mut lossy = e.policy;
+        lossy.loss.sample(6, 1);
+        e.estimates.update(2, lossy);
+        for lane in 0..3 {
+            e.close(lane, 1426, true, true);
+        }
+        assert_eq!(e.blocks[&1].due, 0);
+        // No local samples. Reverse loss sizes parity but cannot justify
+        // full-length symbols or alter the sender's own loss history.
+        assert!(e.blocks[&2].due > 0);
+        assert_eq!(e.blocks[&2].cut, 2);
+        assert_eq!(e.blocks[&2].policy.loss.share, 0.);
+        assert!(e.blocks[&3].due > 0);
+        assert_eq!(e.blocks[&3].cut, 1);
+        e.estimates.update(1, perfect);
+        e.blocks.remove(&1);
+        e.blocks.get_mut(&2).unwrap().due = 0;
+        e.probe(1426);
+        assert_eq!(e.blocks[&2].due, 4);
+    }
 
     #[test]
     fn full_repair_reserves_the_actual_watermark_varint() {

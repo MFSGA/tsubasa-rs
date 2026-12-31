@@ -37,7 +37,7 @@ impl Block {
             return;
         }
         if self.due == 0 && flying >= work.need {
-            let p = self.policy.loss.estimate(false, false);
+            let p = self.policy.sizing().estimate(false, false);
             let sure = if work.critical { 0.999 } else { 0.97 };
             if crate::chance::at_least(flying, work.need, 1. - p) >= 1. - sure {
                 return;
@@ -126,6 +126,7 @@ impl Encoder {
                 self.stats.largest_group = self.stats.largest_group.max(k);
             }
             b.repairs.retain(|&(pn, lane)| pn >= limit(lane));
+            self.estimates.apply(b);
             b.replace_missing(missing, self.again, false);
             true
         });

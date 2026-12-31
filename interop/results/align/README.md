@@ -577,6 +577,15 @@ finding stalls and regressions. They do not characterize a physical link.
   37.086 / 36.188 / 34.299 / 31.247 with random loss, and
   48.841 / 44.915 / 41.315 / 42.587 under FIFO overflow.
   All [24 interactive transfers](timing/rpc.csv) passed.
+- [Initial repair budget](basis/summary.csv) matched 4,096 combinations
+  with and without forward measurements. Including reverse history for
+  unmeasured paths fixed 810 estimates, 764 repair grants and 624 probe
+  counts. Across [20 transfers with gaps](basis/gaps.csv), 4,146 packets
+  were discarded and 2,047 deliberately delayed. Median goodput was
+  238.950 / 251.950 / 299.687 / 336.422 Mbit/s. In [36 handover runs](basis/series.csv),
+  all 288 MiB survived 180 session changes and 8,638 opening drops.
+  No Rust server reported a stream queue drop. Median goodput for
+  shrinking paths was 68.684 / 114.120 / 75.342 / 123.801 Mbit/s.
 
 ## Migration fixture
 

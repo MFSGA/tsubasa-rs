@@ -203,6 +203,13 @@ a reasonable chance of covering the gap. Once enough symbols arrive,
 the sender waits for outstanding sources and repairs before sending one
 extra equation. `CodingStats::gap_groups` counts early closures.
 
+Until a path reports its own loss, repair sizing uses settled incoming
+packet gaps from this connection. The first forward sample, including
+one with zero loss, supersedes that estimate. A group that is still
+waiting for feedback uses the latest loss estimate of its source path
+even if the repair goes out on another one. A reverse estimate alone
+cannot activate whole-packet repairs.
+
 A pacing delay keeps the current FEC group open. A full congestion
 window starts a separate timer for the affected path, normally 2 ms.
 If the application runs out of work, the sender protects all unconfirmed

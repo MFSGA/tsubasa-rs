@@ -353,6 +353,7 @@ impl Connection {
         self.delivery(v, now, self.clock.long);
     }
     pub(crate) fn delivery(&mut self, v: &View, now: Instant, long: bool) {
+        self.encoder.estimates.update(v.id, v.policy);
         self.clock.long = long;
         let t = &mut self.clock.ticks[v.id];
         let quiet = self.queued == 0

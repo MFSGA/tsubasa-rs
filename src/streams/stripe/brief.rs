@@ -155,8 +155,7 @@ impl Encoder {
             self.briefs -= 1;
             return;
         }
-        let d = b.brief.as_ref().unwrap();
-        b.tail = !d.crowded;
+        b.tail = !b.brief.as_ref().unwrap().crowded;
         b.cut = if ahead && b.longest + HEADER <= mtu * 7 / 8 {
             1
         } else {
@@ -171,15 +170,16 @@ impl Encoder {
             if self.lane == b.lane {
                 b.policy = self.policy;
             }
+            self.estimates.apply(b);
             b.due = b.policy.brief_budget(
                 &Demand {
                     k,
                     cut: b.cut,
                     flying: k - passed,
                     need: passed.saturating_sub(b.received) * b.cut,
-                    tail: !d.crowded,
+                    tail: b.tail,
                     small: b.size <= 512,
-                    critical: !d.crowded,
+                    critical: b.tail,
                 },
                 self.again,
             );

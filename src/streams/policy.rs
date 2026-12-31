@@ -22,16 +22,18 @@ impl Loss {
     pub(super) fn sampled(&self) -> bool {
         self.seen >= 64
     }
-    pub fn feedback_loss(self, (missing, passed): (u64, u64)) -> f64 {
+    pub fn feedback_loss(self, history: (u64, u64)) -> f64 {
+        self.or_reverse(history).estimate(true, false)
+    }
+    fn or_reverse(self, (missing, passed): (u64, u64)) -> Self {
         if self.seen == 0 && passed > 0 {
             Self {
                 share: missing as f64 / passed as f64,
                 seen: passed.min(512) as usize,
                 ..Default::default()
             }
-            .estimate(true, false)
         } else {
-            self.estimate(true, false)
+            self
         }
     }
     pub fn remember(&mut self, p: f64) {
@@ -108,6 +110,7 @@ impl Loss {
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Policy {
     pub loss: Loss,
+    pub reverse: (u64, u64),
     pub spell_loss: f64,
     pub bdp: usize,
     pub mss: usize,
@@ -120,6 +123,9 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    pub(super) fn sizing(&self) -> Loss {
+        self.loss.or_reverse(self.reverse)
+    }
     pub fn group(&self) -> usize {
         (self.bdp / self.mss.max(1)).clamp(64, 256)
     }
@@ -130,7 +136,7 @@ impl Policy {
             && (self.drops == 0 || mtu < self.drops)
     }
     pub(super) fn probes(&self, cut: usize, critical: bool) -> usize {
-        let p = self.loss.estimate(true, critical);
+        let p = self.sizing().estimate(true, critical);
         let confidence = if critical { 0.999 } else { 0.97 };
         (cut * 2..16)
             .find(|&n| at_least(n, cut, 1. - p) >= confidence)
@@ -150,7 +156,7 @@ impl Policy {
             // The sender still has bulk work. Use the lower confidence
             // threshold with the tail's conservative loss estimate.
             let p = self
-                .loss
+                .sizing()
                 .estimate(true, false)
                 .min(self.background.unwrap_or(1.));
             return Self::symbols(job, None, credit, 0.5, p);
@@ -165,7 +171,7 @@ impl Policy {
         } else {
             0.5
         };
-        let mut p = self.loss.estimate(job.tail || job.small, job.critical);
+        let mut p = self.sizing().estimate(job.tail || job.small, job.critical);
         if job.critical {
             p = p.max(self.burst_loss.unwrap_or_default()).min(0.8);
         }
@@ -293,6 +299,39 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn initial_trace() {
+        for i in 0..4096usize {
+            let passed = [0usize, 5, 23, 74, 239, 512, 689, 4011][i / 16 % 8];
+            let missing = passed * (3 + i * 47 % 375) / 1000;
+            let mut policy = Policy {
+                reverse: (missing as u64, passed as u64),
+                ..Default::default()
+            };
+            match i / 128 % 4 {
+                1 => policy.loss.sample(1, 0),
+                2 => policy.loss.sample(23, 2),
+                3 => policy.loss.remember(0.04),
+                _ => {}
+            }
+            let k = [1, 4, 8, 16, 36, 64, 128, 237][i / 512];
+            let cut = 1 + i / 4 % 2;
+            let class = i % 4;
+            let due = policy.budget(&Demand {
+                k,
+                cut,
+                small: class == 2,
+                tail: matches!(class, 1 | 2),
+                critical: class == 2,
+                need: if class == 3 { cut } else { 0 },
+                flying: if class == 3 { 0 } else { k },
+            });
+            let p = policy.sizing().estimate(true, i & 8 != 0);
+            let count = policy.probes(cut, i & 8 != 0);
+            println!("basis {i} {p:.9} {due} {count} {:.9}", policy.loss.share);
         }
     }
 }

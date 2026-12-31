@@ -114,11 +114,13 @@ impl Encoder {
         let past = self.far.1.max(self.ways[lane]);
         if held {
             if let Some(b) = open.and_then(|n| self.blocks.get_mut(&n)) {
+                self.estimates.apply(b);
                 b.protect(past, true, false);
             }
         } else {
             self.certify = true;
             for b in self.blocks.values_mut().filter(|b| b.lane == lane) {
+                self.estimates.apply(b);
                 b.protect(past, false, false);
             }
         }
@@ -130,6 +132,7 @@ impl Encoder {
             return;
         }
         for b in self.blocks.values_mut().filter(|b| b.tail) {
+            self.estimates.apply(b);
             b.protect(self.far.1.max(self.ways[b.lane]), false, true);
         }
     }

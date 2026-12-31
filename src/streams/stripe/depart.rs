@@ -56,6 +56,7 @@ impl Encoder {
                 let passed = b.members.partition_point(|(pn, _)| *pn < limit(b.lane));
                 let missing = passed.saturating_sub(b.received);
                 let before = b.due;
+                self.estimates.apply(b);
                 b.replace_missing(missing, self.again, true);
                 self.stats.rerouted_repairs += b.due.saturating_sub(before) as u64;
             }

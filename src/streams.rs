@@ -298,6 +298,7 @@ impl Connection {
     }
     pub(crate) fn moved(&mut self, now: Instant) {
         self.active_bdp = 0;
+        self.encoder.estimates = Default::default();
         self.moved = true;
         self.requested_delay = 0;
         self.requested_every = 0;
@@ -708,6 +709,7 @@ impl Connection {
                 if high > self.pn || next > self.pn + 1 {
                     return Err("ack beyond sent packets".into());
                 }
+                self.encoder.estimates.reverse = self.arrivals.history();
                 if self.encoder.reported(tally, &mut self.sent, self.mtu) {
                     self.marks.heard(high);
                     self.marks.settled(now, self.encoder.active());
@@ -962,6 +964,7 @@ impl Connection {
             self.feedback
                 .received(now, true, self.clock.budget.is_some());
         }
+        self.encoder.estimates.reverse = self.arrivals.history();
         let trips = self.clock.trips(now);
         if trips > 0 {
             let worth = self.worth();
