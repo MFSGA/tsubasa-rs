@@ -2,6 +2,21 @@ name: Interoperability
 on:
   push:
     branches: [master]
+    paths:
+      - 'src/**'
+      - '!src/bin/**'
+      - 'examples/**'
+      - 'tests/**'
+      - 'schemas/**'
+      - 'interop/*.py'
+      - 'interop/*.go'
+      - 'interop/*.sh'
+      - 'interop/*.rev'
+      - '.github/workflows/interop.yml'
+      - 'rust-toolchain.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'flake.*'
   pull_request:
   workflow_dispatch:
 

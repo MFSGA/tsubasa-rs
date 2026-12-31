@@ -14,6 +14,33 @@ pub fn run(role: &str) -> R<()> {
     let client = role == "client";
     let args: Vec<_> = env::args().skip(1).collect();
     let option = if client { "-server" } else { "-upstream" };
+    if let [arg] = args.as_slice() {
+        match arg.as_str() {
+            "-V" | "--version" => {
+                println!("tsubasa-{role} {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "-h" | "--help" => {
+                let options = if client {
+                    "[-paths 1..16] [-keepalive 15s] [-calibrate=true|false]"
+                } else {
+                    "[-idle 120s]"
+                };
+                println!(
+                    "tsubasa-{role} {} — fixed-target UDP relay\n\
+                     Usage: tsubasa-{role} -listen IP:PORT {option} IP:PORT [options]\n\
+                     Set TSUBASA_PASSWORD on both ends. Use numeric addresses.\n\
+                     Options: [-hybrid|-pq] [-cc] [-fec] [-mtu 508..2048] [-window auto|LO-HI] {options}\n\
+                     Example: tsubasa-{role} -listen 127.0.0.1:{} {option} 127.0.0.1:{} -hybrid -cc -fec",
+                    env!("CARGO_PKG_VERSION"),
+                    if client { 15301 } else { 15300 },
+                    if client { 15300 } else { 9000 },
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if args.len() < 4 || args[0] != "-listen" || args[2] != option {
         return Err(format!("expected -listen IP:PORT {option} IP:PORT").into());
     }

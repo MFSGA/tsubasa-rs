@@ -21,6 +21,18 @@ adaptive FEC, link sizing and multipath scheduling. The reference is
 This is experimental software. See [coverage and limits](PRODUCTION-READINESS.md)
 before using it. TUN is outside the project's scope.
 
+## Download the UDP relay
+
+Find the latest preview on [GitHub Releases](https://github.com/MFSGA/tsubasa-rs/releases).
+Each archive includes both commands, [setup instructions](docs/QUICKSTART.md),
+the source revision and license notices. Verify it against `SHA256SUMS`
+on the release page. The standalone commands forward UDP to one fixed
+destination. Use the library for multiplexed TCP and UDP Streams.
+
+The [manual build workflow](.github/workflows/binaries.yml) runs a
+seven-size UDP exchange on each target before uploading the archive.
+It has read-only repository access. Publishing a release is a separate step.
+
 ## Try the UDP relay
 
 Build with `cargo build --release --locked`. Set the same nonempty
@@ -63,7 +75,7 @@ nix develop .#interop -c ./interop/batch.sh first-run core
 ```
 
 CI compares the [reference pin](interop/upstream.rev) with the upstream
-branch on pushes, pull requests and manual runs. For a new revision,
+branch on protocol changes, pull requests and manual runs. For a new revision,
 review its changes, update the pin and run the
 [comparison suite](interop/README.md) before adopting it. The check
 does not modify branches.
