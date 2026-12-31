@@ -467,6 +467,7 @@ impl Session {
             return Err(e.into());
         }
         self.routes.traffic = self.routes.traffic.saturating_add(size as u64);
+        self.outgoing.wire = self.outgoing.wire.saturating_add(size as u64);
         if self.caps & calibration::PROBED != 0 {
             r.reach.note(ctr, size, &frame);
         }

@@ -56,8 +56,6 @@ pub(crate) struct Pacer {
     offered: bool,
     confirmed: u64,
     held: Option<Instant>,
-    next: Option<Instant>,
-    queue: VecDeque<(Instant, u32, Vec<u8>)>,
 }
 impl Pacer {
     pub fn resize(&mut self, limit: u16) {
@@ -248,7 +246,6 @@ impl Pacer {
                 self.limited_until.is_some()
             } else {
                 !srtt.is_zero()
-                    && self.queue.is_empty()
                     && self.held.is_none_or(|t| now.duration_since(t) >= srtt)
                     && self.sent - self.confirmed < self.model.window()
             };
@@ -381,49 +378,14 @@ impl Pacer {
         );
         self.baseline = ack;
     }
-    pub fn enqueue(&mut self, seq: u32, data: &[u8], srtt: Duration, now: Instant) -> bool {
-        let rate = self.model.rate(srtt);
-        let cost = Duration::from_secs_f64(data.len() as f64 / rate);
-        let credit =
-            Duration::from_secs_f64((0.002 * rate).min(65536.).max(data.len() as f64) / rate);
-        let start = self
-            .next
-            .unwrap_or(now)
-            .max(now.checked_sub(credit).unwrap_or(now));
-        let due = start + cost;
-        if due > now {
-            self.held(now);
-        }
-        if self.queue.len() < 256 && due.saturating_duration_since(now) <= Duration::from_millis(50)
-        {
-            self.next = Some(due);
-            self.queue.push_back((due, seq, data.to_vec()));
-        }
-        due > now
-    }
-    pub fn pending(&self) -> Option<Instant> {
-        self.queue.front().map(|entry| entry.0)
-    }
-    pub fn ready(&mut self, now: Instant) -> Option<(u32, Vec<u8>)> {
-        if self.queue.front()?.0 > now {
-            return None;
-        }
-        let (_, seq, data) = self.queue.pop_front()?;
-        Some((seq, data))
+    pub fn udp_rate(&self, srtt: Duration) -> Option<f64> {
+        (!self.model.min_rtt().is_zero()).then(|| self.model.rate(srtt))
     }
 }
+
 #[test]
-fn paced_burst_and_rate_growth() {
-    let now = Instant::now();
-    let mut p = Pacer::default();
-    let rtt = Duration::from_millis(100);
-    for i in 0..120 {
-        p.enqueue(i, &[0; 1400], rtt, now);
-    }
-    assert!(p.queue.len() < 120);
-    assert!(p.ready(now).is_none());
-    assert_eq!(p.ready(now + Duration::from_millis(2)).unwrap().0, 0);
-    assert!(p.held.is_some());
+fn ordinary_udp_has_no_rate_until_the_first_measurement() {
+    assert_eq!(Pacer::default().udp_rate(Duration::from_millis(20)), None);
 }
 
 #[test]

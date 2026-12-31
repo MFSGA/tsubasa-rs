@@ -267,6 +267,15 @@ finding stalls and regressions. They do not characterize a physical link.
   delivered the last 100 and the next 600 after restoration. Under
   [forced session cutover](supply/pressure.csv) throughput medians
   were 90.484, 210.397, 89.925 and 222.241 Mbit/s.
+- [Shared UDP pacing budget](bucket/summary.csv) matched 1,024 Go
+  delay, debit and discard decisions. [Before pacing changes](bucket/before.csv)
+  overload delivered 4,097, 1,848, 4,495 and 1,859 out of 4,500. Both
+  Rust client pairs recovered 852/1,200 in the following phase.
+  [Charging the full write](bucket/load.csv) delivered 4,500, 4,500,
+  4,500 and 4,486. Recovery phases all reached 1,200/1,200. Cost was
+  high. The two Rust clients attempted 19,675,593 and 19,778,385 bytes
+  upstream during overload. Recovery P95 medians were 12.590, 316.756,
+  13.741 and 155.484 ms.
 
 ## Migration fixture
 
@@ -385,3 +394,20 @@ control feedback and migration is outside these measurements.
 Use `./interop/compare-recovery.sh --no-default-features` for the portable
 Rust path. x86-64 timings here use an AMD Ryzen 7 5800. AArch64 validation
 under QEMU covers correctness only.
+
+## Ordinary UDP under load
+
+Run `python3 -B interop/load.py out.csv 3` after building both relays.
+One hybrid session with CC and FEC sends unique 1,200-byte messages
+through a relay with 4 ms propagation, 1,600,000 bytes/s service and
+32 KiB queuing capacity per direction. After 50 warm-up messages at
+100/s, each run offers 400 at 700/s, 1,500 at 1,500/s and another 400
+at 700/s. Allow 350 ms to collect the tail of each phase, 1.5 s after
+overload. The application makes no retries. Replies invert byte order.
+The relay counts attempted tunnel bytes including repairs and controls,
+and packets dropped at its queue. Kernel drops and pacing drops do not
+show up in those queue counters. `echo_mbps` uses the longer of the
+offered interval and the time to the last observed reply. Latencies
+cover only replies within the collection interval. Missed messages
+count against delivery, including late responses outside that interval.
+Overload results are sensitive to host scheduling.

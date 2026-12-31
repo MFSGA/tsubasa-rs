@@ -1,6 +1,8 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod brief;
+mod datagrams;
 mod every;
+pub use datagrams::DatagramStats;
 mod migration;
 mod stream;
 pub use migration::StreamPeer;
@@ -163,6 +165,7 @@ fn session(
     rx.short = tx.short;
     Ok(Session {
         initiator: client,
+        outgoing: Default::default(),
         migration: Default::default(),
         caps,
         brief: Default::default(),
@@ -360,6 +363,7 @@ struct Stats {
 
 pub struct Session {
     initiator: bool,
+    outgoing: datagrams::Outgoing,
     migration: migration::Notice,
     caps: u64,
     started: Instant,
@@ -399,10 +403,9 @@ impl Session {
         self.send_on(id, sock, peer, frame)
     }
     pub fn next_send(&self) -> Option<Instant> {
-        self.routes
-            .entries
-            .iter()
-            .filter_map(|r| r.path.pacer.as_ref()?.pending())
+        self.outgoing
+            .deadline()
+            .into_iter()
             .chain(self.reports.deadline())
             .chain(self.migration.deadline())
             .chain(self.link.deadline())
@@ -411,6 +414,7 @@ impl Session {
             .min()
     }
     pub fn enable_cc(&mut self) {
+        self.outgoing.begin(Instant::now());
         // A Streams connection also solicits counters alongside its TALLY.
         self.reports
             .arm(true, !self.streams_available(), Instant::now());
@@ -438,16 +442,7 @@ impl Session {
         self.flush_link(sock, peer)?;
         self.send_request(sock, peer)?;
         self.probe_paths(sock, peer)?;
-        for id in 0..self.routes.entries.len() {
-            while let Some((seq, data)) = self.routes.entries[id]
-                .path
-                .pacer
-                .as_mut()
-                .and_then(|p| p.ready(Instant::now()))
-            {
-                self.emit(sock, peer, seq, &data, id)?;
-            }
-        }
+        self.flush_datagrams(sock, peer)?;
         if let Some(along) = &mut self.along {
             for frame in along.due(Instant::now())? {
                 self.transmit(sock, peer, frame)?;
@@ -520,35 +515,13 @@ impl Session {
     }
     pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
         let now = Instant::now();
-        let id = self.routes.pick(now);
-        self.refresh_mss();
-        if self.routes.entries[id].path.pacer.is_some() {
-            for (i, r) in self.routes.entries.iter_mut().enumerate() {
-                if (i == id || r.open && r.active)
-                    && let Some(p) = &mut r.path.pacer
-                {
-                    p.datagram_offer(r.path.srtt, now);
-                }
-            }
-            let path = &mut self.routes.entries[id].path;
-            if path
-                .pacer
-                .as_mut()
-                .unwrap()
-                .enqueue(seq, data, path.srtt, now)
-            {
-                for (i, r) in self.routes.entries.iter_mut().enumerate() {
-                    if i != id
-                        && r.open
-                        && r.active
-                        && let Some(p) = &mut r.path.pacer
-                    {
-                        p.held(now);
-                    }
-                }
-            }
+        if self.routes.entries[0].path.pacer.is_some() {
+            u16::try_from(data.len())?;
+            self.outgoing.push(seq, data, now);
             return self.flush(sock, peer);
         }
+        let id = self.routes.pick(now);
+        self.refresh_mss();
         self.emit(sock, peer, seq, data, id)
     }
     fn emit(

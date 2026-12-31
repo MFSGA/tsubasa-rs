@@ -52,3 +52,37 @@ fn wrong_key_and_invalid_response_are_rejected() {
     assert!(initiate(&client, &[42; 32]).is_err());
     worker.join().unwrap();
 }
+
+#[test]
+fn paced_datagram_reports_all_fragment_bytes() {
+    let server = local();
+    let client = local();
+    client.connect(server.local_addr().unwrap()).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut session = accept(&server, &[73; 32]).unwrap();
+        let mut wire = 0;
+        let mut parts = 0;
+        let mut buf = [0; 1600];
+        loop {
+            let n = server.recv(&mut buf).unwrap();
+            wire += n as u64;
+            parts += 1;
+            if let Some((seq, body)) = session.open_sequenced(&buf[..n]).unwrap() {
+                assert_eq!(seq, 42);
+                assert_eq!(body, vec![81; 4096]);
+                return (wire, parts);
+            }
+        }
+    });
+    let mut client_session = initiate(&client, &[73; 32]).unwrap();
+    client_session.enable_cc();
+    client_session.send(&client, 42, &[81; 4096]).unwrap();
+    let (wire, parts) = worker.join().unwrap();
+    let stats = client_session.datagram_stats();
+    assert!(parts >= 3);
+    assert_eq!(stats.emitted, 1);
+    assert_eq!(stats.payload_bytes, 4096);
+    assert!(stats.wire_bytes > 4096);
+    assert_eq!(stats.wire_bytes, wire);
+    assert_eq!((stats.held, stats.pending, stats.dropped), (0, 0, 0));
+}

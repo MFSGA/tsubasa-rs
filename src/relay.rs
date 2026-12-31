@@ -134,6 +134,9 @@ impl Client {
         if !(1..=16).contains(&paths) {
             return Err("expected 1 to 16 paths".into());
         }
+        if cc {
+            tune_buffers(&local);
+        }
         local.set_nonblocking(true)?;
         let mut connected = false;
         let mut cache = HybridCache::default();
@@ -209,18 +212,22 @@ fn exchange(
             last = Instant::now();
         }
         session.flush(wire, addr)?;
-        match app.recv_from(&mut buf) {
-            Ok((n, peer)) => {
-                if !*connected {
-                    app.connect(peer)?;
-                    *connected = true;
+        // Leave further writes in the socket while one datagram is
+        // waiting for credit. Keep polling feedback and other routes.
+        if session.datagram_stats().pending == 0 {
+            match app.recv_from(&mut buf) {
+                Ok((n, peer)) => {
+                    if !*connected {
+                        app.connect(peer)?;
+                        *connected = true;
+                    }
+                    session.send(wire, seq, &buf[..n])?;
+                    seq = seq.wrapping_add(1);
+                    idle = false;
                 }
-                session.send(wire, seq, &buf[..n])?;
-                seq = seq.wrapping_add(1);
-                idle = false;
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
         }
         for inbound in wires {
             match inbound.recv(&mut buf) {
@@ -245,7 +252,8 @@ fn exchange(
             }
         }
         if idle {
-            wait_for_io(std::iter::once(app).chain(wires), session.next_send())?;
+            let ready = (session.datagram_stats().pending == 0).then_some(app);
+            wait_for_io(ready.into_iter().chain(wires), session.next_send())?;
         }
     }
     Ok(())
@@ -356,6 +364,9 @@ impl Server {
                                 session.enable_fec()
                             }
                             let upstream = outbound(dest)?;
+                            if cc {
+                                tune_buffers(&upstream);
+                            }
                             upstream.set_nonblocking(true)?;
 
                             seen.insert(public, Instant::now());
@@ -395,7 +406,9 @@ impl Server {
             for peer in peers.values_mut() {
                 let addr = peer.initial;
                 peer.session.flush(&wire, addr)?;
-                if let Ok(n) = peer.upstream.recv(&mut buf) {
+                if peer.session.datagram_stats().pending == 0
+                    && let Ok(n) = peer.upstream.recv(&mut buf)
+                {
                     peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;
                     peer.last = Instant::now();
                     peer.seq = peer.seq.wrapping_add(1);
@@ -404,7 +417,12 @@ impl Server {
             }
             if idle {
                 wait_for_io(
-                    std::iter::once(&wire).chain(peers.values().map(|p| &p.upstream)),
+                    std::iter::once(&wire).chain(
+                        peers
+                            .values()
+                            .filter(|p| p.session.datagram_stats().pending == 0)
+                            .map(|p| &p.upstream),
+                    ),
                     peers.values().filter_map(|p| p.session.next_send()).min(),
                 )?;
             }

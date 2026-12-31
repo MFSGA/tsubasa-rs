@@ -194,6 +194,14 @@ For measured paths, inspect `PathMetrics::application_limited` and
 pacing waits. A Streams sender measures the time blocked until its
 next numbered packet. Sending an ACK alone does not end that wait.
 Ordinary UDP uses recent pacing holds and the forward queue estimate.
+With CC it shares one byte budget across the active paths, including
+the cost of framing, fragments and synchronous repairs. The relay leaves
+new datagrams on the application socket when one is waiting for credit
+and requests larger socket buffers. Embedded sessions can enqueue up to
+256 ordinary writes and use `next_send` and `flush` to service them.
+A single pacing delay above 50 ms or a full queue drops the write.
+`Session::datagram_stats()` reports pending, emitted and dropped writes,
+plus payload and wire byte totals. This covers paced UDP only.
 
 A host that owns its own delivery estimator can call `set_send_budget`.
 Without an estimator, standalone connections use immediate reports, a
