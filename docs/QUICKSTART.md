@@ -1,4 +1,4 @@
-# Tsubasa UDP relay preview
+# Tsubasa UDP relay
 
 This archive contains a **fixed-target UDP** client and server for
 noncommercial use. Both commands take numeric IP addresses. Keep the
@@ -28,6 +28,6 @@ its IP with `-server`. Allow UDP port 15300 from your clients only. Change
 `-upstream` to the authorized destination. On Windows use the corresponding
 `.exe` commands. See `--help` and `--version`. Use Ctrl+C to stop.
 
-This is an experimental build. Verify the archive against SHA256SUMS
+Verify the archive against SHA256SUMS
 before extraction. See LICENSE, NOTICE, THIRD-PARTY.txt and REVISION.txt.
 The source and known limitations are at https://github.com/MFSGA/tsubasa-rs.

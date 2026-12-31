@@ -24,7 +24,7 @@ Wire v2 协议，仅供非商业使用。两个命令行程序用于 UDP 转发�
 
 ## 下载 UDP 转发程序
 
-[v0.1.0-alpha.1 预览版](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.1.0-alpha.1)
+[最新正式版](https://github.com/MFSGA/tsubasa-rs/releases/latest)
 提供 [Linux x86_64][linux-x64]、[Linux ARM64][linux-arm]、
 [Windows x86_64][windows] 和 [Apple Silicon][macos] 下载。
 每个压缩包都含客户端、服务端、[快速入门](docs/QUICKSTART.md)、源码版本和许可声明。
@@ -33,14 +33,17 @@ Windows 可执行文件未使用 Authenticode 签名，macOS 版本尚未公证�
 独立程序仅向固定目标转发 UDP。要复用 TCP 和 UDP Streams，请使用 Rust 库或从源码
 构建 [Chimera 适配器](docs/chimera.md)。
 
-[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-x86_64.tar.gz
-[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-arm64.tar.gz
-[windows]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-windows-x86_64.zip
-[macos]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-macos-arm64.tar.gz
-[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/SHA256SUMS
+[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-linux-x86_64.tar.gz
+[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-linux-arm64.tar.gz
+[windows]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-windows-x86_64.zip
+[macos]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-macos-arm64.tar.gz
+[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/SHA256SUMS
 
-[手动构建工作流](.github/workflows/binaries.yml) 在每个平台验证七种长度的
-UDP 数据报后才上传构建产物。工作流对仓库只有读取权限，发布版本需要单独操作。
+[构建工作流](.github/workflows/binaries.yml) 在每个平台验证七种长度的 UDP
+数据报，只生成构建产物。要发布正式版，请在
+[Publish stable release](https://github.com/MFSGA/tsubasa-rs/actions/workflows/release.yml)
+选择 `master`，输入与 Cargo.toml 一致的正式版本标签，点击 Run workflow。
+普通推送不会发布。详见[发布指南](docs/releases.md)。
 
 ## 试用 UDP 转发
 

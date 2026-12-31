@@ -50,7 +50,7 @@ doubles the TCP transfer size, see the
 
 Use the [application matrix instructions](../../../README.md#chimera-endpoints)
 with the following revisions. The Go and Rust endpoints are fixed-target
-Streams gateways. The downloadable command-line preview uses UDP packet
+Streams gateways. The downloadable command-line relay uses UDP packet
 mode and has [separate coverage](../../../../PRODUCTION-READINESS.md).
 
 | Endpoint | Source |

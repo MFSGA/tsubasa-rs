@@ -26,7 +26,7 @@
 
 ## UDP 中継ツールのダウンロード
 
-[プレビュー版 v0.1.0-alpha.1](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.1.0-alpha.1)
+[最新の正式版](https://github.com/MFSGA/tsubasa-rs/releases/latest)
 は [Linux x86_64][linux-x64]、[Linux ARM64][linux-arm]、
 [Windows x86_64][windows]、[Apple Silicon][macos] に対応しています。
 各アーカイブには両方のコマンド、[セットアップ手順](docs/QUICKSTART.md)、
@@ -37,15 +37,17 @@ Windows 版には Authenticode 署名がなく、macOS 版は未公証です。
 多重化する場合は、ライブラリを利用するか、[Chimera アダプター](docs/chimera.md)を
 ソースからビルドしてください。
 
-[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-x86_64.tar.gz
-[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-arm64.tar.gz
-[windows]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-windows-x86_64.zip
-[macos]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-macos-arm64.tar.gz
-[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/SHA256SUMS
+[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-linux-x86_64.tar.gz
+[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-linux-arm64.tar.gz
+[windows]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-windows-x86_64.zip
+[macos]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-macos-arm64.tar.gz
+[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/SHA256SUMS
 
-[手動ビルドのワークフロー](.github/workflows/binaries.yml)は、各環境で 7 種類の
-サイズの UDP データグラムを送受信してからアーカイブをアップロードします。
-ワークフローが持つリポジトリへの権限は読み取りのみです。リリースの公開は別途行います。
+[ビルド用ワークフロー](.github/workflows/binaries.yml)では各環境で 7 種類の
+サイズの UDP データグラムを検証し、成果物を保存します。正式版を公開するには、
+[Publish stable release](https://github.com/MFSGA/tsubasa-rs/actions/workflows/release.yml)
+で `master` を選び、Cargo.toml と一致する正式版タグを入力して Run workflow を
+実行します。通常のプッシュでは公開されません。[リリース手順](docs/releases.md)も参照してください。
 
 ## UDP 中継を試す
 

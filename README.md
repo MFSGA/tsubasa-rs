@@ -26,7 +26,7 @@ before using it. TUN is outside the project's scope.
 
 ## Download the UDP relay
 
-Download [v0.1.0-alpha.1](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.1.0-alpha.1)
+Download the [latest stable release](https://github.com/MFSGA/tsubasa-rs/releases/latest)
 for [Linux x86_64][linux-x64], [Linux ARM64][linux-arm],
 [Windows x86_64][windows] or [Apple Silicon][macos].
 Each archive includes both commands, [setup instructions](docs/QUICKSTART.md),
@@ -37,15 +37,17 @@ The commands forward UDP to one fixed destination. For multiplexed TCP
 and UDP Streams, use the library or build the [Chimera adapters](docs/chimera.md)
 from source.
 
-[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-x86_64.tar.gz
-[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-linux-arm64.tar.gz
-[windows]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-windows-x86_64.zip
-[macos]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/tsubasa-rs-v0.1.0-alpha.1-macos-arm64.tar.gz
-[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/download/v0.1.0-alpha.1/SHA256SUMS
+[linux-x64]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-linux-x86_64.tar.gz
+[linux-arm]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-linux-arm64.tar.gz
+[windows]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-windows-x86_64.zip
+[macos]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/tsubasa-rs-macos-arm64.tar.gz
+[hashes]: https://github.com/MFSGA/tsubasa-rs/releases/latest/download/SHA256SUMS
 
-The [manual build workflow](.github/workflows/binaries.yml) runs a
-seven-size UDP exchange on each target before uploading the archive.
-It has read-only repository access. Publishing a release is a separate step.
+The [build workflow](.github/workflows/binaries.yml) checks seven UDP
+payload sizes on each platform and uploads build artifacts.
+To publish, choose [Publish stable release](https://github.com/MFSGA/tsubasa-rs/actions/workflows/release.yml)
+and run it on `master` with the stable tag matching Cargo.toml.
+See the [release guide](docs/releases.md). A push never publishes a release.
 
 ## Try the UDP relay
 

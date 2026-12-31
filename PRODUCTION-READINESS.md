@@ -79,7 +79,7 @@ Wire and incremental reports below used v314.03 (9d26211).
   The Chimera adapters support a [subset of Mihomo fields](docs/profiles.md).
   The integration has not been deployed or validated across host platforms.
 - The commands accept explicit IP endpoints. Other operating systems
-  still need coverage beyond the preview smoke tests. WAN performance
+  still need coverage beyond the platform smoke tests. WAN performance
   and full configuration compatibility remain unverified. TUN is out of scope.
 - Independent security and license review remain outstanding. No external
   deployment or production use has been validated.
