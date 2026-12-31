@@ -45,9 +45,11 @@ from source.
 
 The [build workflow](.github/workflows/binaries.yml) checks seven UDP
 payload sizes on each platform and uploads build artifacts.
-To publish, choose [Publish stable release](https://github.com/MFSGA/tsubasa-rs/actions/workflows/release.yml)
-and run it on `master` with the stable tag matching Cargo.toml.
-See the [release guide](docs/releases.md). A push never publishes a release.
+In [Publish stable release](https://github.com/MFSGA/tsubasa-rs/actions/workflows/release.yml),
+select `master` and choose `patch` (default), `minor`, `major` or `exact`.
+Enter a version only for `exact`. Check **Preview only** to see the next
+version without publishing. Otherwise the workflow updates both Cargo files
+and publishes after testing. Pushes never publish. See the [release guide](docs/releases.md).
 
 ## Try the UDP relay
 

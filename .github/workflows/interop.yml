@@ -20,6 +20,10 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      revision:
+        description: Release candidate commit
+        type: string
 
 permissions:
   contents: read
@@ -31,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
       - name: Compare the upstream reference
         run: ./interop/check-upstream.sh

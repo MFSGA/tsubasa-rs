@@ -46,8 +46,11 @@ Windows 版には Authenticode 署名がなく、macOS 版は未公証です。
 [ビルド用ワークフロー](.github/workflows/binaries.yml)では各環境で 7 種類の
 サイズの UDP データグラムを検証し、成果物を保存します。正式版を公開するには、
 [Publish stable release](https://github.com/MFSGA/tsubasa-rs/actions/workflows/release.yml)
-で `master` を選び、Cargo.toml と一致する正式版タグを入力して Run workflow を
-実行します。通常のプッシュでは公開されません。[リリース手順](docs/releases.md)も参照してください。
+で `master` を選び、`patch`（既定）、`minor`、`major`、`exact` のいずれかを
+指定します。バージョンの入力は `exact` の場合のみ必要です。**Preview only**
+をオンにすると次のバージョンを確認できます。オフの場合は Cargo の両ファイルを
+更新し、テスト後に公開します。通常のプッシュでは公開されません。
+[リリース手順](docs/releases.md)も参照してください。
 
 ## UDP 中継を試す
 

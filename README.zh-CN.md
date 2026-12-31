@@ -42,8 +42,10 @@ Windows 可执行文件未使用 Authenticode 签名，macOS 版本尚未公证�
 [构建工作流](.github/workflows/binaries.yml) 在每个平台验证七种长度的 UDP
 数据报，只生成构建产物。要发布正式版，请在
 [Publish stable release](https://github.com/MFSGA/tsubasa-rs/actions/workflows/release.yml)
-选择 `master`，输入与 Cargo.toml 一致的正式版本标签，点击 Run workflow。
-普通推送不会发布。详见[发布指南](docs/releases.md)。
+选择 `master`，再选 `patch`（默认，修订号）、`minor`（次版本号）、
+`major`（主版本号）或 `exact`（指定版本）。只有 `exact` 需要填写版本。
+勾选 **Preview only** 可预览目标版本。不勾选时，工作流会同步两个 Cargo
+文件，测试通过后发布。普通推送不会发布。详见[发布指南](docs/releases.md)。
 
 ## 试用 UDP 转发
 

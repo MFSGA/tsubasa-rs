@@ -25,7 +25,10 @@ def version(tag):
     match = STABLE.fullmatch(tag)
     if not match:
         raise ValueError("expected a stable vMAJOR.MINOR.PATCH tag")
-    return tuple(map(int, match.groups()))
+    parts = tuple(map(int, match.groups()))
+    if max(parts) >= 1 << 64:
+        raise ValueError("Cargo version numbers must fit in an unsigned 64-bit integer")
+    return parts
 
 
 def releases():
@@ -33,12 +36,15 @@ def releases():
     return [release for page in pages for release in page]
 
 
-def check(tag, sha):
+def check(tag, sha, *, allow_bump=False):
     requested = version(tag)
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
     locked = [p["version"] for p in lock["package"] if p["name"] == "tsubasa-wire-research"]
-    if tag != "v" + VERSION or locked != [VERSION]:
+    changed = tag != "v" + VERSION
+    if locked != [VERSION] or (changed and not allow_bump):
         raise ValueError(f"tag must match Cargo.toml and Cargo.lock (v{VERSION})")
+    if requested < version("v" + VERSION):
+        raise ValueError(f"cannot downgrade from v{VERSION}")
     if os.environ["GITHUB_REF"] != "refs/heads/master" or output("git", "rev-parse", "HEAD") != sha:
         raise ValueError("dispatch on master at the checked-out commit")
     for release in releases():
@@ -48,14 +54,16 @@ def check(tag, sha):
         if not release["draft"] and not release["prerelease"] and STABLE.fullmatch(old):
             if version(old) >= requested:
                 raise ValueError(f"version must be newer than {old}")
-    check_target(tag, sha)
+    check_target(tag, sha, changing=changed)
 
 
-def check_target(tag, sha):
+def check_target(tag, sha, *, changing=False):
     # Support signed tags prepared by maintainers. Never move an existing tag.
     for ref in api(f"git/matching-refs/tags/{tag}"):
         if ref["ref"] != "refs/tags/" + tag:
             continue
+        if changing:
+            raise ValueError(f"tag {tag} already exists before the version commit")
         obj = ref["object"]
         if obj["type"] == "tag":
             obj = api("git/tags/" + obj["sha"])["object"]
@@ -63,6 +71,16 @@ def check_target(tag, sha):
             raise ValueError(f"tag {tag} already points elsewhere")
     if api("branches/master")["commit"]["sha"] != sha:
         raise ValueError("master moved, dispatch from the new head")
+
+
+def already_tested(sha):
+    runs = api("actions/workflows/interop.yml/runs?branch=master&event=push"
+               f"&head_sha={sha}&status=success&per_page=1")["workflow_runs"]
+    for run in runs:
+        if run["head_sha"] == sha and run["conclusion"] == "success":
+            print("Reusing", run["html_url"])
+            return True
+    return False
 
 
 def archive_contents(file, prefix, windows):
@@ -143,20 +161,13 @@ def main():
     parser.add_argument("action", choices=["check", "collect", "publish"])
     parser.add_argument("tag", nargs="?")
     args = parser.parse_args()
-    sha = os.environ["GITHUB_SHA"]
+    sha = os.environ.get("RELEASE_SHA") or os.environ["GITHUB_SHA"]
     if args.action == "collect":
         collect(ROOT / "target/artifacts", DIST, sha)
     elif not args.tag:
         parser.error("specify the tag")
     elif args.action == "check":
         check(args.tag, sha)
-        runs = api("actions/workflows/interop.yml/runs?branch=master&event=push"
-                   f"&head_sha={sha}&status=success&per_page=1")["workflow_runs"]
-        tested = any(run["head_sha"] == sha and run["conclusion"] == "success" for run in runs)
-        if tested:
-            print("Reusing", runs[0]["html_url"])
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write(f"tested={str(tested).lower()}\n")
     else:
         publish(args.tag, sha)
 
