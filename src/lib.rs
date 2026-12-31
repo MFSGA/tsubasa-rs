@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Offline Wire v2 frame codec, based on the pinned public specification.
+//! Wire v2 UDP sessions, relay adapters and multiplexed byte streams.
 use std::fmt;
 
 /// Maximum plaintext for the ordinary full-header IPv4 UDP envelope.
@@ -362,3 +362,4 @@ pub(crate) fn nearest(reference: u64, end: u32, bits: u32) -> u64 {
         base
     }
 }
+pub mod streams;

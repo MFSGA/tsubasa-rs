@@ -101,7 +101,7 @@ during an outage are not guaranteed delivery.
 For ordinary handshakes the Rust client retries after 250 ms, doubling the wait
 within a five-second attempt window. It keeps the application socket across
 attempts. During that window it accepts a valid reply to any outstanding
-greeting. The server separates sessions by peer IP and session ID.
+greeting. The server looks up the session ID and authenticates each datagram before learning the peer address.
 It uses a fixed three unanswered probes for silence detection instead of
 the upstream adaptive path estimate. Authenticated session-end notices
 also trigger reconnect. The client accepts `-keepalive 15s` (0 disables
@@ -110,7 +110,7 @@ probing) and the server accepts `-idle 120s`. Both also accept milliseconds.
 ## Generation FEC and loss
 
 For generation mode, append `-fec` to both commands without `-hybrid` on Rust.
-The full-header Wire v2 codec sends each
+The Wire v2 codec sends each
 DATA or FRAG immediately. The usual limits are 16 sources and 25 ms.
 A gap estimate shortens the deadline on quiet streams. Up to 64 KiB/s
 of small datagrams can close their own group, with an extra repair held
@@ -172,11 +172,11 @@ binary echo checks.
 
 ## Path timing
 
-Full reports on each path match the last 2048 transmitted counters. Each
+Full and short reports on each path match the last 2048 transmitted counters. Each
 sample subtracts the receiver hold time once. The smoothed RTT and
 variation follow upstream's 1/8 and 1/4 filters. HARQ retries wait at least
 60 ms and otherwise use smoothed RTT plus four variations. Data requests
-a report every 50 ms, or every 2–50 ms with pacing. Short reports are not negotiated.
+a report every 50 ms, or every 2–50 ms with pacing. Bit 25 selects 17-byte reports, with an optional 16-byte arrival bitmap.
 
 ## Multiple UDP paths
 
@@ -185,9 +185,10 @@ Each path has separate counters, replay filtering, RTT, reports, loss
 history and pacing. All paths share a single session, reassembly and FEC.
 Only a newer authenticated counter can change the server's return port.
 Scheduling rotates across usable paths with loss and delay hysteresis.
-The Rust implementation uses a local silence threshold of at least
-300 ms and two unanswered probes, with exponential retries. Upstream
-also takes confidence in loss measurements into account.
+The number of unanswered questions depends on sampled forward and reverse
+loss. The wait on a measured path is SRTT plus four variations, at least
+20 ms. A path without an RTT sample uses 300 ms. The connection-wide
+keepalive timer is separate. Use `paths.py --split-ip` for two source IPs.
 
 `paths.py` preserves the client source-port mapping through a local relay.
 It sends 800-byte requests at 100/s, verifies the two path numbers,
@@ -258,8 +259,9 @@ performed.
 
 Use `-hybrid` on each Rust endpoint for section 3.7. This policy requires
 authenticated pieces. It refuses a reply without them. Go v314.03 uses
-pieces by default. Rust announces bit 0 and optionally bit 17 with
-`-fec`. Subsequent traffic keeps full headers. The initiator splits the key into 8–10 sources,
+pieces by default. Rust negotiates bits 0, 15, 21, 24 and 25, and
+optionally bit 17 with `-fec`. Bit 15 selects the 8-byte authenticated
+header. The initiator normally splits the key into 8–10 sources,
 sends 2n+3 datagrams and retries with n new equations every 250 ms for
 up to five seconds. The server accepts pieces from one IP per ephemeral
 key and retains up to 256 assemblies for 30 seconds. A duplicate earns
@@ -268,7 +270,10 @@ no reply. A completed exchange starts directly in phase one.
 `phase.py` discards two requests and two responses and checks that
 application delivery uses one session with the phase bit set throughout.
 Tests also cover reordering, duplicate suppression and long pieces in
-thirds. Automatic discovery and selection of thirds are still open.
+thirds. The client remembers support for thirds after receiving at least
+600 bytes in a single packet and receiving an acknowledgement for a
+packet that large. With the same local IP and server it tries thirds for
+250 ms before falling back with a fresh key. See [live measurements](results/wire.md).
 
 ## Sliding repairs
 
@@ -298,3 +303,30 @@ Rust tail calculation with upstream `fec.RepairsFor` for 7 generation
 sizes and 1001 loss probabilities each. The target is 0.001 and the
 repair bounds are 1 and 16. A further 1008 cases compare sliding repair
 budgets with `fec.Enough`. This isolates sizing from live loss sampling.
+
+## Multiplexed Streams
+
+The release's UDP commands only serve packets. The independent test programs
+use Go's public relay.NewClient, OpenStream and relay.NewServer with
+Streams enabled and the Rust library on the other end. The build script
+exports the pinned commit into a temporary directory and adds a test command.
+The Go library source is unchanged. The Go server maps just one test address
+to an in-process loopback TCP echo service. The Rust endpoint handles it as
+events, without making a TCP connection.
+
+```sh
+nix develop .#interop -c bash -ec '
+  ./interop/build-streams.sh
+  cargo build --release --locked --example streams
+  python3 -B interop/streams.py target/streams.csv
+'
+```
+
+The timer starts after the hybrid session handshake and includes opening
+four streams, writing 65,536 bytes on each, closing the write sides, receiving
+the bytewise complement and verifying EOF. The UDP relay counts encrypted
+packets including handshake and control. The loss run drops large packets
+5 and 71 in each direction (at least 800 bytes), regardless of their role.
+Three fresh runs per pairing are in [the CSV](results/streams.csv).
+The short transfers, Python relay and different local echo services limit
+performance comparisons. Read the figures as end-to-end fixture measurements.

@@ -155,8 +155,11 @@ pub(crate) fn seed(generation: u32, index: u32) -> u32 {
     (seed ^ (seed >> 33)) as u32
 }
 pub(crate) fn mixed(generation: u32, index: u32, n: usize) -> Vec<u8> {
+    mixed_seed(seed(generation, index), n)
+}
+pub(crate) fn mixed_seed(seed: u32, n: usize) -> Vec<u8> {
     let step = 0x9e3779b97f4a7c15u64;
-    let mut x = u64::from(seed(generation, index)).wrapping_mul(step);
+    let mut x = u64::from(seed).wrapping_mul(step);
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
         x = x.wrapping_add(step);

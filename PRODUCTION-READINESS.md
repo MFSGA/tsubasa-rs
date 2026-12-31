@@ -28,7 +28,12 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   Loss heuristics and path selection still differ. Link sizing covers probes, declared limits and a coarse search with
   bisection. A detected loss band can reduce fragment capacity below the
   band. The Go calibrator uses a different statistical confidence test.
-  Streams remain open.
+- Hybrid Streams support byte delivery, half-close, reset, credit updates,
+  stripe repairs and retry timers. The Rust sender uses bounded groups of
+  eight and up to 32 unacknowledged packets. Adaptive stripe selection,
+  session migration under load and the Go stream scheduler still need work.
+  The embedding application must implement target policy and connections.
+  Chimera Client and Server have not been linked or deployed.
 - The commands accept explicit IP endpoints. Full
   configuration compatibility, TUN, cross-platform testing and real
   network performance have not been validated.

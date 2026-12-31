@@ -1,0 +1,107 @@
+// Local application fixture using the pinned release's public relay API.
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/relay"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	server := os.Args[1] == "server"
+	addr, err := net.ResolveUDPAddr("udp4", os.Args[2])
+	check(err)
+	if !addr.IP.IsLoopback() {
+		panic("local fixture")
+	}
+	bind := addr
+	if !server {
+		bind = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	}
+	sock, err := net.ListenUDP("udp4", bind)
+	check(err)
+	defer sock.Close()
+	cfg := relay.Config{PSK: bytes.Repeat([]byte{42}, 32), MaxWire: 1452, Streams: true}
+	if server {
+		// Route only our fixture address to a local, byte-checking echo service.
+		ep, err := net.Listen("tcp4", "127.0.0.1:0")
+		check(err)
+		defer ep.Close()
+		go func() {
+			for {
+				c, e := ep.Accept()
+				if e != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					data, e := io.ReadAll(io.LimitReader(c, 65537))
+					check(e)
+					if len(data) != 65536 {
+						panic(fmt.Sprintf("unexpected length %d", len(data)))
+					}
+					for i := range data {
+						data[i] ^= 255
+					}
+					_, e = c.Write(data)
+					check(e)
+				}()
+			}
+		}()
+		cfg.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network != "tcp" || addr != "echo.test:7" {
+				return nil, fmt.Errorf("unexpected target %s %s", network, addr)
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp4", ep.Addr().String())
+		}
+		check(relay.NewServer(sock, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}, cfg).Run(ctx))
+		return
+	}
+	c := relay.NewClient(sock, addr, cfg, 0)
+	check(c.Start(ctx))
+	if !c.StreamsAvailable() {
+		panic("streams not negotiated")
+	}
+	t := time.Now()
+	var wg sync.WaitGroup
+	for j := 0; j < 4; j++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, e := c.OpenStream("echo.test:7")
+			check(e)
+			defer st.Close()
+			data := make([]byte, 65536)
+			for i := range data {
+				data[i] = byte((31*i + 7*j) % 251)
+			}
+			_, e = st.Write(data)
+			check(e)
+			check(st.(interface{ CloseWrite() error }).CloseWrite())
+			for i := range data {
+				data[i] ^= 255
+			}
+			got, e := io.ReadAll(io.LimitReader(st, 65537))
+			check(e)
+			if !bytes.Equal(got, data) {
+				panic(fmt.Sprintf("stream %d mismatch %d", j, len(got)))
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Println("verified", 4, 4*65536, time.Since(t).Microseconds())
+}

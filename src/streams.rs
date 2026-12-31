@@ -1,0 +1,562 @@
+//! Reliable, multiplexed byte streams over an authenticated session.
+//!
+//! Keep a connection per peer and token across UDP session replacements.
+//! Deliver packets from Session::take_stream_packet to receive, drain events,
+//! then send poll_transmit output with Session::send_stream_packet. The
+//! application decides which targets to accept and owns its sockets.
+mod stripe;
+mod wire;
+use crate::session::R;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::{Duration, Instant},
+};
+use stripe::Stripe;
+use wire::{Item, numbers, put};
+
+const BUFFER: usize = 8 << 20;
+const WINDOW: u64 = 8 << 20;
+const CONNECTION: u64 = 32 << 20;
+const MAX_STREAMS: usize = 256;
+const MAX_PACKETS: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Opened { id: u64, target: String },
+    Data { id: u64, bytes: Vec<u8> },
+    Finished { id: u64 },
+    Reset { id: u64, code: u8 },
+    Closed,
+}
+struct Stream {
+    opened: bool,
+    sending: u64,
+    finished: bool,
+    offset: u64,
+    end: Option<u64>,
+    ended: bool,
+    pieces: BTreeMap<u64, Vec<u8>>,
+    limit: u64,
+    consumed: u64,
+}
+impl Stream {
+    fn new(opened: bool, limit: u64) -> Self {
+        Self {
+            opened,
+            sending: 0,
+            finished: false,
+            offset: 0,
+            end: None,
+            ended: false,
+            pieces: BTreeMap::new(),
+            limit,
+            consumed: 0,
+        }
+    }
+    fn drain(&mut self, id: u64, events: &mut VecDeque<Event>) {
+        if !self.opened || self.ended {
+            return;
+        }
+        while let Some(bytes) = self.pieces.remove(&self.offset) {
+            self.offset += bytes.len() as u64;
+            events.push_back(Event::Data { id, bytes });
+        }
+        if self.end == Some(self.offset) {
+            self.ended = true;
+            events.push_back(Event::Finished { id });
+        }
+    }
+}
+
+struct Sent {
+    at: Instant,
+    packet: Vec<u8>,
+    tries: u8,
+}
+
+/// A transport-independent stream connection. The initiator selects the token.
+pub struct Connection {
+    token: u32,
+    next_id: u64,
+    streams: BTreeMap<u64, Stream>,
+    events: VecDeque<Event>,
+    buffered: usize,
+    consumed: u64,
+    credit: u64,
+    written: u64,
+    initial: u64,
+    pending: BTreeMap<u64, VecDeque<Vec<u8>>>,
+    scheduled: VecDeque<u64>,
+    frames: usize,
+    queued: usize,
+    sent: BTreeMap<u64, Sent>,
+    encoder: stripe::Encoder,
+    pn: u64,
+    next: u64,
+    high: u64,
+    seen: BTreeSet<u64>,
+    stripes: BTreeMap<u64, Stripe>,
+    ack: bool,
+    closed: bool,
+    mtu: usize,
+    rto: Duration,
+    repaired: u64,
+}
+impl Connection {
+    pub fn new(token: u32, initiator: bool) -> Self {
+        Self {
+            token,
+            next_id: if initiator { 1 } else { 2 },
+            streams: BTreeMap::new(),
+            events: VecDeque::new(),
+            buffered: 0,
+            consumed: 0,
+            credit: CONNECTION,
+            written: 0,
+            initial: WINDOW,
+            pending: BTreeMap::new(),
+            scheduled: VecDeque::new(),
+            frames: 0,
+            queued: 0,
+            sent: BTreeMap::new(),
+            encoder: Default::default(),
+            pn: 0,
+            next: 1,
+            high: 0,
+            seen: BTreeSet::new(),
+            stripes: BTreeMap::new(),
+            ack: false,
+            closed: false,
+            mtu: 1100,
+            rto: Duration::from_millis(60),
+            repaired: 0,
+        }
+    }
+    pub fn token(&self) -> u32 {
+        self.token
+    }
+    pub fn rebuilt_packets(&self) -> u64 {
+        self.repaired
+    }
+    /// Set before writing. Includes stream packet overhead inside the STREAM frame.
+    pub fn set_packet_limit(&mut self, n: usize) -> R<()> {
+        if !(384..=2048).contains(&n)
+            || self.encoder.active()
+            || !self.sent.is_empty()
+            || !self.pending.is_empty()
+        {
+            return Err("invalid packet limit or outstanding writes".into());
+        }
+        self.mtu = n;
+        Ok(())
+    }
+    pub fn set_rtt(&mut self, rtt: Duration) {
+        self.rto = (rtt.saturating_mul(3)).clamp(Duration::from_millis(40), Duration::from_secs(3));
+    }
+    pub fn open(&mut self, target: &str) -> R<u64> {
+        if self.closed
+            || self.frames >= MAX_PACKETS
+            || target.is_empty()
+            || target.len() > 255
+            || self.streams.len() >= MAX_STREAMS
+        {
+            return Err("invalid target or stream limit".into());
+        }
+        let id = self.next_id;
+        self.next_id += 2;
+        self.streams.insert(id, Stream::new(true, self.initial));
+        let mut frame = vec![5];
+        put(&mut frame, id);
+        frame.push(target.len() as u8);
+        frame.extend(target.as_bytes());
+        self.enqueue(id, frame);
+        Ok(id)
+    }
+    fn enqueue(&mut self, id: u64, frame: Vec<u8>) {
+        self.queued += frame.len();
+        self.frames += 1;
+        let q = self.pending.entry(id).or_default();
+        if q.is_empty() {
+            self.scheduled.push_back(id);
+        }
+        q.push_back(frame);
+    }
+    /// Accept bytes up to the connection and stream credit. Zero means backpressure.
+    pub fn write(&mut self, id: u64, data: &[u8]) -> R<usize> {
+        let s = self.streams.get_mut(&id).ok_or("unknown stream")?;
+        if self.closed || s.finished || !s.opened {
+            return Err("write side closed".into());
+        }
+        let n = data
+            .len()
+            .min(BUFFER.saturating_sub(self.queued))
+            .min(MAX_PACKETS.saturating_sub(self.frames) * (self.mtu - 96))
+            .min(s.limit.saturating_sub(s.sending) as usize)
+            .min(self.credit.saturating_sub(self.written) as usize);
+        let mut off = s.sending;
+        s.sending += n as u64;
+        self.written += n as u64;
+        for part in data[..n].chunks(self.mtu - 96) {
+            let mut f = vec![1, 0];
+            numbers(&mut f, &[id, off, part.len() as u64]);
+            f.extend(part);
+            off += part.len() as u64;
+            self.enqueue(id, f);
+        }
+        Ok(n)
+    }
+    pub fn finish(&mut self, id: u64) -> R<()> {
+        let s = self.streams.get_mut(&id).ok_or("unknown stream")?;
+        if !s.finished {
+            s.finished = true;
+            let mut f = vec![1, 1];
+            numbers(&mut f, &[id, s.sending, 0]);
+            self.enqueue(id, f);
+        }
+        Ok(())
+    }
+    /// Release an application handle after consuming its terminal event and
+    /// closing both halves. Queued frames retain their own bytes.
+    pub fn release(&mut self, id: u64) -> R<()> {
+        if !self.streams.get(&id).is_some_and(|s|s.ended && s.finished)
+           || self.events.iter().any(|e|matches!(e,Event::Data{id:n,..}|Event::Opened{id:n,..}|Event::Finished{id:n}|Event::Reset{id:n,..} if *n==id)){
+            return Err("stream still active".into());
+        }
+        self.streams.remove(&id);
+        Ok(())
+    }
+    pub fn reset(&mut self, id: u64, code: u8) -> R<()> {
+        let s = self.streams.get_mut(&id).ok_or("unknown stream")?;
+        if s.ended && s.finished {
+            return Ok(());
+        }
+        s.finished = true;
+        s.ended = true;
+        self.buffered -= s.pieces.values().map(Vec::len).sum::<usize>();
+        s.pieces.clear();
+        let mut f = vec![4];
+        put(&mut f, id);
+        f.push(code);
+        self.enqueue(id, f);
+        Ok(())
+    }
+    pub fn poll_event(&mut self) -> Option<Event> {
+        let event = self.events.pop_front()?;
+        if let Event::Data { id, bytes } = &event {
+            self.buffered -= bytes.len();
+            let n = bytes.len() as u64;
+            let s = self.streams.get_mut(id)?;
+            let mut f = vec![];
+            s.consumed += n;
+            self.consumed += n;
+            for (key, at, step) in [(*id, s.consumed, WINDOW), (0, self.consumed, CONNECTION)] {
+                if at / (step / 2) != (at - n) / (step / 2) {
+                    f.push(3);
+                    numbers(&mut f, &[key, at + step]);
+                }
+            }
+            if !f.is_empty() {
+                self.enqueue(0, f);
+            }
+        }
+        Some(event)
+    }
+    fn remote(&mut self, id: u64) -> R<&mut Stream> {
+        if id == 0 {
+            return Err("reserved stream id".into());
+        }
+        if !self.streams.contains_key(&id)
+            && (id % 2 == self.next_id % 2 || self.streams.len() >= MAX_STREAMS)
+        {
+            return Err("unexpected stream id".into());
+        }
+        Ok(self
+            .streams
+            .entry(id)
+            .or_insert_with(|| Stream::new(false, self.initial)))
+    }
+    fn data(&mut self, id: u64, off: u64, data: &[u8], fin: bool) -> R<()> {
+        let end = off.checked_add(data.len() as u64).ok_or("stream offset")?;
+        let s = self.remote(id)?;
+        if s.ended {
+            return Ok(());
+        }
+        if s.end.is_some_and(|old| end > old || fin && old != end)
+            || end > s.consumed + WINDOW
+            || fin && end < s.offset
+        {
+            return Err("invalid stream boundary".into());
+        }
+        if fin {
+            s.end = Some(end);
+        }
+        if !data.is_empty() && end > s.offset {
+            if off < s.offset {
+                return Err("overlapping stream data".into());
+            }
+            if let Some(old) = s.pieces.get(&off) {
+                if old != data {
+                    return Err("inconsistent stream data".into());
+                }
+            } else {
+                if s.pieces.len() >= MAX_PACKETS
+                    || s.pieces
+                        .range(..end)
+                        .next_back()
+                        .is_some_and(|(&pos, v)| pos + v.len() as u64 > off)
+                {
+                    return Err("overlap or excessive stream gaps".into());
+                }
+                s.pieces.insert(off, data.to_vec());
+                self.buffered += data.len();
+            }
+        }
+        self.streams
+            .get_mut(&id)
+            .unwrap()
+            .drain(id, &mut self.events);
+        Ok(())
+    }
+    pub fn receive(&mut self, packet: &[u8]) -> R<()> {
+        if self.closed {
+            return Err("connection closed".into());
+        }
+        self.process(packet, false)
+    }
+    fn process(&mut self, bytes: &[u8], rebuilt: bool) -> R<()> {
+        let packet = wire::parse(bytes)?;
+        if !rebuilt {
+            if packet.gone {
+                self.closed = true;
+                self.events.push_back(Event::Closed);
+                return Ok(());
+            }
+            if let Some(next) = packet.ack {
+                if next > self.pn + 1 {
+                    return Err("ack beyond sent packets".into());
+                }
+                self.sent.retain(|&pn, _| pn >= next);
+            }
+        }
+        let pn = packet.pn;
+        if pn == 0 {
+            return Ok(());
+        }
+        self.ack = true;
+        if pn < self.next || self.seen.contains(&pn) {
+            return Ok(());
+        }
+        if self.buffered + bytes.len() > CONNECTION as usize || self.events.len() >= MAX_PACKETS {
+            return Err("stream reader backpressure".into());
+        }
+        if !rebuilt {
+            if packet.watermark == 0 || pn - packet.watermark > MAX_PACKETS as u64 {
+                return Err("invalid stream retention window".into());
+            }
+            self.next = self.next.max(packet.watermark);
+            self.seen.retain(|&n| n >= self.next);
+            self.stripes.retain(|&n, _| n >= packet.watermark);
+        }
+        if pn - self.next > MAX_PACKETS as u64 {
+            return Err("packet window".into());
+        }
+        self.high = self.high.max(pn);
+        self.seen.insert(pn);
+        while self.seen.remove(&self.next) {
+            self.next += 1;
+        }
+        let mut touched = BTreeSet::new();
+        if let Some((first, index)) = packet.member
+            && !rebuilt
+            && first >= packet.watermark
+        {
+            let set = self.stripes.entry(first).or_default();
+            if !set.whole {
+                set.members
+                    .entry(index)
+                    .or_insert_with(|| packet.own.to_vec());
+            }
+            touched.insert(first);
+        }
+        for f in packet.items {
+            match f {
+                Item::Open(id, target) => {
+                    let s = self.remote(id)?;
+                    if !s.opened {
+                        s.opened = true;
+                        self.events.push_back(Event::Opened {
+                            id,
+                            target: target.into(),
+                        });
+                        self.streams
+                            .get_mut(&id)
+                            .unwrap()
+                            .drain(id, &mut self.events);
+                    }
+                }
+                Item::Data(id, off, data, fin) => self.data(id, off, data, fin)?,
+                Item::Reset(id, code) => {
+                    let s = self.remote(id)?;
+                    if !s.ended || !s.finished {
+                        s.ended = true;
+                        s.finished = true;
+                        let released = s.pieces.values().map(Vec::len).sum::<usize>();
+                        s.pieces.clear();
+                        self.buffered -= released;
+                        self.events.push_back(Event::Reset { id, code });
+                    }
+                }
+                Item::Windows(w, c) => {
+                    self.initial = w;
+                    self.credit = c;
+                    for s in self.streams.values_mut() {
+                        if s.limit == WINDOW {
+                            s.limit = w;
+                        }
+                    }
+                }
+                Item::Max(0, n) => self.credit = self.credit.max(n),
+                Item::Max(id, n) => {
+                    if let Some(s) = self.streams.get_mut(&id) {
+                        s.limit = s.limit.max(n);
+                    }
+                }
+                Item::Repair(r) => {
+                    if rebuilt || r.first == 0 || r.first >= pn || r.first < packet.watermark {
+                        continue;
+                    }
+                    if self.stripes.len() > MAX_PACKETS {
+                        return Err("excessive stripe count".into());
+                    }
+                    self.stripes.entry(r.first).or_default().repair(&r)?;
+                    touched.insert(r.first);
+                }
+            }
+        }
+        for first in touched {
+            let set = self.stripes.get_mut(&first).unwrap();
+            for p in set.rebuild()? {
+                self.process(&p, true)?;
+                self.repaired += 1;
+            }
+        }
+        Ok(())
+    }
+    fn tally(&self) -> Vec<u8> {
+        let mut v = vec![13];
+        let mut selected = vec![];
+        let mut previous = self.high;
+        let mut count = 0;
+        let mut more = false;
+        for (&first, s) in &self.stripes {
+            if selected.len() + 36 > self.mtu || count == 32 {
+                more = true;
+                break;
+            }
+            put(&mut selected, first.abs_diff(previous));
+            if s.whole {
+                selected.push(0);
+            } else {
+                numbers(
+                    &mut selected,
+                    &[1 + s.members.len() as u64, s.repairs.len() as u64],
+                );
+            }
+            count += 1;
+            previous = first;
+        }
+        numbers(
+            &mut v,
+            &[
+                self.high,
+                0,
+                self.high + 1 - self.next,
+                2 * count + u64::from(more),
+            ],
+        );
+        v.extend(selected);
+        let mut p = vec![0];
+        put(&mut p, v.len() as u64);
+        p.extend(v);
+        p
+    }
+    /// Drain until None on input, writes and timer expiry. A retransmission uses
+    /// a fresh authenticated tunnel counter and retains its stream packet number.
+    pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.closed {
+            return None;
+        }
+        if std::mem::take(&mut self.ack) {
+            return Some(self.tally());
+        }
+        for sent in self.sent.values_mut() {
+            if now.duration_since(sent.at) >= self.rto * (1 << sent.tries.min(4)) {
+                sent.at = now;
+                sent.tries = sent.tries.saturating_add(1);
+                return Some(sent.packet.clone());
+            }
+        }
+        if self.sent.len() >= 32 {
+            return None;
+        }
+        let first = self.encoder.earliest();
+        let (f, parity) = if let Some(f) = self.encoder.parity() {
+            (f, true)
+        } else {
+            let id = self.scheduled.pop_front()?;
+            let queue = self.pending.get_mut(&id)?;
+            let f = queue.pop_front()?;
+            if queue.is_empty() {
+                self.pending.remove(&id);
+            } else {
+                self.scheduled.push_back(id);
+            }
+            self.frames -= 1;
+            self.queued -= f.len();
+            (f, false)
+        };
+        self.pn += 1;
+        let oldest = self
+            .sent
+            .keys()
+            .next()
+            .copied()
+            .into_iter()
+            .chain(first)
+            .min()
+            .unwrap_or(self.pn);
+        let mut p = vec![];
+        numbers(&mut p, &[self.pn, self.pn - oldest]);
+        p.extend(f);
+        if !parity {
+            self.encoder
+                .member(self.pn, &mut p, self.pending.is_empty());
+        }
+        self.sent.insert(
+            self.pn,
+            Sent {
+                at: now,
+                packet: p.clone(),
+                tries: 0,
+            },
+        );
+        Some(p)
+    }
+    /// Return the final GONE report to send on this token.
+    pub fn close(&mut self) -> Vec<u8> {
+        self.closed = true;
+        self.sent.clear();
+        self.pending.clear();
+        self.scheduled.clear();
+        self.stripes.clear();
+        self.streams.clear();
+        self.events.clear();
+        vec![0, 1, 15]
+    }
+    pub fn next_send(&self) -> Option<Instant> {
+        self.sent
+            .values()
+            .map(|s| s.at + self.rto * (1 << s.tries.min(4)))
+            .min()
+    }
+}

@@ -1,0 +1,211 @@
+//! Length-checked stream packets inside Wire v2 STREAM frames.
+use super::*;
+pub(super) fn put(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+pub(super) fn numbers(out: &mut Vec<u8>, ns: &[u64]) {
+    for &n in ns {
+        put(out, n);
+    }
+}
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> R<&'a [u8]> {
+        let (v, rest) = self
+            .0
+            .split_at_checked(n)
+            .ok_or("truncated stream packet")?;
+        self.0 = rest;
+        Ok(v)
+    }
+    fn byte(&mut self) -> R<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn number(&mut self) -> R<u64> {
+        let mut n = 0;
+        for shift in (0..63).step_by(7) {
+            let byte = self.byte()?;
+            n |= u64::from(byte & 127) << shift;
+            if byte < 128 {
+                return Ok(n);
+            }
+        }
+        Err("oversized stream varint".into())
+    }
+    fn sized(&mut self) -> R<&'a [u8]> {
+        let n = usize::try_from(self.number()?)?;
+        self.take(n)
+    }
+}
+
+pub(super) enum Item<'a> {
+    Open(u64, &'a str),
+    Data(u64, u64, &'a [u8], bool),
+    Reset(u64, u8),
+    Max(u64, u64),
+    Windows(u64, u64),
+    Repair(Repair<'a>),
+}
+pub(super) struct Repair<'a> {
+    pub first: u64,
+    pub span: u64,
+    pub k: u64,
+    pub whole: bool,
+    pub seed: u32,
+    pub data: &'a [u8],
+}
+pub(super) struct Packet<'a> {
+    pub ack: Option<u64>,
+    pub gone: bool,
+    pub pn: u64,
+    pub watermark: u64,
+    pub member: Option<(u64, usize)>,
+    pub items: Vec<Item<'a>>,
+    pub own: &'a [u8],
+}
+
+pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
+    if p.is_empty() || p.len() > 2048 {
+        return Err("invalid stream packet length".into());
+    }
+    let mut r = Reader(p);
+    let mut ack = None;
+    let mut gone = false;
+    if p[0] == 0 {
+        r.byte()?;
+        let mut a = Reader(r.sized()?);
+        while !a.0.is_empty() {
+            match a.byte()? {
+                13 => {
+                    let top = a.number()? + 1;
+                    if a.number()? > top {
+                        return Err("bad settled value".into());
+                    }
+                    ack = Some(top.checked_sub(a.number()?).ok_or("invalid tally")?);
+                    for _ in 0..a.number()? >> 1 {
+                        a.number()?;
+                        if a.number()? != 0 {
+                            a.number()?;
+                        }
+                    }
+                }
+                15 => gone = true,
+                18 => {
+                    a.number()?;
+                }
+                19 => {
+                    for _ in 0..a.number()? {
+                        a.byte()?;
+                        a.number()?;
+                    }
+                }
+                21 => {}
+                _ => return Err("unknown stream report".into()),
+            }
+        }
+    }
+    let mut parsed = Packet {
+        ack,
+        gone,
+        pn: 0,
+        watermark: 0,
+        member: None,
+        items: vec![],
+        own: r.0,
+    };
+    if r.0.is_empty() {
+        return Ok(parsed);
+    }
+    let pn = r.number()?;
+    if pn == 0 {
+        return Err("zero packet number".into());
+    }
+    parsed.pn = pn;
+    parsed.watermark = pn.checked_sub(r.number()?).ok_or("invalid watermark")?;
+    while !r.0.is_empty() {
+        let typ = r.byte()?;
+        let item = match typ {
+            1 => {
+                let flags = r.byte()?;
+                Item::Data(r.number()?, r.number()?, r.sized()?, flags & 1 != 0)
+            }
+            3 => Item::Max(r.number()?, r.number()?),
+            4 => Item::Reset(r.number()?, r.byte()?),
+            5 => {
+                let id = r.number()?;
+                let n = r.byte()?;
+                Item::Open(id, std::str::from_utf8(r.take(n as usize)?)?)
+            }
+            6 => continue,
+            7 | 17 | 20 => {
+                let first = r.number()?;
+                let span = r.number()?;
+                let n = r.number()?;
+                let (whole, k) = if typ == 17 {
+                    (n & 1 != 0, n >> 1)
+                } else {
+                    (typ == 20, n)
+                };
+                let seed = u32::from_be_bytes(r.take(4)?.try_into()?);
+                Item::Repair(Repair {
+                    first,
+                    span,
+                    k,
+                    whole,
+                    seed,
+                    data: r.sized()?,
+                })
+            }
+            9 => {
+                r.number()?;
+                r.number()?;
+                r.number()?;
+                continue;
+            }
+            11 | 16 => {
+                let i = r.number()?;
+                let back = r.number()?;
+                if i >= 256 || back >= pn || back >= 1024 {
+                    return Err("stripe index".into());
+                }
+                parsed.member = Some((pn - back, i as usize));
+                continue;
+            }
+            14 => Item::Windows(r.number()?, r.number()?),
+            24..=27 => {
+                let id = r.number()?;
+                let off = r.number()?;
+                let data = r.take(r.0.len().checked_sub(3).ok_or("short LAST")?)?;
+                let i = r.byte()? as usize;
+                let back = u64::from(u16::from_be_bytes(r.take(2)?.try_into()?));
+                if back >= pn || back >= 1024 {
+                    return Err("LAST offset".into());
+                }
+                parsed.member = Some((pn - back, i));
+                Item::Data(id, off, data, typ & 1 != 0)
+            }
+            28..=31 => {
+                let h = r.take(8)?;
+                let back = u64::from(u32::from_be_bytes([0, h[0], h[1], h[2]]));
+                let first = pn.checked_sub(back).ok_or("stripe offset")?;
+                let span = u64::from(u16::from_be_bytes([h[3], h[4]]));
+                let seed = crate::fec::seed(0, u16::from_be_bytes([h[6], h[7]]).into());
+                Item::Repair(Repair {
+                    first,
+                    span,
+                    k: u64::from(h[5]) + 1,
+                    whole: typ & 1 != 0,
+                    seed,
+                    data: r.take(r.0.len())?,
+                })
+            }
+            _ => return Err(format!("unsupported stream frame {typ}").into()),
+        };
+        parsed.items.push(item);
+    }
+    Ok(parsed)
+}

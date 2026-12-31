@@ -1,5 +1,7 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod brief;
+mod stream;
+const STREAM: u64 = 1 << 3;
 mod calibration;
 pub use calibration::Sizes;
 mod hybrid;
@@ -158,6 +160,7 @@ fn session(
         brief: Default::default(),
         highest_seq: 0,
         link: Default::default(),
+        streams: Default::default(),
         long_received: false,
         long_confirmed: false,
         started: Instant::now(),
@@ -334,6 +337,7 @@ pub struct Session {
     brief: brief::Clock,
     highest_seq: u64,
     link: calibration::Link,
+    streams: stream::Packets,
     long_received: bool,
     long_confirmed: bool,
     chain: Option<Zeroizing<[u8; 32]>>,
@@ -422,6 +426,21 @@ impl Session {
         self.transmit(sock, sock.peer_addr()?, vec![0x43])?;
         Ok(())
     }
+    fn report_value(&mut self, id: usize) -> (u8, Vec<u8>) {
+        let s = &mut self.routes.entries[id].stats;
+        s.told = Some((Instant::now(), s.bytes));
+        let (tag, mut value) = brief::report(
+            id,
+            s,
+            self.started.elapsed().as_micros() as u64,
+            self.caps & BRIEF != 0,
+        );
+        if self.along.is_some() || std::mem::take(&mut s.probe) {
+            value.extend((s.came as u64).to_be_bytes());
+            value.extend(((s.came >> 64) as u64).to_be_bytes());
+        }
+        (tag, value)
+    }
     pub fn answer(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
         if !self.seen.is_empty() {
             let mut v = vec![];
@@ -441,17 +460,7 @@ impl Session {
             if !std::mem::take(&mut s.requested) {
                 continue;
             }
-            s.told = Some((Instant::now(), s.bytes));
-            let (tag, mut value) = brief::report(
-                id,
-                s,
-                self.started.elapsed().as_micros() as u64,
-                self.caps & BRIEF != 0,
-            );
-            if self.along.is_some() || std::mem::take(&mut s.probe) {
-                value.extend((s.came as u64).to_be_bytes());
-                value.extend(((s.came >> 64) as u64).to_be_bytes());
-            }
+            let (tag, value) = self.report_value(id);
             let bytes = encode(&Packet {
                 frame: Frame::Empty,
                 report_requested: false,
@@ -657,6 +666,15 @@ impl Session {
                 body: [2, _, ..]
             }
         );
+        if self.streams_available()
+            && let Frame::Other {
+                kind: kind @ (15 | 19),
+                body,
+            } = packet.frame
+        {
+            self.streams.receive(kind, body)?;
+            return Ok(vec![]);
+        }
         let mut ready = Vec::new();
         if let Some(along) = &mut self.along
             && let Frame::Other {

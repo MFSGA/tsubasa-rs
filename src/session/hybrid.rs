@@ -268,11 +268,15 @@ struct Response {
 }
 
 #[derive(Default)]
-pub struct HybridResponder(HashMap<[u8; 32], Flight>, bool);
+pub struct HybridResponder(HashMap<[u8; 32], Flight>, bool, bool);
 
 impl HybridResponder {
     pub fn with_fec(enabled: bool) -> Self {
-        Self(HashMap::new(), enabled)
+        Self(HashMap::new(), enabled, false)
+    }
+    /// Advertise Streams only when the caller will service stream packets.
+    pub fn with_streams() -> Self {
+        Self(HashMap::new(), false, true)
     }
 
     // The caller retains completed ephemeral keys for the full replay window.
@@ -294,7 +298,11 @@ impl HybridResponder {
         if !self.0.contains_key(&client) && (completed || self.0.len() >= 256) {
             return Err("expired or full handshake cache".into());
         }
-        let caps = piece.caps & (COMMON | THIRDS | if self.1 { ALONG | 1 } else { 1 });
+        let caps = piece.caps
+            & (COMMON
+                | THIRDS
+                | (if self.2 { STREAM } else { 0 })
+                | if self.1 { ALONG | 1 } else { 1 });
         let flight = self.0.entry(client).or_insert_with(|| Flight {
             ip: addr,
             created: Instant::now(),
@@ -375,6 +383,16 @@ impl HybridCache {
         Ok(())
     }
     pub fn dial(&mut self, sock: &UdpSocket, psk: &[u8; 32], fec: bool) -> R<Session> {
+        self.connect(sock, psk, if fec { ALONG } else { 0 })
+    }
+    pub fn dial_streams(&mut self, sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
+        let s = self.connect(sock, psk, STREAM)?;
+        if !s.streams_available() {
+            return Err("peer did not negotiate streams".into());
+        }
+        Ok(s)
+    }
+    fn connect(&mut self, sock: &UdpSocket, psk: &[u8; 32], extra: u64) -> R<Session> {
         let endpoint = (sock.local_addr()?.ip(), sock.peer_addr()?);
         let end = Instant::now() + Duration::from_secs(5);
         if self.0 == Some(endpoint) {
@@ -382,7 +400,7 @@ impl HybridCache {
             if let Ok(s) = flight(
                 sock,
                 psk,
-                fec,
+                extra,
                 3,
                 Instant::now() + Duration::from_millis(250),
             ) {
@@ -390,11 +408,11 @@ impl HybridCache {
             }
             self.0 = None;
         }
-        flight(sock, psk, fec, 8 + OsRng.next_u32() as usize % 3, end)
+        flight(sock, psk, extra, 8 + OsRng.next_u32() as usize % 3, end)
     }
 }
-fn flight(sock: &UdpSocket, psk: &[u8; 32], fec: bool, n: usize, end: Instant) -> R<Session> {
-    let offered = COMMON | THIRDS | if fec { ALONG | 1 } else { 1 };
+fn flight(sock: &UdpSocket, psk: &[u8; 32], extra: u64, n: usize, end: Instant) -> R<Session> {
+    let offered = COMMON | THIRDS | 1 | extra;
     sock.peer_addr()?;
     let secret = StaticSecret::random_from_rng(OsRng);
     let client = PublicKey::from(&secret).to_bytes();

@@ -41,6 +41,20 @@ listener address since the first application socket selects the client peer.
 The wire listener requires authentication. Exposure and firewall policy
 are the caller's responsibility. See [incremental results](interop/results/wire.md).
 
+## Streams
+
+The library exposes reliable byte streams. Use `HybridCache::dial_streams`
+on the client and `HybridResponder::with_streams` on the server. Keep one
+`streams::Connection` per authenticated client and token. Its event loop
+delivers targets to the embedding application's routing policy. No target
+is dialed automatically. A target received over the network needs the same
+authorization checks as any other proxy request.
+
+[The local example](examples/streams.rs) exercises four streams and
+half-close over UDP. Use fresh PSKs from the host application's configuration
+for integration. The example uses fixed test material and loopback sockets.
+The ordinary UDP commands do not advertise the Streams service.
+
 ## Local comparison
 
 With the pinned Go checkout at `../tsubasa`, run:
