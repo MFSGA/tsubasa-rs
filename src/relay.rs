@@ -3,24 +3,50 @@
 use crate::session::{
     HybridCache, HybridResponder, R, Session, Sizes, dial_with_policy, respond_with_policy,
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     io::ErrorKind,
     net::{SocketAddr, UdpSocket},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+fn poll_inputs<'a>(
+    sockets: impl Iterator<Item = &'a UdpSocket>,
+    timeout: &Timespec,
+) -> rustix::io::Result<usize> {
+    let mut fds = sockets.map(|sock| PollFd::new(sock, PollFlags::IN));
+    let Some(first) = fds.next() else {
+        return Ok(0);
+    };
+    // The common case is one application socket and one or two paths.
+    // Poll only the populated prefix. Never register the same fd twice.
+    let mut stack = [first.clone(), first.clone(), first.clone(), first];
+    let mut count = 1;
+    for (dest, src) in stack[1..].iter_mut().zip(&mut fds) {
+        *dest = src;
+        count += 1;
+    }
+    if let Some(extra) = fds.next() {
+        let mut all = Vec::with_capacity(stack.len() + 1 + fds.size_hint().0);
+        all.extend(stack);
+        all.push(extra);
+        all.extend(fds);
+        poll(&mut all, Some(timeout))
+    } else {
+        poll(&mut stack[..count], Some(timeout))
+    }
+}
+
 // Wait for socket readiness without adding a full timer tick to every datagram.
 fn wait_for_io<'a>(sockets: impl Iterator<Item = &'a UdpSocket>, due: Option<Instant>) -> R<()> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let mut fds: Vec<_> = sockets
-        .map(|sock| PollFd::new(sock, PollFlags::IN))
-        .collect();
     let tick = Duration::from_millis(1);
     let timeout = due.map_or(tick, |at| {
         tick.min(at.saturating_duration_since(Instant::now()))
     });
     if !timeout.is_zero() {
-        match poll(&mut fds, Some(&Timespec::try_from(timeout)?)) {
+        let timeout = Timespec::try_from(timeout)?;
+        match poll_inputs(sockets, &timeout) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(err) => return Err(err.into()),
         }
@@ -184,9 +210,28 @@ pub(crate) mod heartbeat;
 
 // Share each turn between application traffic and returning wire packets.
 // A single pending credit wait ends the application drain immediately.
+// Start another turn without polling only when a socket used its entire
+// allowance. Otherwise we have already observed WouldBlock or a credit wait.
 const DRAIN: usize = 16;
 fn share(active: usize) -> usize {
     (DRAIN / active.max(1)).max(1)
+}
+
+#[test]
+fn polling_counts_each_ready_socket_once_including_the_overflow() {
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sockets: Vec<_> = (0..17)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let timeout = Timespec::try_from(Duration::from_secs(1)).unwrap();
+    for n in [1, 2, 3, 4, 5, 17] {
+        let last = &sockets[n - 1];
+        tx.send_to(&[n as u8], last.local_addr().unwrap()).unwrap();
+        assert_eq!(poll_inputs(sockets[..n].iter(), &timeout).unwrap(), 1);
+        let mut payload = [0];
+        assert_eq!(last.recv_from(&mut payload).unwrap().0, 1);
+        assert_eq!(payload[0], n as u8);
+    }
 }
 
 fn exchange(
@@ -204,10 +249,10 @@ fn exchange(
     let mut seq = 0u32;
     let mut buf = [0; 65536];
     while !stop.load(Ordering::Relaxed) {
-        let mut idle = true;
+        let mut hit_limit = false;
         beat.tick(session, wire)?;
         session.flush(wire, addr)?;
-        for _ in 0..per_path {
+        for slot in 1..=per_path {
             if session.datagram_stats().pending != 0 {
                 break;
             }
@@ -227,18 +272,18 @@ fn exchange(
                 Ok(n) => {
                     session.send_to(wire, addr, seq, &buf[..n])?;
                     seq = seq.wrapping_add(1);
-                    idle = false;
+                    hit_limit |= slot == per_path;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
         }
         for inbound in wires {
-            for _ in 0..per_path {
+            for slot in 1..=per_path {
                 match inbound.recv(&mut buf) {
                     Ok(n) => {
                         if let Ok(data) =
-                            session.receive_packet(crate::auth::Input::Socket(&mut buf[..n]), None)
+                            session.receive_view(crate::auth::Input::Socket(&mut buf[..n]), None)
                         {
                             if session.closed() {
                                 return Ok(());
@@ -246,19 +291,19 @@ fn exchange(
                             beat.heard(Instant::now());
                             session.answer(wire, addr)?;
                             if *connected {
-                                for (_, message) in data {
-                                    app.send(&message)?;
+                                for message in data.messages() {
+                                    app.send(message)?;
                                 }
                             }
                         }
-                        idle = false;
+                        hit_limit |= slot == per_path;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
                 }
             }
         }
-        if idle {
+        if !hit_limit {
             let ready = (session.datagram_stats().pending == 0).then_some(app);
             wait_for_io(ready.into_iter().chain(wires), session.next_send())?;
         }
@@ -316,12 +361,12 @@ impl Server {
         wire.set_nonblocking(true)?;
         let mut buf = [0; 65536];
         while !stop.load(Ordering::Relaxed) {
-            let mut idle = true;
+            let mut hit_limit = false;
             peers.retain(|_, p| p.last.elapsed() < timeout);
-            for _ in 0..DRAIN {
+            for slot in 1..=DRAIN {
                 match wire.recv_from(&mut buf) {
                     Ok((n, addr)) => {
-                        idle = false;
+                        hit_limit |= slot == DRAIN;
                         if n < 4 {
                             continue;
                         }
@@ -395,10 +440,9 @@ impl Server {
                                 wire.send_to(&reply, addr)?;
                             }
                         } else if let Some(peer) = peers.get_mut(&key)
-                            && let Ok(data) = peer.session.receive_packet(
-                                crate::auth::Input::Socket(&mut buf[..n]),
-                                Some(addr),
-                            )
+                            && let Ok(data) = peer
+                                .session
+                                .receive_view(crate::auth::Input::Socket(&mut buf[..n]), Some(addr))
                         {
                             peer.last = Instant::now();
                             if peer.session.closed() {
@@ -406,8 +450,8 @@ impl Server {
                                 continue;
                             }
                             peer.session.answer(&wire, peer.initial)?;
-                            for (_, data) in data {
-                                let _ = peer.upstream.send(&data);
+                            for data in data.messages() {
+                                let _ = peer.upstream.send(data);
                             }
                         }
                     }
@@ -419,7 +463,7 @@ impl Server {
             for peer in peers.values_mut() {
                 let addr = peer.initial;
                 peer.session.flush(&wire, addr)?;
-                for _ in 0..limit {
+                for slot in 1..=limit {
                     if peer.session.datagram_stats().pending != 0 {
                         break;
                     }
@@ -429,10 +473,10 @@ impl Server {
                     peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;
                     peer.last = Instant::now();
                     peer.seq = peer.seq.wrapping_add(1);
-                    idle = false;
+                    hit_limit |= slot == limit;
                 }
             }
-            if idle {
+            if !hit_limit {
                 wait_for_io(
                     std::iter::once(&wire).chain(
                         peers

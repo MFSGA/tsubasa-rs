@@ -298,9 +298,9 @@ impl<K: Eq> StreamPeer<K> {
         } else {
             &mut self.live
         };
-        for (_, data) in session.receive_packet(wire, Some(from))? {
+        for data in session.receive_view(wire, Some(from))?.messages() {
             if session.separate_datagrams() {
-                self.connection.receive_datagram_packet(&data)?;
+                self.connection.receive_datagram_packet(data)?;
             }
         }
         Self::drain(session, &mut self.connection, late, now)

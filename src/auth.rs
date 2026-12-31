@@ -128,6 +128,17 @@ impl Sender {
         path: usize,
         plain: &[u8],
     ) -> Result<(Vec<u8>, u64), Error> {
+        self.seal_into(path, plain, Vec::new())
+    }
+
+    // The caller may recycle storage after a successful socket write.
+    // The counter and header are generated anew for every packet.
+    pub(crate) fn seal_into(
+        &mut self,
+        path: usize,
+        plain: &[u8],
+        mut out: Vec<u8>,
+    ) -> Result<(Vec<u8>, u64), Error> {
         if path >= PATHS
             || plain.is_empty()
             || plain.len() > 65507 - if self.short { 24 } else { 28 }
@@ -145,7 +156,8 @@ impl Sender {
         } else {
             &header[..]
         };
-        let mut out = Vec::with_capacity(header.len() + plain.len() + 16);
+        out.clear();
+        out.reserve_exact((header.len() + plain.len() + 16).next_multiple_of(64));
         out.extend_from_slice(header);
         out.extend_from_slice(plain);
         let tag = self
@@ -231,6 +243,29 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recycled_output_matches_fresh_packets_across_sizes_and_paths() {
+        let mut tx = Sender::new(9, &[3; 32]).unwrap();
+        let mut reference = Sender::new(9, &[3; 32]).unwrap();
+        let mut rx = Receiver::new(9, &[3; 32]).unwrap();
+        let mut scratch = vec![0xa5; 2048];
+        let ptr = scratch.as_ptr();
+        for (i, size) in [1420, 1, 100, 64, 1400, 511].into_iter().enumerate() {
+            let path = i % 2;
+            tx.short = i >= 3;
+            reference.short = tx.short;
+            rx.short = tx.short;
+            let payload = vec![i as u8; size];
+            let (packet, counter) = tx.seal_into(path, &payload, scratch).unwrap();
+            assert_eq!(packet.as_ptr(), ptr);
+            assert_eq!(packet, reference.seal_on(path, &payload).unwrap());
+            let (clear, received) = rx.open_counted(Input::Shared(&packet)).unwrap();
+            assert_eq!(received, counter);
+            assert_eq!(clear.as_ref(), payload);
+            scratch = packet;
+        }
+    }
+
     #[test]
     fn socket_input_borrows_plaintext_and_shares_replay_state() {
         let mut tx = Sender::new(3, &[17; 32]).unwrap();

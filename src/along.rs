@@ -292,6 +292,22 @@ struct Incoming {
     serial: u16,
     repeat: Option<Vec<u8>>,
 }
+// The systematic packet borrows the already-authenticated input. Only
+// symbols solved from independent repair equations need owned storage.
+#[derive(Default)]
+pub(crate) struct Arrivals<'a> {
+    pub direct: Option<Frame<'a>>,
+    pub recovered: Vec<Vec<u8>>,
+}
+
+fn encoded(frame: Frame<'_>) -> R<Vec<u8>> {
+    Ok(crate::encode(&crate::Packet {
+        frame,
+        report_requested: false,
+        fields: Vec::new(),
+    })?)
+}
+
 impl Incoming {
     fn source(&self, id: u64) -> Option<&[u8]> {
         if id + KEEP < self.next {
@@ -316,9 +332,9 @@ impl Incoming {
             self.missing.pop_first();
         }
     }
-    fn save(&mut self, id: u64, data: &[u8], out: &mut Vec<Vec<u8>>) -> R<()> {
+    fn save<'a>(&mut self, id: u64, data: &'a [u8]) -> R<Option<Frame<'a>>> {
         if id + KEEP < self.next || self.source(id).is_some() {
-            return Ok(());
+            return Ok(None);
         }
         if data.len() + 2 > MAX_WIDTH {
             return Err("sliding source length".into());
@@ -326,20 +342,18 @@ impl Incoming {
         // A SOURCE may carry the short DATA form even on a full-header
         // session. Keep the original bytes for future equations.
         let delivered = match decode(data)?.frame {
-            Frame::Data { seq, .. } | Frame::Fragment { seq, .. } => {
+            frame @ (Frame::Data { seq, .. } | Frame::Fragment { seq, .. }) => {
                 self.seq = self.seq.max(u64::from(seq));
-                data.to_vec()
+                frame
             }
             Frame::Other { kind: 20, body } if body.len() >= 3 => {
                 let end = u32::from_be_bytes([0, body[0], body[1], body[2]]);
                 let seq = nearest(self.seq, end, 24);
                 self.seq = self.seq.max(seq);
-                let mut full = Vec::with_capacity(body.len() + 4);
-                full.push(1);
-                full.extend(((body.len() - 3) as u16).to_be_bytes());
-                full.extend((seq as u32).to_be_bytes());
-                full.extend(&body[3..]);
-                full
+                Frame::Data {
+                    seq: seq as u32,
+                    payload: &body[3..],
+                }
             }
             _ => return Err("invalid sliding source".into()),
         };
@@ -350,7 +364,6 @@ impl Incoming {
             }
         }
         self.rows.retain(|e| !e.unknown.is_empty());
-        out.push(delivered);
         let index = (id % KEEP) as usize;
         if index >= self.data.len() {
             self.data.resize_with(index + 1, Default::default);
@@ -362,13 +375,19 @@ impl Incoming {
         // most MAX_WIDTH even if the next source is slightly larger.
         slot.reserve_exact(data.len().next_multiple_of(64));
         slot.extend_from_slice(data);
+        Ok(Some(delivered))
+    }
+    fn restore(&mut self, id: u64, data: &[u8], out: &mut Vec<Vec<u8>>) -> R<()> {
+        if let Some(frame) = self.save(id, data)? {
+            out.push(encoded(frame)?);
+        }
         Ok(())
     }
     fn solve(&mut self, out: &mut Vec<Vec<u8>>) -> R<()> {
         while let Some(eq) = self.rows.iter().find(|r| r.unknown.len() == 1) {
             let (&id, &c) = eq.unknown.first_key_value().unwrap();
             let data = recover(1, &[(vec![c], eq.value.clone())]).map_err(|_| "repair")?;
-            self.save(id, unpack_symbol(&data[0]).map_err(|_| "symbol")?, out)?;
+            self.restore(id, unpack_symbol(&data[0]).map_err(|_| "symbol")?, out)?;
         }
         if self.rows.len() < 2 {
             return Ok(());
@@ -400,16 +419,16 @@ impl Incoming {
             .collect();
         if let Ok(solved) = recover(ids.len(), &rows) {
             for (id, value) in ids.into_iter().zip(solved) {
-                self.save(id, unpack_symbol(&value).map_err(|_| "symbol")?, out)?;
+                self.restore(id, unpack_symbol(&value).map_err(|_| "symbol")?, out)?;
             }
         }
         Ok(())
     }
-    fn input(&mut self, kind: u8, body: &[u8], now: Instant) -> R<Vec<Vec<u8>>> {
+    fn input<'a>(&mut self, kind: u8, body: &'a [u8], now: Instant) -> R<Arrivals<'a>> {
         if body.len() < 4 {
             return Err("short sliding frame".into());
         }
-        let mut ready = Vec::new();
+        let mut ready = Arrivals::default();
         let latest = self.next.saturating_sub(1);
         if kind == 23 {
             let id = nearest(
@@ -418,7 +437,7 @@ impl Incoming {
                 24,
             );
             self.advance(id, now);
-            self.save(id, &body[3..], &mut ready)?;
+            ready.direct = self.save(id, &body[3..])?;
         } else {
             if !(6..=MAX_WIDTH + 4).contains(&body.len()) {
                 return Err("repair length".into());
@@ -458,7 +477,7 @@ impl Incoming {
         }
         self.rows
             .retain(|e| e.unknown.keys().all(|n| *n + KEEP >= self.next));
-        self.solve(&mut ready)?;
+        self.solve(&mut ready.recovered)?;
         Ok(ready)
     }
     fn request(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
@@ -528,10 +547,10 @@ impl Along {
         self.rx.request(now, &mut out);
         Ok(out)
     }
-    pub fn receive(&mut self, kind: u8, body: &[u8], now: Instant) -> R<Vec<Vec<u8>>> {
+    pub fn receive<'a>(&mut self, kind: u8, body: &'a [u8], now: Instant) -> R<Arrivals<'a>> {
         if kind == 13 {
             self.tx.answer(body, &mut self.extra)?;
-            Ok(vec![])
+            Ok(Arrivals::default())
         } else {
             self.rx.input(kind, body, now)
         }
@@ -541,9 +560,43 @@ impl Along {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Arrivals<'_> {
+        fn into_frames(mut self) -> Vec<Vec<u8>> {
+            if let Some(direct) = self.direct {
+                self.recovered.insert(0, encoded(direct).unwrap());
+            }
+            self.recovered
+        }
+    }
     fn source(i: u8) -> Vec<u8> {
         vec![1, 0, 1, 0, 0, 0, i, i]
     }
+    #[test]
+    fn direct_short_source_can_unlock_an_older_owned_repair() {
+        let mut tx = Outgoing::default();
+        let mut rx = Incoming::default();
+        let t = Instant::now();
+        let first = tx.push(vec![20, 0, 0, 1, 1], t).unwrap().remove(0);
+        let second = tx.push(vec![20, 0, 0, 2, 2], t).unwrap().remove(0);
+        let mut repairs = Vec::new();
+        tx.repairs(1, 2, 1, tx.budget, &mut repairs).unwrap();
+        let pending = rx.input(24, &repairs[0][1..], t).unwrap();
+        assert!(pending.direct.is_none() && pending.recovered.is_empty());
+        let got = rx.input(23, &second[1..], t).unwrap();
+        assert_eq!(
+            got.direct,
+            Some(Frame::Data {
+                seq: 2,
+                payload: &[2]
+            })
+        );
+        assert_eq!(got.recovered, [source(1)]);
+        assert_eq!(got.into_frames(), [source(2), source(1)]);
+        assert_eq!(rx.source(1), Some(&second[4..]));
+        let late = rx.input(23, &first[1..], t).unwrap();
+        assert!(late.direct.is_none() && late.recovered.is_empty());
+    }
+
     #[test]
     fn cursors_match_strict_windows_after_eviction_and_idle() {
         let mut s = Outgoing::default();
@@ -587,7 +640,7 @@ mod tests {
         let input = |r: &mut Incoming, id: u32, value| {
             let mut body = id.to_be_bytes()[1..].to_vec();
             body.extend(source(value));
-            r.input(23, &body, t).unwrap()
+            r.input(23, &body, t).unwrap().into_frames()
         };
         assert_eq!(input(&mut rx, 0, 1), [source(1)]);
         assert_eq!(input(&mut rx, KEEP as u32 - 1, 2), [source(2)]);
@@ -617,13 +670,24 @@ mod tests {
             .map(|i| tx.push(source(i), t).unwrap().remove(0))
             .collect();
         for i in [0, 3, 1] {
-            assert_eq!(rx.input(23, &inputs[i][1..], t).unwrap(), [source(i as u8)]);
+            assert_eq!(
+                rx.input(23, &inputs[i][1..], t).unwrap().into_frames(),
+                [source(i as u8)]
+            );
         }
         let mut repairs = Vec::new();
         tx.repairs(start + 3, 4, 1, tx.budget, &mut repairs)
             .unwrap();
-        assert_eq!(rx.input(24, &repairs[0][1..], t).unwrap(), [source(2)]);
-        assert!(rx.input(23, &inputs[2][1..], t).unwrap().is_empty());
+        assert_eq!(
+            rx.input(24, &repairs[0][1..], t).unwrap().into_frames(),
+            [source(2)]
+        );
+        assert!(
+            rx.input(23, &inputs[2][1..], t)
+                .unwrap()
+                .into_frames()
+                .is_empty()
+        );
         assert_eq!(rx.source(start + 2), Some(source(2).as_slice()));
     }
 
@@ -645,15 +709,15 @@ mod tests {
         tx.repairs(4, 5, 4, tx.budget, &mut repairs).unwrap();
         let mut got = vec![];
         for i in [4, 1, 3] {
-            got.extend(rx.input(23, &frames[i][1..], t).unwrap());
+            got.extend(rx.input(23, &frames[i][1..], t).unwrap().into_frames());
         }
         for r in repairs {
-            got.extend(rx.input(24, &r[1..], t).unwrap());
+            got.extend(rx.input(24, &r[1..], t).unwrap().into_frames());
         }
         got.sort();
         assert_eq!(got, (0..5).map(source).collect::<Vec<_>>());
         for f in frames {
-            assert!(rx.input(23, &f[1..], t).unwrap().is_empty());
+            assert!(rx.input(23, &f[1..], t).unwrap().into_frames().is_empty());
         }
         assert!(rx.missing.is_empty());
     }
@@ -664,14 +728,20 @@ mod tests {
         let mut b = Along::default();
         a.push(source(0), t).unwrap();
         let frame = a.push(source(1), t).unwrap().remove(0);
-        assert_eq!(b.receive(23, &frame[1..], t).unwrap(), [source(1)]);
+        assert_eq!(
+            b.receive(23, &frame[1..], t).unwrap().into_frames(),
+            [source(1)]
+        );
         let request = b.due(t + ASK).unwrap().remove(0);
         assert_eq!(request, [13, 1, 0, 1, 0, 0, 0, 1, 1]);
         a.receive(13, &request[1..], t).unwrap();
         let n = a.extra.len();
         a.receive(13, &request[1..], t).unwrap();
         assert_eq!(a.extra.len(), n);
-        assert_eq!(b.receive(24, &a.extra[0][1..], t).unwrap(), [source(0)]);
+        assert_eq!(
+            b.receive(24, &a.extra[0][1..], t).unwrap().into_frames(),
+            [source(0)]
+        );
         assert!(b.due(t + ASK * 2).unwrap().is_empty());
     }
     #[test]

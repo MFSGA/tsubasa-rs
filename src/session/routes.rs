@@ -73,6 +73,7 @@ pub(super) struct Routes {
     busy: Option<Instant>,
     began: Option<Instant>,
     crossed: u64,
+    wire_buffer: Vec<u8>,
 }
 impl Default for Routes {
     fn default() -> Self {
@@ -102,6 +103,7 @@ impl Default for Routes {
             busy: None,
             began: None,
             crossed: 0,
+            wire_buffer: Vec::new(),
         }
     }
 }
@@ -444,7 +446,10 @@ impl Session {
         if !self.reports.confirmed() || frame[0] & 0x40 != 0 {
             r.path.mark(&mut frame);
         }
-        let (wire, ctr) = self.tx.seal_counted(id, &frame).map_err(|_| "seal")?;
+        let (wire, ctr) = self
+            .tx
+            .seal_into(id, &frame, std::mem::take(&mut self.routes.wire_buffer))
+            .map_err(|_| "seal")?;
         Ok(Sealed {
             wire,
             ctr,
@@ -504,6 +509,11 @@ impl Session {
             p.start_at(self.routes.epoch);
         }
         r.path.record_at(ctr, &wire, carries, now);
+        // Retain one ordinary MTU-sized buffer. Large probes and bursts
+        // must not multiply the idle memory cost per peer.
+        if wire.capacity() <= 2048 && wire.capacity() > self.routes.wire_buffer.capacity() {
+            self.routes.wire_buffer = wire;
+        }
         if frame[0] & 0x40 != 0 {
             self.routes.asked(id, now);
         }
@@ -523,6 +533,27 @@ struct Sealed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_one_sent_packet_but_release_large_allocations() {
+        let (mut session, _) = migration::streams_pair();
+        let now = Instant::now();
+        let normal = session.seal_for_send(0, vec![0; 1200], false).unwrap();
+        let ptr = normal.wire.as_ptr();
+        let capacity = normal.wire.capacity();
+        session.record_write(0, normal, now);
+        let small = session.seal_for_send(0, vec![0; 64], false).unwrap();
+        assert_eq!(small.wire.as_ptr(), ptr);
+        assert_eq!(session.routes.wire_buffer.capacity(), 0);
+        let other = session.seal_for_send(0, vec![0; 32], false).unwrap();
+        assert_ne!(other.wire.as_ptr(), ptr);
+        session.record_write(0, small, now);
+        session.record_write(0, other, now);
+        assert_eq!(session.routes.wire_buffer.capacity(), capacity);
+        let large = session.seal_for_send(0, vec![0; 4096], false).unwrap();
+        session.record_write(0, large, now);
+        assert_eq!(session.routes.wire_buffer.capacity(), 0);
+    }
+
     #[test]
     fn avoid_silent_and_lossy_paths() {
         let mut routes = Routes::default();

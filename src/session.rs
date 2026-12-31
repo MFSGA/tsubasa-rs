@@ -1,5 +1,4 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
-use crate::auth::Input;
 mod brief;
 mod carried;
 pub use carried::LineEstimate;
@@ -7,6 +6,7 @@ mod datagrams;
 mod declaration;
 mod every;
 pub use datagrams::DatagramStats;
+use datagrams::{Datagrams, Message};
 mod migration;
 mod stream;
 pub use migration::StreamPeer;
@@ -29,7 +29,7 @@ pub use routes::{KeepOpen, PathMetrics};
 mod upgrade;
 use crate::{
     Frame, Packet,
-    auth::{Receiver, Sender},
+    auth::{Input, Receiver, Sender},
     decode, encode,
     negotiation::{negotiate, parse_offer, validate_timestamp},
     reassembly::Reassembler,
@@ -43,6 +43,7 @@ pub use hybrid::{HybridCache, HybridResponder, dial_hybrid};
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use std::{
+    borrow::Cow,
     net::{SocketAddr, UdpSocket},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -655,6 +656,15 @@ impl Session {
         input: Input<'_>,
         addr: Option<SocketAddr>,
     ) -> R<Vec<(u32, Vec<u8>)>> {
+        self.receive_view(input, addr).map(Datagrams::into_owned)
+    }
+    // Socket owners can send a direct payload before reusing the receive
+    // slot. The public API still returns independent, owned datagrams.
+    pub(crate) fn receive_view<'a>(
+        &mut self,
+        input: Input<'a>,
+        addr: Option<SocketAddr>,
+    ) -> R<Datagrams<'a>> {
         // Arrival timestamps exclude our own decoding and report processing.
         let now = Instant::now();
         let wire = input.as_ref();
@@ -662,22 +672,38 @@ impl Session {
             && let Some(keys) = &mut self.retry_keys
         {
             self.replies.extend(keys.answer(wire)?);
-            return Ok(vec![]);
+            return Ok(Datagrams::default());
         }
         let len = wire.len();
         let (bytes, ctr) = self.rx.open_counted(input).map_err(|_| "open")?;
+        match bytes {
+            Cow::Borrowed(raw) => self.receive_plain(raw, addr, now, len, ctr),
+            Cow::Owned(raw) => {
+                let data = self.receive_plain(&raw, addr, now, len, ctr)?;
+                Ok(Datagrams::from(data.into_owned()))
+            }
+        }
+    }
+    fn receive_plain<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        addr: Option<SocketAddr>,
+        now: Instant,
+        len: usize,
+        ctr: u64,
+    ) -> R<Datagrams<'a>> {
         if !self.initiator && self.routes.handshake.is_zero() {
             self.routes.seed(self.started.elapsed());
         }
         self.retry_keys = None;
         if self.chain.is_some() {
-            self.respond_kem(&bytes)?;
-            return Ok(vec![]);
+            self.respond_kem(bytes)?;
+            return Ok(Datagrams::default());
         }
         if self.upgraded && bytes[0] & 63 == 14 {
             return Err("late KEM frame".into());
         }
-        let packet = decode(&bytes)?;
+        let packet = decode(bytes)?;
         let id = ((ctr >> 56) & 127) as usize;
         let changed = self.routes.learn(id, addr, ctr)?;
         self.long_received |= len >= 600;
@@ -788,7 +814,7 @@ impl Session {
             if active {
                 self.routes.received_on(id, now);
             }
-            return Ok(vec![]);
+            return Ok(Datagrams::default());
         }
         if matches!(
             packet.frame,
@@ -801,17 +827,19 @@ impl Session {
         ) {
             self.routes.received_on(id, now);
         }
-        let mut ready = Vec::new();
+        let mut ready = Datagrams::default();
         if let Some(along) = &mut self.along
             && let Frame::Other {
                 kind: kind @ (13 | 23 | 24),
                 body,
             } = packet.frame
         {
-            for inner in along.receive(kind, body, Instant::now())? {
-                if let Some(item) = self.deliver(decode(&inner)?.frame)? {
-                    ready.push(item)
-                }
+            let arrivals = along.receive(kind, body, Instant::now())?;
+            if let Some(frame) = arrivals.direct {
+                ready.first = self.deliver(frame)?;
+            }
+            for inner in arrivals.recovered {
+                ready.append(self.deliver(decode(&inner)?.frame)?);
             }
         } else if let Frame::Other {
             kind: kind @ (7 | 8 | 21 | 22),
@@ -820,22 +848,19 @@ impl Session {
         {
             if let Some(codec) = &mut self.fec {
                 for inner in codec.receive(kind, body)? {
-                    if let Some(item) = self.deliver(decode(&inner)?.frame)? {
-                        ready.push(item)
-                    }
+                    ready.append(self.deliver(decode(&inner)?.frame)?);
                 }
             } else if matches!(kind, 7 | 21)
                 && let Some(inner) = body.get(if kind == 7 { 6.. } else { 3.. })
-                && let Some(item) = self.deliver(decode(inner)?.frame)?
             {
-                ready.push(item);
+                ready.first = self.deliver(decode(inner)?.frame)?;
             }
-        } else if let Some(item) = self.deliver(packet.frame)? {
-            ready.push(item)
+        } else {
+            ready.first = self.deliver(packet.frame)?;
         }
         Ok(ready)
     }
-    fn deliver(&mut self, frame: Frame<'_>) -> R<Option<(u32, Vec<u8>)>> {
+    fn deliver<'a>(&mut self, frame: Frame<'a>) -> R<Option<Message<'a>>> {
         match &frame {
             Frame::Data { seq, .. } | Frame::Fragment { seq, .. } => {
                 self.highest_seq = self.highest_seq.max(u64::from(*seq))
@@ -843,13 +868,16 @@ impl Session {
             Frame::Other { kind: 20, body } if body.len() >= 3 => {
                 let seq = crate::nearest(self.highest_seq, brief::u24(body), 24);
                 self.highest_seq = self.highest_seq.max(seq);
-                return Ok(Some((seq as u32, body[3..].to_vec())));
+                return Ok(Some((seq as u32, Cow::Borrowed(&body[3..]))));
             }
             _ => {}
         }
         match frame {
-            Frame::Data { payload, seq } => Ok(Some((seq, payload.to_vec()))),
-            Frame::Fragment { seq, .. } => Ok(self.fragments.push(&frame)?.map(|data| (seq, data))),
+            Frame::Data { payload, seq } => Ok(Some((seq, Cow::Borrowed(payload)))),
+            Frame::Fragment { seq, .. } => Ok(self
+                .fragments
+                .push(&frame)?
+                .map(|data| (seq, Cow::Owned(data)))),
             _ => Ok(None),
         }
     }

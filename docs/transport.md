@@ -68,6 +68,14 @@ listener address since the first application socket selects the client peer.
 The wire listener requires authentication. Exposure and firewall policy
 are the caller's responsibility. See [incremental results](../interop/results/wire.md).
 
+The built-in socket loops forward ordinary DATA directly from the
+authenticated receive buffer before reading the next packet. Fragment
+reassembly and FEC recovery keep their own storage. A direct packet can
+also complete older repairs, which follow it in delivery order.
+`Session::receive` and `Session::receive_from` still return owned bytes
+and leave the caller's input unchanged. After a successful write, each
+session can retain one ciphertext buffer of at most 2 KiB for reuse.
+
 ## Streams
 
 The library exposes reliable byte streams. Use `HybridCache::dial_streams`

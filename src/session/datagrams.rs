@@ -1,7 +1,43 @@
-//! One ordinary UDP pacer across the active path set. The socket owner
+//! UDP delivery and pacing across the active path set. The socket owner
 //! can service control traffic and the receive side during pacing waits.
 use super::*;
 use std::{collections::VecDeque, time::Duration};
+
+pub(super) type Message<'a> = (u32, Cow<'a, [u8]>);
+
+// A direct DATA message may borrow the decrypted datagram. Reassembly
+// and repair can complete other messages whose storage must outlive
+// the decoder. Always deliver the direct message first.
+#[derive(Default)]
+pub(crate) struct Datagrams<'a> {
+    pub(super) first: Option<Message<'a>>,
+    rest: Vec<(u32, Vec<u8>)>,
+}
+impl Datagrams<'_> {
+    pub(crate) fn messages(&self) -> impl Iterator<Item = &[u8]> {
+        self.first
+            .iter()
+            .map(|(_, bytes)| bytes.as_ref())
+            .chain(self.rest.iter().map(|(_, bytes)| bytes.as_slice()))
+    }
+    pub(super) fn into_owned(mut self) -> Vec<(u32, Vec<u8>)> {
+        if let Some((seq, data)) = self.first {
+            self.rest.insert(0, (seq, data.into_owned()));
+        }
+        self.rest
+    }
+    pub(super) fn append(&mut self, item: Option<Message<'_>>) {
+        if let Some((seq, data)) = item {
+            self.rest.push((seq, data.into_owned()));
+        }
+    }
+}
+
+impl From<Vec<(u32, Vec<u8>)>> for Datagrams<'_> {
+    fn from(rest: Vec<(u32, Vec<u8>)>) -> Self {
+        Self { first: None, rest }
+    }
+}
 
 const MAX_WAIT: Duration = Duration::from_millis(50);
 const QUEUE: usize = 256;
@@ -189,6 +225,39 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn socket_views_borrow_only_direct_data_and_preserve_delivery_order() {
+        let (mut client, mut server) = migration::streams_pair();
+        server.along = Some(Default::default());
+        for packet in [
+            &[1u8, 0, 1, 0, 0, 0, 7, 42][..],
+            &[20, 0, 0, 7, 42],
+            &[23, 0, 0, 0, 20, 0, 0, 7, 42],
+        ] {
+            let mut wire = client.tx.seal(packet).unwrap();
+            let range = wire.as_ptr_range();
+            let mut view = server.receive_view(Input::Socket(&mut wire), None).unwrap();
+            let Some((7, Cow::Borrowed(raw))) = view.first else {
+                panic!("expected direct message")
+            };
+            assert!(range.contains(&raw.as_ptr()));
+            let repair = vec![13, 37];
+            view.append(Some((3, Cow::Borrowed(&repair))));
+            drop(repair);
+            assert_eq!(
+                view.messages().collect::<Vec<_>>(),
+                [&[42][..], &[13, 37][..]]
+            );
+            let owned = view.into_owned();
+            wire.fill(0);
+            assert_eq!(owned, [(7, vec![42]), (3, vec![13, 37])]);
+        }
+        let packet = client.tx.seal(&[20, 0, 0, 9, 15]).unwrap();
+        let original = packet.clone();
+        assert_eq!(server.receive(&packet).unwrap(), [(9, vec![15])]);
+        assert_eq!(packet, original);
+    }
+
     #[test]
     fn credit_trace() {
         let mut now = Instant::now();
