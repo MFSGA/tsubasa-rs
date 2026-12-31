@@ -175,3 +175,29 @@ All pairs returned 3,456 UDP echoes each.
 | Rust → Go | 407.709 | 0.0990 | 218.090 | 275.674 |
 | Go → Rust | 408.397 | 0.1005 | 196.473 | 349.578 |
 | Rust → Rust | 433.477 | 0.0850 | 222.415 | 320.826 |
+
+## End-to-end native Streams
+
+The [application test](../../README.md#native-application-matrix) passed
+all 27 process pairs. Each used a fresh credential and process startup.
+[Raw samples and medians](gateway/endpoints) include CPU time, peak
+resident memory and p50, p95 and p99 latency. Each pair verified 24 MiB
+of bulk TCP responses and 3,456 UDP replies over its three rounds.
+
+| Client → server | TCP Mbit/s | TCP p95 ms | UDP Mbit/s | UDP p95 ms |
+|---|---:|---:|---:|---:|
+| Go → Go | 826.722 | 0.1836 | 519.102 | 0.1191 |
+| Go → Rust | 486.836 | 0.1645 | 556.746 | 0.1131 |
+| Go → Mihomo | 643.816 | 0.1776 | 507.024 | 0.1193 |
+| Rust → Go | 538.284 | 0.1698 | 532.679 | 0.1087 |
+| Rust → Rust | 192.504 | 0.1186 | 524.355 | 0.0985 |
+| Rust → Mihomo | 520.266 | 0.1609 | 514.681 | 0.1173 |
+| Mihomo → Go | 582.488 | 0.2018 | 459.734 | 0.1451 |
+| Mihomo → Rust | 401.787 | 0.1689 | 420.608 | 0.1169 |
+| Mihomo → Mihomo | 359.81 | 0.1913 | 422.963 | 0.1521 |
+
+The [core suite](gateway/summary.csv) also covers loss, migration and
+restarts. Rust → Rust had the lowest median p95 on both transports,
+but its bulk TCP rates ranged from 179.736 to 470.485 Mbit/s. The
+Go → Go median was 826.722 Mbit/s. Each Rust fixture runs one Tokio
+I/O thread. Go and Mihomo have the normal Go runtime scheduler.

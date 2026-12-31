@@ -1,0 +1,4 @@
+client,server,round,first_ms,tcp_p50_ms,tcp_p95_ms,tcp_p99_ms,tcp_bytes,tcp_mbps,udp_p50_ms,udp_p95_ms,udp_p99_ms,udp_echoes,udp_mbps,client_cpu_ms,client_peak_mib,server_cpu_ms,server_peak_mib
+Rust,Mihomo,1,0.73,0.1311,0.1558,0.1786,8388608,522.217,0.0925,0.119,0.1549,1152,453.627,130,67.5,300,104.8
+Rust,Mihomo,2,0.796,0.1362,0.1609,0.1973,8388608,451.721,0.0928,0.1126,0.1482,1152,514.681,130,67.0,300,104.6
+Rust,Mihomo,3,0.842,0.1357,0.1695,0.1958,8388608,520.266,0.0929,0.1173,0.1346,1152,523.818,120,67.3,280,107.5

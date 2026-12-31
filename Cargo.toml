@@ -38,3 +38,7 @@ pulp = { version = "=0.22.3", optional = true, default-features = false, feature
 [[example]]
 name = "async_streams"
 required-features = ["transport"]
+
+[[example]]
+name = "gateway"
+required-features = ["profiles"]

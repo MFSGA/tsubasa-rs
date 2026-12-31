@@ -25,12 +25,14 @@ cargo test --locked --features transport --doc
 cargo test --locked --features profiles --test profiles
 python3 -B interop/profiles_schema.py
 cargo build --release --locked --features transport --example async_streams
+cargo build --release --locked --features profiles --example gateway
 cargo build --release --locked --bins --example streams --example migrate
 python3 interop/streams.py "$out/streams.csv"
 python3 interop/streams.py "$out/datagrams.csv" udp
 TSUBASA_TEST_TOKIO=1 python3 interop/streams.py "$out/tokio.csv"
 TSUBASA_TEST_TOKIO=1 python3 interop/streams.py "$out/tokio-udp.csv" udp
 python3 interop/migrate.py "$out/migration.csv"
+python3 -B interop/endpoint_matrix.py "$out/app" --clients Go Rust --servers Go Rust --rounds 1
 if [[ "$suite" == full ]]; then
     python3 interop/streams.py "$out/brief.csv" brief
     python3 interop/streams.py "$out/serial.csv" serial

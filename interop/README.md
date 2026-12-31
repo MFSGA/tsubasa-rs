@@ -485,3 +485,47 @@ the reference directory. Compare LICENSE and NOTICE with the pinned files.
 Run `./interop/check.sh`, the relevant `compare-*.sh` scripts and a new
 `./interop/batch.sh` run in the interop shell. Record the exact revision,
 test conditions and raw measurements alongside the updated implementation.
+
+## Native application matrix
+
+Run on Linux with `nix develop .#interop`. The [profile guide](../docs/profiles.md)
+lists the supported options. Use a local checkout of Mihomo containing
+the [pinned commit](mihomo.rev). The build scripts export the pinned Git
+trees, leaving both checkouts untouched.
+
+```sh
+git clone --no-checkout https://github.com/MetaCubeX/mihomo.git ../mihomo
+./interop/build-streams.sh
+./interop/build-mihomo.sh
+cargo build --locked --release --features profiles --example gateway
+python3 -B interop/endpoint_matrix.py target/endpoint-run
+```
+
+The default run makes three fresh process pairs per combination.
+Use `--clients Go Rust --servers Go Rust` to omit Mihomo. Set `MIHOMO_REF`
+for an alternate checkout or `MIHOMO_BIN` for an already built executable.
+The regular core suite runs one round of each Go and Rust combination.
+
+* Go embeds the pinned upstream `relay` API in [a fixed forwarder](gateway_oracle.go).
+  Rust uses the [Tokio example](../examples/gateway.rs). Both restrict
+  outbound dials to the local test address. The upstream UDP relay
+  commands are tested separately by the UDP matrix.
+* Mihomo runs as an unmodified executable. The client uses SOCKS5 and
+  the server permits only the destination IP and port. The runner allows
+  150 ms after binding for Mihomo to finish loading providers and start
+  forwarding. It uses fresh credentials in a temporary directory.
+* Each connection returns bytes inverted by the destination. The runner
+  checks all payloads and UDP sequence numbers. No application retries
+  are made. `first_ms` includes a five-byte request after the listener
+  opens. Lazy clients can include key derivation there. Preconnected
+  clients do this work before the measurement.
+* The timed workload sends 128 serial requests of 128 bytes over each
+  transport. TCP bulk uses four simultaneous streams of 2 MiB each.
+  UDP bulk uses 1,024 messages of 1,200 bytes at depth 16. Throughput
+  counts one direction of checked application data divided by the
+  complete echo duration in decimal Mbit/s. Percentiles are nearest rank.
+* The CSV records process CPU time over the workload after the first
+  exchange, with kernel clock-tick resolution. Peak resident memory
+  includes startup. Summary columns are medians across rounds. The
+  Python driver, local TCP forwarding, runtime thread counts and SOCKS
+  overhead affect these measurements. These are loopback results.
