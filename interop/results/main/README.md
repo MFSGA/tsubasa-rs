@@ -21,6 +21,24 @@ drop large packets 5 and 71 in both directions or every 512th large
 packet during migration. See [fixtures](../align/README.md) for details.
 Loopback scheduling, setup costs and brief bursts affect results.
 
+## Chimera integration
+
+The [full application matrix](chimera/README.md) covers both directions
+with Go, Rust, Mihomo and Chimera. All 48 rounds passed on Linux loopback.
+The table lists selected medians for native Streams. See the linked
+report for individual rounds, first-exchange timing, build revisions and
+separate UDP flow recovery checks.
+
+| Client → server | TCP Mbit/s | TCP p95 ms | UDP Mbit/s | UDP p95 ms |
+|---|---:|---:|---:|---:|
+| Go → Go | 693.083 | 0.2304 | 469.959 | 0.1299 |
+| Rust → Go | 450.351 | 0.1964 | 438.556 | 0.1333 |
+| Go → Rust | 323.531 | 0.1908 | 452.710 | 0.1165 |
+| Rust → Rust | 404.162 | 0.1710 | 480.555 | 0.1200 |
+| Chimera → Go | 394.183 | 0.2250 | 345.460 | 0.1728 |
+| Go → Chimera | 351.402 | 0.2046 | 387.767 | 0.1161 |
+| Chimera → Chimera | 156.436 | 0.1744 | 329.916 | 0.1355 |
+
 ## First sync after v314.67
 
 [Before](ref314/summary.csv) uses Rust fa67549 with the new Go binaries.

@@ -52,3 +52,10 @@ cargo test --locked --features profiles --test profiles
 After an intentional change to the generator and example objects, use
 `--write` to regenerate the schemas. Recheck the typed objects and run
 the interoperability suite before publishing consumer updates.
+
+## Chimera consumers
+
+The [Chimera guide](chimera.md) maps the proxy and listener settings into
+the host configurations. Validate both checkouts with the
+[consumer check](../interop/README.md#chimera-endpoints) when changing
+the transport pin, a schema or an example.

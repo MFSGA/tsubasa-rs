@@ -5,16 +5,18 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from contextlib import contextmanager
 
-from endpoint_traffic import Traffic, bind_pair, destination, summary
+from endpoint_traffic import HOST, Traffic, bind_pair, destination, summary
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = ("Go", "Rust", "Mihomo")
+DEFAULT = ("Go", "Rust", "Mihomo")
+NAMES = (*DEFAULT, "Chimera")
 
 
 def usage(process):
@@ -51,6 +53,28 @@ def config(role, port, password):
     return obj
 
 
+def chimera_inbound(settings):
+    return {
+        "protocol": settings["type"], "tag": settings["name"],
+        "listen": settings["listen"], "port": settings["port"],
+        "settings": {k: v for k, v in settings.items()
+                     if k not in ("name", "type", "listen", "port")},
+    }
+
+
+def chimera_config(settings, target):
+    return {
+        "inbounds": [chimera_inbound(settings)],
+        "outbounds": [{"protocol": "freedom", "tag": "local-test", "settings": {
+            "finalRules": [
+                {"action": "allow", "network": ["tcp", "udp"],
+                 "ip": ["127.0.0.1/32"], "port": target},
+                {"action": "block"},
+            ],
+        }}],
+    }
+
+
 @contextmanager
 def endpoint(kind, role, root, port, target, app, password, options):
     work = root / role
@@ -73,13 +97,29 @@ def endpoint(kind, role, root, port, target, app, password, options):
             settings = {"listeners": [settings],
                         "rules": [f"AND,((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{target})),DIRECT", "MATCH,REJECT"]}
         settings.update({"mode": "rule", "log-level": "error"})
+    elif kind == "Chimera" and client:
+        cmd = [options.chimera_client.resolve(), "-d", work, "-c", path]
+        settings = {
+            "socks-port": app, "bind-address": "127.0.0.1", "allow-lan": False,
+            "mode": "rule", "log-level": "error", "dns": {"enable": False},
+            "proxies": [settings], "rules": ["MATCH,tsubasa-local"],
+        }
+    elif kind == "Chimera":
+        cmd = [options.chimera_server.resolve(), "-c", path]
+        settings = chimera_config(settings, target)
     else:
         raise ValueError(kind)
     path.write_text(json.dumps(settings))
+    with running(kind, role, work, cmd, app if client else port, password, env) as process:
+        yield process
+
+
+@contextmanager
+def running(kind, role, work, cmd, port, password, env=None):
     with (work / "run.log").open("w+") as log:
         process = subprocess.Popen(cmd, cwd=work, env=env, stdout=log, stderr=log)
         try:
-            wait_for_port(process, app if client else port, "tcp" if client else "udp")
+            wait_for_port(process, port, "tcp" if role == "client" else "udp")
             if kind == "Mihomo":
                 # hub/executor binds before loading providers, runtime.GC and
                 # tunnel.OnRunning. A bound listener can still drop requests.
@@ -101,30 +141,64 @@ def endpoint(kind, role, root, port, target, app, password, options):
                     process.wait()
 
 
+@contextmanager
+def processes(client, server, options, target):
+    with tempfile.TemporaryDirectory() as name:
+        root = Path(name)
+        password = secrets.token_hex(24)
+        t1, u1 = bind_pair()
+        t2, u2 = bind_pair()
+        port, app = t1.getsockname()[1], t2.getsockname()[1]
+        for s in (t1, u1, t2, u2):
+            s.close()
+        args = root, port, target, app, password, options
+        with endpoint(server, "server", *args) as listener, endpoint(client, "client", *args) as peer:
+            yield app, peer, listener
+
+
+def check_oversize(server, options):
+    """One oversized reply may be lost. The same association must still work."""
+    with socket.socket(type=socket.SOCK_DGRAM) as dst, socket.socket(type=socket.SOCK_DGRAM) as app:
+        for sock in (dst, app):
+            sock.bind((HOST, 0))
+            sock.settimeout(3)
+        with processes("Go", server, options, dst.getsockname()[1]) as (port, _, _):
+            app.connect((HOST, port))
+            app.send(b"open")
+            request, source = dst.recvfrom(65536)
+            if request != b"open":
+                raise ValueError("unexpected first datagram")
+            # Upstream refuses to fragment a packet with the QUIC fixed bit.
+            dst.sendto(b"\x40" * 4096, source)
+            dst.sendto(b"after", source)
+            if app.recv(65536) != b"after":
+                raise ValueError("expected just the short reply after the oversize")
+            app.send(b"same")
+            if dst.recvfrom(65536) != (b"same", source):
+                raise ValueError("target socket changed")
+            dst.sendto(b"last", source)
+            if app.recv(65536) != b"last":
+                raise ValueError("follow-up response")
+    print(f"Go -> {server} oversize dropped, same socket, two short replies", flush=True)
+    return {"client": "Go", "server": server, "oversize_bytes": 4096,
+            "oversize_received": 0, "same_socket": True, "short_replies": 2}
+
+
 def run(client, server, options, target):
     for i in range(options.rounds):
-        with tempfile.TemporaryDirectory() as name:
-            root = Path(name)
-            password = secrets.token_hex(24)
-            t1, u1 = bind_pair()
-            t2, u2 = bind_pair()
-            port, app = t1.getsockname()[1], t2.getsockname()[1]
-            for s in (t1, u1, t2, u2):
-                s.close()
-            args = root, port, target, app, password, options
-            with endpoint(server, "server", *args) as listener, endpoint(client, "client", *args) as peer:
-                flow = Traffic(app, target, client not in ("Rust", "Go"))
-                # All processes complete a checked request before CPU and
-                # steady-state samples. Some clients derive keys lazily.
-                first = flow.prime()
-                before = [usage(p)[0] for p in (peer, listener)]
-                row = {"client": client, "server": server, "round": i + 1, "first_ms": first,
-                       **flow.tcp(options.kib * 1024), **flow.udp()}
-                for key, old, proc in zip(("client", "server"), before, (peer, listener)):
-                    cpu, peak = usage(proc)
-                    row[key + "_cpu_ms"] = round((cpu - old) * 1000)
-                    row[key + "_peak_mib"] = round(peak, 1)
-                yield row
+        with processes(client, server, options, target) as (app, peer, listener):
+            flow = Traffic(app, target, client not in ("Rust", "Go"))
+            # All processes complete a checked request before CPU and
+            # steady-state samples. Some clients derive keys lazily.
+            first = flow.prime()
+            before = [usage(p)[0] for p in (peer, listener)]
+            row = {"client": client, "server": server, "round": i + 1, "first_ms": first,
+                   **flow.tcp(options.kib * 1024), **flow.udp()}
+            for key, old, proc in zip(("client", "server"), before, (peer, listener)):
+                cpu, peak = usage(proc)
+                row[key + "_cpu_ms"] = round((cpu - old) * 1000)
+                row[key + "_peak_mib"] = round(peak, 1)
+            yield row
 
 
 def write(path, rows):
@@ -137,12 +211,20 @@ def write(path, rows):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path)
-    parser.add_argument("--clients", nargs="+", choices=NAMES, default=NAMES)
-    parser.add_argument("--servers", nargs="+", choices=NAMES, default=NAMES)
+    parser.add_argument("--clients", nargs="+", choices=NAMES, default=DEFAULT)
+    parser.add_argument("--servers", nargs="+", choices=NAMES, default=DEFAULT)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--kib", type=int, default=2048)
     parser.add_argument("--mihomo", type=Path, default=os.environ.get("MIHOMO_BIN", "target/mihomo"))
+    parser.add_argument("--chimera-client", type=Path, default=os.environ.get("CHIMERA_CLIENT_BIN"))
+    parser.add_argument("--chimera-server", type=Path, default=os.environ.get("CHIMERA_SERVER_BIN"))
+    parser.add_argument("--check-oversize", action="store_true",
+                        help="also check UDP flow recovery using a fresh Go client per server")
     args = parser.parse_args()
+    if "Chimera" in args.clients and not args.chimera_client:
+        parser.error("set --chimera-client or CHIMERA_CLIENT_BIN")
+    if "Chimera" in args.servers and not args.chimera_server:
+        parser.error("set --chimera-server or CHIMERA_SERVER_BIN")
     if not (1 <= args.rounds <= 100 and 1 <= args.kib <= 65536):
         parser.error("expect 1..100 rounds of 1..65536 KiB per flow")
     args.out.mkdir(parents=True)
@@ -161,6 +243,8 @@ def main():
                 write(args.out / f"{client}-{server}.csv", pair)
                 rows.extend(pair)
     write(args.out / "summary.csv", list(summary(rows)))
+    if args.check_oversize:
+        write(args.out / "oversize.csv", [check_oversize(s, args) for s in args.servers])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+client,server,round,first_ms,tcp_p50_ms,tcp_p95_ms,tcp_p99_ms,tcp_bytes,tcp_mbps,udp_p50_ms,udp_p95_ms,udp_p99_ms,udp_echoes,udp_mbps,client_cpu_ms,client_peak_mib,server_cpu_ms,server_peak_mib
+Mihomo,Mihomo,1,90.98,0.1583,0.1974,0.2312,8388608,400.606,0.1369,0.1811,0.213,1152,410.797,310,124.9,330,107.7
+Mihomo,Mihomo,2,80.241,0.1792,0.2583,0.293,8388608,366.124,0.1237,0.184,0.9979,1152,391.514,300,124.6,320,105.1
+Mihomo,Mihomo,3,78.996,0.1649,0.2199,0.2597,8388608,357.416,0.1394,0.2093,0.9233,1152,410.485,320,125.0,320,107.5

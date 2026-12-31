@@ -82,18 +82,21 @@ def destination():
                 job.result()
 
 
-def ipv4(port):
-    return b"\x01" + socket.inet_aton(HOST) + struct.pack("!H", port)
+def socks_address(port, ip=HOST):
+    kind, family = (4, socket.AF_INET6) if ":" in ip else (1, socket.AF_INET)
+    return bytes([kind]) + socket.inet_pton(family, ip) + struct.pack("!H", port)
 
 
-def socks(conn, command, port):
+def socks(conn, command, port, ip=HOST):
     conn.sendall(b"\x05\x01\x00")
     if exact(conn, 2) != b"\x05\x00":
         raise ValueError("SOCKS5 method")
-    conn.sendall(bytes([5, command, 0]) + ipv4(port))
+    conn.sendall(bytes([5, command, 0]) + socks_address(port, ip))
     version, status, reserved, kind = exact(conn, 4)
-    if (version, status, reserved) != (5, 0, 0):
-        raise ValueError(f"SOCKS5 command {command} returned {status}")
+    if (version, reserved) != (5, 0):
+        raise ValueError("SOCKS5 response")
+    if status:
+        raise ConnectionRefusedError(f"SOCKS5 command {command} returned {status}")
     if kind == 1:
         host = socket.inet_ntop(socket.AF_INET, exact(conn, 4))
     elif kind == 4:
@@ -177,7 +180,7 @@ class Traffic:
                 host, port = socks(control, 3, sock.getsockname()[1])
                 if host not in (HOST, "0.0.0.0", "::", "::1", "::ffff:127.0.0.1"):
                     raise ValueError("non-local SOCKS5 relay")
-                header = b"\0\0\0" + ipv4(self.target)
+                header = b"\0\0\0" + socks_address(self.target)
             sock.connect((HOST, port))
             sock.settimeout(3)
             samples = []

@@ -529,3 +529,54 @@ The regular core suite runs one round of each Go and Rust combination.
   includes startup. Summary columns are medians across rounds. The
   Python driver, local TCP forwarding, runtime thread counts and SOCKS
   overhead affect these measurements. These are loopback results.
+
+## Chimera endpoints
+
+Use [the integration guide](../docs/chimera.md) to build the two binaries.
+The runner starts its own isolated processes on Linux. It needs no running
+proxy or HTTP server. Set the checkout paths to the two source trees.
+Run from this repository with the interop shell and the three native
+fixtures built as above.
+
+```sh
+client=../Chimera_Client
+server=../Chimera_Server
+python3 -B interop/consumer_profiles.py "$client" "$server"
+export CHIMERA_CLIENT_BIN="$client/target/release/clash-rs"
+export CHIMERA_SERVER_BIN="$server/target/release/chimera_server_app"
+python3 -B interop/endpoint_matrix.py target/chimera-run \
+  --clients Go Rust Mihomo Chimera --servers Go Rust Mihomo Chimera --check-oversize
+```
+
+The profile check compares both Cargo locks, the pinned and local JSON
+Schemas, and the actual YAML and JSON examples. It also tests invalid
+entries. The benchmark uses a temporary password, random ports, a local
+SOCKS5 client and an exact destination allow rule on Chimera Server.
+`--check-oversize` starts an additional Go client for each selected
+server and injects a 4,096-byte reply with the QUIC fixed bit. The test
+requires the next two short replies to arrive on the same UDP association.
+
+For a focused client change use `--clients Chimera --servers Go --rounds 1`.
+For a listener change use `--clients Go --servers Chimera --rounds 1`.
+Use full matrices for transport changes and release comparisons.
+Each output directory must be new.
+
+To test the example files themselves, run each case in a fresh Linux
+network namespace with user namespaces enabled, util-linux and iproute2.
+Only the new namespace's loopback interface is brought up. The IPv4
+test replaces just the example secret. The IPv6 variant also changes the
+peer, listener and allowed destination to `::1` and enables IPv6 on the
+client. The SOCKS5 front end remains on IPv4. Both tests check that the
+two allowed transports still work after a request to a forbidden port.
+
+```sh
+for ip in 127.0.0.1 ::1; do
+  unshare --user --map-root-user --net -- bash -ec '
+    ip link set lo up
+    exec python3 -B interop/chimera_samples.py "$@"
+  ' samples "$client" "$server" "$ip" || exit 1
+done
+```
+
+Read the [sample results](results/main/chimera/README.md) for the
+measured revisions and coverage.

@@ -1,0 +1,4 @@
+client,server,round,first_ms,tcp_p50_ms,tcp_p95_ms,tcp_p99_ms,tcp_bytes,tcp_mbps,udp_p50_ms,udp_p95_ms,udp_p99_ms,udp_echoes,udp_mbps,client_cpu_ms,client_peak_mib,server_cpu_ms,server_peak_mib
+Chimera,Go,1,132.631,0.1491,0.2064,0.2365,8388608,410.638,0.129,0.198,0.2622,1152,346.579,280,81.5,350,76.6
+Chimera,Go,2,151.393,0.176,0.231,0.4218,8388608,386.573,0.1121,0.1312,0.1626,1152,336.506,280,81.5,370,76.4
+Chimera,Go,3,152.022,0.1606,0.225,0.2621,8388608,394.183,0.12,0.1728,0.1802,1152,345.46,280,81.4,360,77.0

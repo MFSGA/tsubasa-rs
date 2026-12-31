@@ -11,6 +11,13 @@ Wire and incremental reports below used v314.03 (9d26211).
   fixtures. Tests cover wrong keys, modified handshake responses and replay.
 - Both Rust commands interoperate with their upstream counterparts under
   the [recorded loopback conditions](interop/README.md).
+- The [UDP preview](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.1.0-alpha.1)
+  passed native relay checks on Linux x86-64 and ARM64, Windows x86-64
+  and macOS ARM64. Each runner checked seven packet sizes.
+- The [Chimera integration](docs/chimera.md) is an optional feature in
+  the linked client and server revisions. The [application tests](interop/results/main/chimera/README.md)
+  exercised TCP and UDP with Go, Rust, Mihomo and both Chimera binaries
+  on Linux. The examples also passed on isolated IPv4 and IPv6 loopback.
 - The [incremental report](interop/results/wire.md) records delivery,
   path outages, link sizing and Streams with Go→Go as a control.
 - The [Streams and transport comparisons](interop/results/align/README.md)
@@ -69,9 +76,10 @@ Wire and incremental reports below used v314.03 (9d26211).
   reference decisions. Long-running tests on physically distinct networks
   are still outstanding.
   The embedding application must implement target policy and connections.
-  Chimera Client and Server have not been linked or deployed.
-- The commands accept explicit IP endpoints. Full
-  configuration compatibility, TUN, cross-platform testing and real
-  network performance have not been validated.
+  The Chimera adapters support a [subset of Mihomo fields](docs/profiles.md).
+  The integration has not been deployed or validated across host platforms.
+- The commands accept explicit IP endpoints. Other operating systems
+  still need coverage beyond the preview smoke tests. WAN performance
+  and full configuration compatibility remain unverified. TUN is out of scope.
 - Independent security and license review remain outstanding. No external
   deployment or production use has been validated.

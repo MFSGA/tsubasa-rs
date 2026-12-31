@@ -1,0 +1,70 @@
+# Tsubasa in Chimera
+
+The optional `tsubasa` Cargo feature adds a native Streams outbound to
+[Chimera Client](https://github.com/MFSGA/Chimera_Client/tree/62b624536e343426654753d6d2064aae26c602d1)
+and an inbound to [Chimera Server](https://github.com/MFSGA/Chimera_Server/tree/8d395187f21a77c873ad8d23d1885564ca9551ed).
+These integration revisions use the [same transport](https://github.com/MFSGA/tsubasa-rs/tree/507f7ccf84c5b2e5f3dd046e4e534403f071532e).
+The default builds omit the feature. Enabling it includes the
+[PolyForm Noncommercial dependency](../LICENSE).
+
+```mermaid
+flowchart LR
+    A["Application"] -->|"SOCKS5 on loopback"| C["Chimera Client"]
+    C -->|"Tsubasa Streams over UDP"| S["Chimera Server"]
+    S --> R{"Routing and Freedom rules"}
+    R -->|"Allow"| D["TCP or UDP target"]
+    R -->|"Deny"| B["Blackhole"]
+```
+
+## Try both ends on one machine
+
+Use the exact revisions linked above. From each checkout, enter its
+development shell with `nix develop` or use the repository's Rust toolchain.
+Copy the sample configurations outside the working trees. Replace the
+public password in both private copies with the same fresh secret.
+The examples bind only to loopback. The server permits a single destination,
+`127.0.0.1:9000`, on TCP and UDP.
+
+Start the server with a private copy of the
+[server example](https://github.com/MFSGA/Chimera_Server/blob/8d395187f21a77c873ad8d23d1885564ca9551ed/examples/tsubasa.json).
+
+```sh
+cargo build --release --locked -p chimera_server_app --no-default-features --features tsubasa,freedom-protection,traffic
+target/release/chimera_server_app -c /path/to/server.json --check
+target/release/chimera_server_app -c /path/to/server.json
+```
+
+Then start the client with a private copy of the
+[client example](https://github.com/MFSGA/Chimera_Client/blob/62b624536e343426654753d6d2064aae26c602d1/examples/tsubasa.yaml).
+
+```sh
+cargo build --release --locked -p clash-rs --no-default-features --features mixed_port,aws-lc-rs-crypto,tsubasa
+target/release/clash-rs -c /path/to/client.yaml -t
+target/release/clash-rs -c /path/to/client.yaml
+```
+
+With an HTTP test service on port 9000, check the route through SOCKS5.
+An empty `--noproxy` prevents the environment from bypassing the proxy
+for localhost.
+
+```sh
+curl --noproxy "" --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:9000/
+```
+
+## Configuration and lifecycle
+
+| Component | Matching settings and limits |
+| --- | --- |
+| Client | A [Mihomo-style proxy](../schemas/tsubasa-client.schema.json) in `proxies`. The client owns DNS, interface selection and socket protection. A network reset closes the session. A later request dials again. |
+| Server | A [Chimera inbound](https://github.com/MFSGA/Chimera_Server/blob/8d395187f21a77c873ad8d23d1885564ca9551ed/schemas/tsubasa-inbound.schema.json) with native [settings](../schemas/tsubasa-settings.schema.json). Use the tag for routing and a named user for per-user accounting. Credential changes require restarting the inbound. |
+| Wire | One authenticated session carries TCP streams and per-target UDP flows. A single oversized UDP message can be lost without losing the flow. |
+| Authorization | A successful handshake authenticates the account. The server decides which targets the account may reach. The example blocks all destinations except the test service. |
+
+The [profile guide](profiles.md) explains unsupported Mihomo fields. In
+particular these adapters use native framing, automatic sizing and one
+endpoint. They do not implement TUN. The separate stand-alone UDP relay
+commands operate in fixed-target mode. Use the
+[application matrix](../interop/README.md#chimera-endpoints) to compare
+the client and server with Go, the Rust gateway and Mihomo. See the
+[measurements and their limits](../interop/results/main/chimera/README.md)
+for the tested revisions.

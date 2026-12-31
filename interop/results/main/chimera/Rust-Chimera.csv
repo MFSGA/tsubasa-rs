@@ -1,0 +1,4 @@
+client,server,round,first_ms,tcp_p50_ms,tcp_p95_ms,tcp_p99_ms,tcp_bytes,tcp_mbps,udp_p50_ms,udp_p95_ms,udp_p99_ms,udp_echoes,udp_mbps,client_cpu_ms,client_peak_mib,server_cpu_ms,server_peak_mib
+Rust,Chimera,1,0.899,0.1294,0.174,0.2256,8388608,211.641,0.0905,0.1218,0.1682,1152,376.13,160,67.5,290,72.9
+Rust,Chimera,2,0.656,0.1249,0.1572,0.1674,8388608,177.723,0.1003,0.1314,0.1871,1152,335.121,150,67.3,280,72.7
+Rust,Chimera,3,0.782,0.153,0.2237,0.4648,8388608,133.584,0.095,0.1347,0.443,1152,390.227,170,67.2,310,72.8

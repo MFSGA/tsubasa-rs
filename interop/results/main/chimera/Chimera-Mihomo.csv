@@ -1,0 +1,4 @@
+client,server,round,first_ms,tcp_p50_ms,tcp_p95_ms,tcp_p99_ms,tcp_bytes,tcp_mbps,udp_p50_ms,udp_p95_ms,udp_p99_ms,udp_echoes,udp_mbps,client_cpu_ms,client_peak_mib,server_cpu_ms,server_peak_mib
+Chimera,Mihomo,1,105.542,0.1396,0.1739,0.1823,8388608,401.767,0.1,0.1265,0.1483,1152,386.109,310,80.9,370,104.7
+Chimera,Mihomo,2,161.586,0.156,0.2233,0.2396,8388608,321.324,0.1237,0.171,0.1977,1152,374.974,370,80.9,440,104.7
+Chimera,Mihomo,3,148.305,0.1484,0.2003,0.2546,8388608,383.52,0.1056,0.1322,0.1639,1152,383.625,330,81.0,400,105.3
