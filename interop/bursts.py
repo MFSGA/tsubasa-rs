@@ -1,6 +1,7 @@
 """Sixteen timed requests over a single stream and a delayed local UDP link."""
 import csv
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 import heapq
 import select
 from statistics import median
@@ -17,12 +18,13 @@ COLUMNS = ("client server run case echo_bytes p50_ms max_ms up_packets down_pack
 
 
 def trial(client, server, case, run, paired=False, rpc=False):
-    if HOST != "127.0.0.1" or case not in ("clean", "loss", "pause"):
+    rest = case in ("rest0", "rest1")
+    if HOST != "127.0.0.1" or (not rest and case not in ("clean", "loss", "pause")):
         raise ValueError("local fixture")
     with ExitStack() as stack:
         def launch(lang, role, addr):
             exe = "target/go-streams" if lang == "Go" else "target/release/examples/migrate"
-            p = subprocess.Popen([exe, role, addr, "rpc" if rpc else "quick" if paired else "bursts"], stdout=subprocess.PIPE, text=True)
+            p = subprocess.Popen([exe, role, addr, "rest" if rest else "rpc" if rpc else "quick" if paired else "bursts"], stdout=subprocess.PIPE, text=True)
             stack.callback(stop, p)
             return p
 
@@ -44,6 +46,11 @@ def trial(client, server, case, run, paired=False, rpc=False):
         small = [0, 0]
         queued = [0., 0.]
         resume = None
+        blocked = int(case[-1]) if rest else None
+        after = [0, 0]
+        resumed_bytes = [0, 0]
+        medium = [0, 0]
+        last_pass = after_at = None
         begin = time.monotonic()
         while c.poll() is None:
             now = time.monotonic()
@@ -84,6 +91,18 @@ def trial(client, server, case, run, paired=False, rpc=False):
                 port = dst if down else src
                 if not data[4] & 128 or path >= 2 or ports.setdefault(path, port) != port:
                     raise RuntimeError(("port changed", client, server, run, down, path, port, ports))
+                if rest and path == blocked:
+                    if now - begin >= 1:
+                        lost[down] += 1
+                        continue
+                    if not down:
+                        last_pass = now
+                if rest and now - begin > 20 and len(data) >= 400:
+                    # A lost packet may return as two shorter repair symbols.
+                    after[down] += 1
+                    resumed_bytes[down] += len(data)
+                    medium[down] += int(len(data) < 800)
+                    after_at = after_at or now
             if data[:4] != bytes(4) and len(data) >= 800 and (not paired or sid):
                 sid = sid or data[:4]
                 if data[:4] != sid:
@@ -120,20 +139,34 @@ def trial(client, server, case, run, paired=False, rpc=False):
                    *wire_bytes, *small, *(round(v * 1000, 3) for v in queued)]
             print(*row, flush=True)
             return row
-        if case == "pause":
+        if rest:
+            losses_ok = (sum(lost) > 0 and min(after) >= 8 and min(resumed_bytes) >= 8192 and last_pass is not None
+                         and after_at and after_at - last_pass > 20)
+        elif case == "pause":
             losses_ok = resume is not None and time.monotonic() >= resume and lost[1] > 0
         else:
             losses_ok = lost == [3 if case == "loss" else 0] * 2
         if (s.poll() is not None or c.returncode or line[:2] != ["bursts", str(size)]
                 or not sid or not losses_ok):
+            if rest:
+                raise RuntimeError((client, server, case, lost, after, resumed_bytes, medium, after_at, last_pass, line))
             raise RuntimeError((client, server, case, counts, lost, line, c.returncode, s.poll()))
         times = [int(v) / 1000 for v in line[2:18]]
         stats = line[18:] if client == "Rust" else [""] * 3
         extra = []
         if paired:
-            if len(set(ports.values())) != 2 or min(big) < 16:
+            if len(set(ports.values())) != 2 or min(big[d] + medium[d] // 2 for d in (0, 1)) < 16:
                 raise RuntimeError(("missing second path", client, server, ports, big))
             extra = [*records[0], *records[1], stats.pop() if client == "Rust" else ""]
+        if rest:
+            observed = ""
+            if server == "Rust":
+                stop(s)
+                paths = [int(item.split()[1]) for item in s.stdout if item.startswith("stale ")]
+                if paths != [blocked]:
+                    raise RuntimeError(("stale path", client, server, blocked, paths, lost, after))
+                observed = paths[0]
+            extra += [blocked, round(after_at - last_pass, 3), *after, *resumed_bytes, *medium, observed]
         if len(times) != 16 or len(stats) != 3 or min(times) <= 0:
             raise ValueError(line)
         row = [client, server, run, case, size, round(median(times), 4), max(times), *counts, *lost,
@@ -144,9 +177,20 @@ def trial(client, server, case, run, paired=False, rpc=False):
 
 if __name__ == "__main__":
     mode = sys.argv[3] if len(sys.argv) > 3 else None
-    paired = mode in ("quick", "pause")
+    paired = mode in ("quick", "pause", "rest")
     with open(sys.argv[1], "w") as f:
         w = csv.writer(f, lineterminator="\n")
+        if mode == "rest":
+            w.writerow(COLUMNS + ("up0 up1 down0 down1 rust_copies blocked quiet_s "
+                                  "after_up after_down bytes_up bytes_down mid_up mid_down rust_stale").split())
+            with ThreadPoolExecutor(4) as pool:
+                for i in range(int(sys.argv[2])):
+                    for kind in ("rest0", "rest1"):
+                        jobs = [pool.submit(trial, c, s, kind, i + 1, True) for c, s in PAIRS]
+                        for job in jobs:
+                            w.writerow(job.result())
+                            f.flush()
+            sys.exit(0)
         if mode == "rpc":
             w.writerow(COLUMNS[:11] + ("elapsed_us mbps overlap rust_sources rust_groups "
                                      "rust_repairs rust_beside").split() + COLUMNS[14:] +

@@ -103,6 +103,7 @@ fn server(addr: SocketAddr, expected: usize, mode: Option<&str>) -> R<()> {
     let mut dest = addr;
     let mut buf = [0; 4096];
     let mut flows = BTreeMap::new();
+    let mut seen_stale = 0_u16;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(60) {
         let mut work = false;
@@ -177,6 +178,14 @@ fn server(addr: SocketAddr, expected: usize, mode: Option<&str>) -> R<()> {
                 continue;
             }
             work |= a.flush(&s, dest)? != 0;
+            if mode == Some("rest") {
+                for p in a.session().paths() {
+                    if p.stale && seen_stale & (1 << p.id) == 0 {
+                        println!("stale {}", p.id);
+                        seen_stale |= 1 << p.id;
+                    }
+                }
+            }
             due = a.next_send();
         }
         if !work {
@@ -401,7 +410,7 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
 }
 // Sixteen request/reply bursts share the same stream. Continue servicing
 // reports and timers while the application pauses between requests.
-fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool) -> R<()> {
+fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool, rest: bool) -> R<()> {
     let size = STEP * 16;
     let (socket, mut link) = dial(addr)?;
     let mut sockets = vec![socket];
@@ -457,7 +466,12 @@ fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool) -> R<()> {
                             now.duration_since(issued.take().ok_or("unexpected data")?)
                                 .as_micros(),
                         );
-                        next = now + Duration::from_millis(6);
+                        next = now
+                            + if rest && times.len() == 8 {
+                                Duration::from_secs(23)
+                            } else {
+                                Duration::from_millis(6)
+                            };
                     }
                 }
                 Event::Finished { id: stream } if stream == id && got == size => {
@@ -507,14 +521,15 @@ fn main() -> R<()> {
     let case = args.next();
     match mode.as_str() {
         "client" => match case.as_deref() {
-            Some("bursts") => bursts::<32768>(addr, false),
-            Some("quick") => bursts::<1024>(addr, true),
+            Some("bursts") => bursts::<32768>(addr, false, false),
+            Some("quick") => bursts::<1024>(addr, true, false),
+            Some("rest") => bursts::<1024>(addr, true, true),
             mode => client(addr, mode),
         },
         "server" => server(
             addr,
             match case.as_deref() {
-                Some("quick") => 16 * 1024,
+                Some("quick" | "rest") => 16 * 1024,
                 Some("rpc") => 0,
                 _ => SIZE,
             },

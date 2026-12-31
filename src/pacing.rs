@@ -106,6 +106,7 @@ impl Pacer {
         overhead: usize,
     ) -> crate::streams::lane::View {
         crate::streams::lane::View {
+            stale: false,
             id,
             budget: self.stream_budget(path.srtt, path.variance, overhead),
             policy,

@@ -29,7 +29,7 @@ fn alternatives(
     for _ in 0..max {
         let Some((l, soonest)) = views
             .iter()
-            .filter(|o| used & (1 << o.id) == 0)
+            .filter(|o| !o.stale && used & (1 << o.id) == 0)
             .map(|p| {
                 let l = lane(clock, p);
                 (l, l.arrival(size, 2, now))

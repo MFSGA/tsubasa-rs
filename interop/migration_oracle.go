@@ -43,7 +43,7 @@ func duplex(c net.Conn, expected int) {
 }
 
 func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net.UDPAddr, cfg relay.Config, mode string) {
-	bursts := mode == "quick" || mode == "bursts"
+	bursts := mode == "rest" || mode == "quick" || mode == "bursts"
 	concurrent := mode == "rpc"
 	if server {
 		local, e := net.Listen("tcp4", "127.0.0.1:0")
@@ -127,7 +127,9 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 					panic("wrong reply")
 				}
 			}
-			if off+length != size {
+			if mode == "rest" && off+length == size/2 {
+				time.Sleep(23 * time.Second)
+			} else if off+length != size {
 				time.Sleep(6 * time.Millisecond)
 			}
 		}

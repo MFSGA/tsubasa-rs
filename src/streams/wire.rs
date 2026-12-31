@@ -42,17 +42,23 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Only reports and a standalone numbered PING leave an idle link at rest.
+pub(crate) fn idle(packet: &[u8]) -> bool {
+    let Ok((_, own)) = parts(packet) else {
+        return true;
+    };
+    let mut r = Reader(own);
+    r.number().is_err() || r.number().is_err() || r.0 == [6]
+}
+
 // An unnumbered report or a numbered ping/credit update does not test
 // the path's capacity. Avoid rebuilding reports and payloads to classify
 // ordinary sends. This is a scheduling hint, not packet validation.
 pub(crate) fn carries(packet: &[u8]) -> bool {
-    let mut r = Reader(packet);
-    if packet.first() == Some(&0) {
-        let _ = r.byte();
-        if r.sized().is_err() {
-            return false;
-        }
-    }
+    let Ok((_, own)) = parts(packet) else {
+        return false;
+    };
+    let mut r = Reader(own);
     if r.number().is_err() || r.number().is_err() {
         return false;
     }
@@ -496,4 +502,14 @@ fn classify_payloads_after_tally_and_credit() {
         parse(data).unwrap();
         assert!(carries(data));
     }
+}
+
+#[test]
+fn idle_classification_keeps_reports_and_single_pings_at_rest() {
+    for p in [&[0, 1, 15][..], &[1, 1, 6], &[0, 1, 21, 3, 2, 6]] {
+        assert!(idle(p));
+    }
+    assert!(!idle(&[1, 1, 6, 6]));
+    assert!(!idle(&[1, 1, 3, 1, 99])); // Credit advances the connection.
+    assert!(!carries(&[1, 1, 3, 1, 99]));
 }

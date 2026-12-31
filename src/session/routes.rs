@@ -1,5 +1,6 @@
 //! Per-path routing for a single authenticated session. Wire v2 §4.1 and §5.3.
 mod alarm;
+mod idle;
 mod select;
 use super::*;
 use crate::{auth::PATHS, path::Path};
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Route {
     pub(super) open: bool,
     pub(super) active: bool,
+    pub(super) stale: bool,
+    high_at: Option<Instant>,
     socket: Option<UdpSocket>,
     peer: Option<SocketAddr>,
     pub(super) path: Path,
@@ -62,7 +65,7 @@ impl Route {
             }
             return Some(at);
         }
-        if !multi {
+        if !multi || self.stale {
             return None;
         }
         let interval = if self.silent(now) {
@@ -104,6 +107,9 @@ impl Route {
 pub(super) struct Routes {
     pub(super) entries: Vec<Route>,
     turn: usize,
+    responder: bool,
+    compact: bool,
+    held: usize,
     steady: usize,
     epoch: Instant,
     pub(super) handshake: Duration,
@@ -125,6 +131,9 @@ impl Default for Routes {
                 ..Default::default()
             }],
             turn: 0,
+            responder: false,
+            compact: true,
+            held: 0,
             steady: 0,
             epoch: Instant::now(),
             handshake: Duration::ZERO,
@@ -177,28 +186,6 @@ impl Routes {
             (n, 0) | (0, n) => n,
             (n, m) => n.min(m),
         }
-    }
-    pub(super) fn stream_paths(&mut self, now: Instant, busy: bool) -> (Vec<usize>, usize) {
-        if busy {
-            self.busy = Some(now);
-        }
-        self.evaluate(now);
-        let mut ids: Vec<_> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.open && r.path.direction.limits().is_some() && !r.silent(now))
-            .map(|(id, _)| id)
-            .collect();
-        if ids.is_empty() {
-            let fallback = self
-                .entries
-                .iter()
-                .position(|r| r.open && !r.silent(now))
-                .unwrap_or(self.steady);
-            ids.push(fallback);
-        }
-        (ids, self.limit())
     }
     pub(super) fn steady(&self) -> usize {
         self.steady
@@ -303,15 +290,18 @@ impl Routes {
         if self.entries.len() == 1 {
             return 0;
         }
-        self.busy = Some(now);
+        self.activity(now, true);
         self.evaluate(now);
         for _ in 0..self.entries.len() {
             let id = self.turn;
             self.turn = (id + 1) % self.entries.len();
             let r = &self.entries[id];
-            if r.open && r.active && !r.silent(now) {
+            if r.open && r.active && !r.stale && !r.silent(now) {
                 return id;
             }
+        }
+        if self.entries.iter().any(|r| r.stale) && self.entries[self.held].open {
+            return self.held;
         }
         self.entries
             .iter()
@@ -326,6 +316,9 @@ pub struct PathMetrics {
     pub active: bool,
     pub steady: bool,
     pub silent: bool,
+    /// After a rest, another path has heard more recently from the peer.
+    /// A packet arriving on this path clears the flag.
+    pub stale: bool,
     pub srtt: Duration,
     pub rtt_variance: Duration,
     pub loss: f64,
@@ -372,6 +365,7 @@ impl Session {
                 active: r.active,
                 steady: id == self.routes.steady,
                 silent: r.silent(now),
+                stale: r.stale,
                 application_limited: r
                     .path
                     .pacer

@@ -19,8 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 use stripe::Stripe;
-pub(crate) use wire::carries;
 use wire::{Item, numbers, put};
+pub(crate) use wire::{carries, idle};
 
 const BUFFER: usize = 8 << 20;
 const WINDOW: u64 = 8 << 20;

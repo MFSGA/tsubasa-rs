@@ -37,7 +37,7 @@ func main() {
 	check(err)
 	defer sock.Close()
 	cfg := relay.Config{PSK: bytes.Repeat([]byte{42}, 32), MaxWire: 1452, Streams: true}
-	if len(os.Args) > 3 && (os.Args[3] == "lanes" || os.Args[3] == "quick") {
+	if len(os.Args) > 3 && (os.Args[3] == "lanes" || os.Args[3] == "quick" || os.Args[3] == "rest") {
 		cfg.Paths = 2
 	}
 	if len(os.Args) > 3 && (os.Args[3] == "rpc" || os.Args[3] == "series" || os.Args[3] == "migrate" || os.Args[3] == "bursts" || cfg.Paths == 2) {

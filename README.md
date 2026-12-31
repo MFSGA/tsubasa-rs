@@ -295,6 +295,13 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
+After two seconds of rest a responder rechecks which paths still have
+recent arrivals. A path is stale if its highest counter has not advanced
+for more than 20 seconds and another path advanced more than two seconds
+later. Read `PathMetrics::stale` for the current assessment. The sender
+keeps at least one candidate and avoids copying short writes onto a stale
+path. Traffic on the path makes it eligible again.
+
 When the preferred path is paced or has a full send window, a helper
 path can take bytes from a busy stream. Short responses and feedback can
 then wait for the preferred path. The sender also accounts for repairs

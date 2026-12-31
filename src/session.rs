@@ -188,7 +188,7 @@ fn session(
         tx,
         fragments: Reassembler::new(64),
         id: sid,
-        routes: Default::default(),
+        routes: routes::Routes::new(!client, caps & SHORT != 0),
         fec: None,
         along: (caps & (1 << 17) != 0).then(|| Box::new(crate::along::Along::default())),
     })
@@ -647,8 +647,8 @@ impl Session {
         if changed {
             self.refresh_mss();
         }
+        let now = Instant::now();
         for field in &packet.fields {
-            let now = Instant::now();
             self.link.field(field, &mut self.seen);
             if field.tag == 17 {
                 self.refresh_mss();
@@ -694,6 +694,7 @@ impl Session {
             codec.control(&packet)?;
             codec.arrived(ctr);
         }
+        self.routes.heard(id, now, ctr);
         let s = &mut self.routes.entries[id].stats;
         if ctr >= s.highest {
             let delta = ctr - s.highest;
@@ -732,8 +733,22 @@ impl Session {
                 body,
             } = packet.frame
         {
-            self.streams.receive(id, kind, body)?;
+            let active = self.streams.receive(id, kind, body)?;
+            if active {
+                self.routes.activity(now, true);
+            }
             return Ok(vec![]);
+        }
+        if matches!(
+            packet.frame,
+            Frame::Data { .. }
+                | Frame::Fragment { .. }
+                | Frame::Other {
+                    kind: 7 | 8 | 20..=24,
+                    ..
+                }
+        ) {
+            self.routes.activity(now, true);
         }
         let mut ready = Vec::new();
         if let Some(along) = &mut self.along

@@ -31,6 +31,7 @@ pub(crate) struct View {
     pub bandwidth: f64,
     pub own_loss: f64,
     pub filled: bool,
+    pub stale: bool,
     pub steady: bool,
     pub min_rtt: Duration,
     pub low: i64,
@@ -109,6 +110,9 @@ impl Lane<'_> {
                 && self.tick.bytes < initial(self.path.policy.mss) / 8
     }
     fn arrival_with(&self, size: usize, windows: usize, now: Instant, rested: bool) -> i64 {
+        if self.path.stale {
+            return nanos(Duration::from_secs(3600));
+        }
         let (due, mut late) = self.wait_for_report(now);
         if rested {
             late = 0;
@@ -178,7 +182,7 @@ impl Picker {
     ) -> View {
         let old = self.main.and_then(|id| views.iter().find(|p| p.id == id));
         let mut best = lane(clock, old.unwrap_or(&views[0]));
-        if old.is_none() || all > initial(best.path.policy.mss) {
+        if old.is_none() || best.path.stale || all > initial(best.path.policy.mss) {
             for o in views.iter().map(|p| lane(clock, p)) {
                 if o.path.id == best.path.id {
                     continue;
@@ -239,9 +243,11 @@ impl Picker {
             .max()
             .unwrap_or_default();
         if short {
-            if let Some(q) = views.iter().find(|p| Some(p.id) == self.quick) {
-                best = lane(clock, q);
-            }
+            let q = views
+                .iter()
+                .find(|p| Some(p.id) == self.quick)
+                .unwrap_or(&views[0]);
+            best = lane(clock, q);
             for other in views.iter().map(|p| lane(clock, p)) {
                 if other
                     .arrival(size, windows, now)
@@ -554,6 +560,7 @@ impl Connection {
 #[cfg(test)]
 fn example(id: usize) -> View {
     View {
+        stale: false,
         id,
         budget: SendBudget {
             window: 46464,

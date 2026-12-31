@@ -41,7 +41,7 @@ fn remember(list: &mut VecDeque<u32>, token: u32) {
     list.truncate(8);
 }
 impl Packets {
-    pub(super) fn receive(&mut self, id: usize, kind: u8, body: &[u8]) -> R<()> {
+    pub(super) fn receive(&mut self, id: usize, kind: u8, body: &[u8]) -> R<bool> {
         let (token, data) = if kind == 19 {
             let (&low, data) = body.split_first().ok_or("missing short token")?;
             let &token = self
@@ -63,7 +63,7 @@ impl Packets {
         }
         remember(&mut self.heard, token);
         self.enqueue(token, id as u8, data);
-        Ok(())
+        Ok(data.len() > 200 || !crate::streams::idle(data))
     }
 
     fn enqueue(&mut self, token: u32, path: u8, data: &[u8]) {
@@ -164,7 +164,7 @@ impl Session {
         let overhead = self.stream_overhead(conn.token());
         let now = Instant::now();
         let waiting = conn.backlog();
-        let (ids, limit) = self.routes.stream_paths(now, waiting > 0);
+        let (ids, limit, stale) = self.routes.stream_paths(now, waiting > 0);
         self.refresh_mss();
         conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
         let mut views = Vec::with_capacity(ids.len());
@@ -174,7 +174,9 @@ impl Session {
             let pacer = path.pacer.as_ref().ok_or("unconfigured path")?;
             let (confirmed, bytes) = pacer.flight();
             conn.tunnel_flight(id, confirmed, bytes, path.unconfirmed_since(confirmed));
-            views.push(pacer.stream_view(id, path, policy, overhead));
+            let mut view = pacer.stream_view(id, path, policy, overhead);
+            view.stale = stale & (1 << id) != 0;
+            views.push(view);
         }
         let offers = conn.prepare_paths(&views, limit, now);
         for v in &mut views {

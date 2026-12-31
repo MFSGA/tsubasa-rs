@@ -360,6 +360,14 @@ finding stalls and regressions. They do not characterize a physical link.
   two uploads that lost 53 packets at 948 bytes, and 29.737–29.748 s
   on those that lost 47. Recheck timing remains sensitive to loss.
   The separate dense size-band survey needed 43.534 s on Rust → Rust.
+- [Paths after a rest](idle/summary.csv) matched 2,048 sets and stale
+  masks. Across [16 transfers](idle/rest.csv) the application verified
+  256 short responses. Every Rust responder marked the disconnected path
+  stale. With path zero cut the median slowest request after the pause
+  took 8.748, 617.864, 23.166 and 8.519 ms. With path one cut the values
+  were 360.191, 25.129, 23.146 and 8.542 ms. The separate [dense survey](idle/dense.csv)
+  timed out after 90 s on Rust → Rust twice, including a [repeat](idle/dense-repeat.csv).
+  Both records are retained. The ordinary band and combined cases passed.
 
 ## Migration fixture
 
@@ -434,6 +442,22 @@ least 58 bytes on each replacement, then 58–599 byte uploads for up to
 columns show maxima across the five replacement sessions for Rust servers.
 Each session must deliver at least 16 large packets in both directions
 and server-side queue drops must remain zero when measured.
+
+## A long pause with one path disconnected
+
+`python3 -B interop/bursts.py out.csv 2 rest` sends 16 sequential
+1,024-byte requests on a single stream. The gap after reply eight lasts
+23 seconds. The relay discards both directions on path 0 or path 1
+from one second after startup, without restoring that path. Four pairs
+run concurrently, each with two UDP ports and one session. The echo
+endpoint inverts every byte. The test checks each reply, EOF, and at
+least 8,192 bytes of traffic on the surviving path per direction after
+the pause. `quiet_s` measures from the last forwarded upload on the
+blocked path to the first packet of at least 400 bytes after the pause.
+The `after_*` counts and byte totals use that same 400-byte threshold.
+`mid_*` counts lengths 400–799 including possible split repairs. They
+are length bins only. The relay cannot identify the encrypted frames.
+The Rust responder must report the blocked path as stale.
 
 ## Exchanging the fast directions
 

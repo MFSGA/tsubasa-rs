@@ -1,0 +1,143 @@
+//! A responder can lose a return route during an idle interval. Prefer
+//! recently heard paths without retiring or renumbering existing lanes.
+use super::{Duration, Instant, Routes};
+
+impl Routes {
+    pub(in crate::session) fn new(responder: bool, compact: bool) -> Self {
+        Self {
+            responder,
+            compact,
+            ..Self::default()
+        }
+    }
+    pub(in crate::session) fn heard(&mut self, id: usize, now: Instant, counter: u64) {
+        let r = &mut self.entries[id];
+        if r.stats.packets == 0 || counter > r.stats.highest {
+            r.high_at = Some(now);
+        }
+        r.stale = false;
+    }
+    fn age(&mut self, now: Instant) {
+        let mut latest = None;
+        for (i, r) in self.entries.iter().enumerate() {
+            if r.high_at > latest {
+                latest = r.high_at;
+                self.held = i;
+            }
+        }
+        let Some(latest) = latest else { return };
+        for r in &mut self.entries {
+            r.stale = r.high_at.is_some_and(|at| {
+                now.duration_since(at) > Duration::from_secs(20)
+                    && latest.saturating_duration_since(at) > Duration::from_secs(2)
+            });
+        }
+    }
+    pub(in crate::session) fn activity(&mut self, now: Instant, busy: bool) {
+        if self.entries.len() < 2 {
+            return;
+        }
+        if self.responder && !self.busy_at(now) {
+            self.age(now);
+        }
+        if busy {
+            self.busy = Some(now);
+        }
+    }
+    pub(in crate::session) fn stream_paths(
+        &mut self,
+        now: Instant,
+        busy: bool,
+    ) -> (Vec<usize>, usize, u16) {
+        self.activity(now, busy);
+        self.evaluate(now);
+        let timed = self.entries.iter().enumerate().fold(0u16, |bits, (i, r)| {
+            bits | (u16::from(r.path.direction.limits().is_some()) << i)
+        });
+        let (ids, stale) = self.candidates(now, timed);
+        (ids, self.limit(), stale)
+    }
+    fn candidates(&self, now: Instant, timed: u16) -> (Vec<usize>, u16) {
+        let mut stale = 0u16;
+        if self.responder && self.compact {
+            for (i, r) in self.entries.iter().enumerate() {
+                stale |= u16::from(r.stale) << i;
+            }
+        }
+        let mut ids = Vec::new();
+        let primary = &self.entries[self.steady];
+        if self.compact
+            && timed.count_ones() > 1
+            && (timed & (1 << self.steady) != 0 || primary.silent(now))
+        {
+            for (i, r) in self.entries.iter().enumerate() {
+                if timed & (1 << i) != 0 && r.open && !r.silent(now) {
+                    ids.push(i);
+                }
+            }
+        }
+        if ids.is_empty() {
+            ids.push(if stale & (1 << self.steady) != 0 {
+                self.held
+            } else {
+                self.steady
+            });
+        }
+        if ids.iter().all(|i| stale & (1 << i) != 0) {
+            stale = 0;
+        }
+        (ids, stale)
+    }
+}
+
+#[test]
+fn idle_trace() {
+    let mut routes = Routes::new(true, true);
+    routes.entries.resize_with(4, Default::default);
+    let ages = [
+        0, 1, 2000, 2001, 3000, 18999, 19999, 20000, 20001, 22000, 22001, 32000,
+    ];
+    let now = Instant::now() + Duration::from_secs(40);
+    for n in 0..2048 {
+        routes.steady = n % 4;
+        let timed = (n * 11 / 4) % 16;
+        let dead = (n * 7 / 26) % 16;
+        for (i, r) in routes.entries.iter_mut().enumerate() {
+            let ms = ages[(n * (i + 1) + i * 7 + n / 3) % ages.len()];
+            r.high_at = Some(now - Duration::from_millis(ms));
+            r.open = true;
+            r.questions = if dead & (1 << i) != 0 { 4 } else { 0 };
+            r.waiting = Some(now - Duration::from_secs(1));
+            r.last_question = r.waiting;
+        }
+        routes.age(now);
+        let stale = routes
+            .entries
+            .iter()
+            .enumerate()
+            .fold(0, |m, (i, r)| m | (usize::from(r.stale) << i));
+        let (ids, doubt) = routes.candidates(now, timed as u16);
+        let mask = ids.into_iter().fold(0, |m, i| m | 1 << i);
+        println!("idle {n} {} {stale} {mask} {doubt}", routes.held);
+    }
+}
+
+#[test]
+fn another_arrival_restores_a_return_path() {
+    let start = Instant::now();
+    let mut routes = Routes::new(true, true);
+    routes.entries.resize_with(2, Default::default);
+    for r in &mut routes.entries {
+        r.open = true;
+    }
+    routes.heard(0, start, 1);
+    let now = start + Duration::from_secs(21);
+    routes.heard(1, now, 1);
+    routes.activity(now, true);
+    assert_eq!(routes.pick(now), 1);
+    assert_eq!(routes.candidates(now, 3), (vec![0, 1], 1));
+    routes.heard(0, now, 2);
+    assert_eq!(routes.candidates(now, 3), (vec![0, 1], 0));
+    routes.compact = false;
+    assert_eq!(routes.candidates(now, 3), (vec![0], 0));
+}
