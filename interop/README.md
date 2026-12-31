@@ -1,4 +1,38 @@
-# Offline Go reference checks
+# Binary interoperability on NixOS x86_64
+
+Run from the Rust repository root. Skip the clone if the checkout exists.
+Set `TSUBASA_REF` to select another checkout of the same revision.
+
+```sh
+git clone --depth 1 --branch v314.03 https://github.com/AFK-in-RL/tsubasa.git ../tsubasa
+nix develop .#interop -c ./interop/check.sh
+```
+
+The script checks the revision, exports the committed tree into a temporary
+directory, verifies Go modules, runs the Go crypto and frame tests, and
+builds both upstream commands before adding any oracle. It runs all three
+oracles and the binary comparisons. First use needs network access for
+dependencies. All test traffic stays on IPv4 loopback. The Go server runs
+with `-firewall=false`.
+
+| Client | Server | Go client calibration | Payloads | Two clients and restart |
+|---|---|---|---|---|
+| Go | Go | off and default | 12/12 each | pass |
+| Rust | Go | n/a | 12/12 | pass |
+| Go | Rust | off and default | 12/12 each | pass |
+| Rust | Rust | n/a | 12/12 | pass |
+
+Rust 1.101.0 release builds and Go 1.27.5, upstream v314.03.
+Each row uses 1, 20, 512, 1199, 1200, 1201, 1452, 4096, 8192, 16384,
+32768 and 65507 bytes. The harness checks every request byte and sends a
+distinct response of equal length. A second client joins twice on fresh
+ports while the first remains active. Replies are sent in reverse order
+to check session isolation. Passing with calibration enabled demonstrates
+application delivery only. It does not establish calibration parity,
+recovery after server restart, throughput, or loss tolerance.
+
+## Earlier offline Go reference checks
+
 
 Reference: AFK-in-RL/tsubasa v314.03, exact commit
 9d262116bb47a0c2b657286ba4baf90e4cadc79c. The upstream code remains subject
