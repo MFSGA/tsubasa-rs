@@ -63,7 +63,23 @@ fn check(dest: SocketAddr) -> R<()> {
     }
     Ok(())
 }
-fn dont_fragment(sock: &UdpSocket) -> R<()> {
+/// Request room for a burst of wire packets on an application-owned socket.
+/// The OS can clamp these hints. The caller retains the socket and its
+/// blocking mode. Session and StreamPeer never change the buffer settings.
+pub fn tune_buffers(sock: &UdpSocket) {
+    use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
+    for set in [
+        set_socket_recv_buffer_size::<&UdpSocket>,
+        set_socket_send_buffer_size::<&UdpSocket>,
+    ] {
+        let mut n = 8 << 20;
+        while n >= 64 << 10 && set(sock, n).is_err() {
+            n = n * 3 / 4;
+        }
+    }
+}
+fn prepare_wire(sock: &UdpSocket) -> R<()> {
+    tune_buffers(sock);
     #[cfg(target_os = "linux")]
     {
         use rustix::net::sockopt::{
@@ -123,7 +139,7 @@ impl Client {
         let mut cache = HybridCache::default();
         while !stop.load(Ordering::Relaxed) {
             let wire = outbound(dest)?;
-            dont_fragment(&wire)?;
+            prepare_wire(&wire)?;
             let result = if mode == Handshake::Hybrid {
                 cache.dial(&wire, psk, fec)
             } else {
@@ -148,7 +164,7 @@ impl Client {
                 let mut wires = vec![wire];
                 for _ in 1..paths {
                     let extra = outbound(dest)?;
-                    dont_fragment(&extra)?;
+                    prepare_wire(&extra)?;
                     extra.set_nonblocking(true)?;
                     session.add_path(&extra)?;
                     wires.push(extra);
@@ -278,7 +294,7 @@ impl Server {
             idle
         };
         use std::{collections::HashMap, time::Instant};
-        dont_fragment(&wire)?;
+        prepare_wire(&wire)?;
         let mut peers = HashMap::<u32, Peer>::new();
         let mut hybrid = HybridResponder::with_fec(fec);
         let mut seen = HashMap::<[u8; 32], Instant>::new();

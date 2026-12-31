@@ -41,21 +41,15 @@ impl Packets {
     }
 }
 impl Session {
-    fn policy(
-        &mut self,
-        id: usize,
-        waiting: usize,
-        now: Instant,
-    ) -> crate::streams::policy::Policy {
+    fn policy(&self, id: usize) -> crate::streams::policy::Policy {
         let mss = self.wire_limit();
         let overhead = self.overhead() + 7;
-        let path = &mut self.routes.entries[id].path;
-        let limited = path.pacer.as_mut().is_some_and(|p| p.offer(waiting, now));
+        let path = &self.routes.entries[id].path;
         crate::streams::policy::Policy {
             loss: path.stream_loss,
             bdp: path.pacer.as_ref().map_or(0, |p| p.bdp()),
             mss,
-            limited,
+            limited: false,
             background: path.pacer.as_ref().and_then(|p| p.random_loss()),
             passed: path.passed.saturating_sub(overhead),
             compact: self.tx.short,
@@ -66,10 +60,12 @@ impl Session {
     /// path-aware scheduling when multiple sockets are available.
     pub fn update_stream(&mut self, conn: &mut crate::streams::Connection) -> R<()> {
         let id = self.routes.steady();
-        let policy = self.policy(id, conn.backlog(), Instant::now());
-        let path = &self.routes.entries[id].path;
-        if let Some(p) = &path.pacer {
-            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, self.overhead() + 7))?;
+        let mut policy = self.policy(id);
+        let overhead = self.overhead() + 7;
+        let path = &mut self.routes.entries[id].path;
+        if let Some(p) = &mut path.pacer {
+            policy.limited = p.offer(conn.backlog(), Instant::now());
+            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, overhead))?;
         } else {
             conn.set_rtt(path.srtt);
         }
@@ -85,7 +81,7 @@ impl Session {
         conn: &mut crate::streams::Connection,
     ) -> R<usize> {
         let mut count = 0;
-        if self.routes.entries.len() == 1 || self.routes.entries[0].path.pacer.is_none() {
+        if self.routes.entries[0].path.pacer.is_none() {
             self.update_stream(conn)?;
             while count < 64 {
                 let Some(data) = conn.poll_transmit(Instant::now()) else {
@@ -101,15 +97,20 @@ impl Session {
         let (ids, limit) = self.routes.stream_paths(now, waiting > 0);
         let mut views = Vec::with_capacity(ids.len());
         for id in ids {
-            let policy = self.policy(id, waiting, now);
+            let policy = self.policy(id);
             let path = &self.routes.entries[id].path;
             let pacer = path.pacer.as_ref().ok_or("unconfigured path")?;
+            let (confirmed, bytes) = pacer.flight();
+            conn.tunnel_flight(id, confirmed, bytes, path.unconfirmed_since(confirmed), now);
             views.push(pacer.stream_view(id, path, policy, self.overhead() + 7));
         }
-        conn.prepare_paths(&views, limit, now);
-        for v in &views {
-            if let Some(p) = &mut self.routes.entries[v.id].path.pacer {
+        let offers = conn.prepare_paths(&views, limit, now);
+        for v in &mut views {
+            let path = &mut self.routes.entries[v.id].path;
+            if let Some(p) = &mut path.pacer {
                 p.path_action(conn.path_action(v.id), now);
+                v.policy.limited = offers[v.id].is_none_or(|n| p.offer(n, now));
+                v.budget = p.stream_budget(path.srtt, path.variance, v.budget.overhead);
             }
         }
         while count < 64 {
@@ -201,8 +202,17 @@ impl Session {
         frame.resize(shape.padded(frame.len()), 0);
         // The upstream stream sender paces from tunnel reports. Include
         // the delivery sample in the same datagram as the stream TALLY.
-        if data[0] == 0 && self.routes.entries[id].stats.packets > 0 {
-            let (tag, value) = self.report_value(id);
+        if data[0] == 0
+            && let Some((reported, _)) = self
+                .routes
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, r.stats.bytes - r.stats.told.map_or(0, |t| t.1)))
+                .filter(|(_, n)| *n > 0)
+                .max_by_key(|&(_, n)| n)
+        {
+            let (tag, value) = self.report_value(reported);
             let full = frame.len() + value.len() + 4;
             if shape.fits(full) && shape.padded(full) == full {
                 frame[0] |= 128;
@@ -210,11 +220,11 @@ impl Session {
                 frame.extend(&value);
                 frame.extend(((value.len() + 2) as u16).to_be_bytes());
             } else {
-                self.routes.entries[id].stats.requested = true;
+                self.routes.entries[reported].stats.requested = true;
                 self.answer(sock, peer)?;
             }
         }
-        self.send_on(id, sock, peer, frame)?;
+        self.write_on(id, sock, peer, frame, crate::streams::carries(data))?;
         remember(&mut self.streams.sent, token);
         Ok(())
     }

@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stripe::Stripe;
+pub(crate) use wire::carries;
 use wire::{Item, numbers, put};
 
 const BUFFER: usize = 8 << 20;

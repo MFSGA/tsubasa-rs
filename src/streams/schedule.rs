@@ -42,14 +42,16 @@ impl SendBudget {
 pub(super) struct Tick {
     pub next: Option<Instant>,
     flight: VecDeque<(u64, usize, Instant)>,
+    tunnel: Option<(u64, Option<Instant>)>,
     pub bytes: usize,
     spoken: usize,
     pub last: Option<Instant>,
-    burst: Option<(Instant, f64)>,
+    pub(super) burst: Option<(Instant, f64)>,
 }
 impl Tick {
     pub fn since(&self) -> Option<Instant> {
-        self.flight.front().map(|f| f.2)
+        self.tunnel
+            .map_or_else(|| self.flight.front().map(|f| f.2), |entry| entry.1)
     }
     pub fn pace(&mut self, bytes: usize, rate: f64, now: Instant) {
         let begin = now.checked_sub(2 * QUANTUM).unwrap_or(now);
@@ -123,7 +125,11 @@ impl Clock {
         let cost = wire + t.spoken.min(wire);
         t.spoken = 0;
         t.pace(cost, rate, now);
-        t.flight.push_back((pn, wire, now));
+        if let Some((_, since)) = &mut t.tunnel {
+            since.get_or_insert(now);
+        } else {
+            t.flight.push_back((pn, wire, now));
+        }
         t.bytes += wire;
         if self.probes == 0 {
             self.repeat = Some(now + b.probe_timeout());
@@ -185,9 +191,40 @@ impl Feedback {
 }
 
 impl Connection {
+    // A TALLY may arrive over a different, faster leg. When a session
+    // owns the clock, only its per-path delivery samples free byte credit.
+    pub(crate) fn tunnel_flight(
+        &mut self,
+        id: usize,
+        confirmed: u64,
+        bytes: usize,
+        since: Option<Instant>,
+        now: Instant,
+    ) {
+        let t = &mut self.clock.ticks[id];
+        if t.tunnel.is_some_and(|(n, _)| confirmed > n) {
+            self.clock.probes = 0;
+            self.clock.repeat = self.clock.budget.map(|b| now + b.probe_timeout());
+        }
+        t.tunnel = Some((confirmed, since));
+        t.flight.clear();
+        t.bytes = bytes;
+    }
     /// Install the byte window and pacing clock without discarding queued
     /// work. Call poll_transmit again after each delivery report.
     pub fn set_send_budget(&mut self, b: SendBudget) -> R<()> {
+        self.install_budget(b)?;
+        // A caller resuming manual packet production has no way to
+        // deliver further tunnel counters. Return to packet acknowledgements.
+        if self.clock.ticks[self.clock.lane].tunnel.is_some() {
+            self.clock.ticks = Default::default();
+            self.clock.lane = 0;
+            self.encoder.lane = 0;
+            self.picker = Default::default();
+        }
+        Ok(())
+    }
+    pub(super) fn install_budget(&mut self, b: SendBudget) -> R<()> {
         if !b.bytes_per_second.is_finite()
             || b.bytes_per_second < 1.
             || b.overhead > 4096

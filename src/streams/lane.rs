@@ -84,7 +84,24 @@ impl Lane<'_> {
         self.tick.bytes.saturating_add(bytes) > self.path.budget.window.saturating_mul(windows)
     }
     fn arrival(&self, size: usize, windows: usize, now: Instant) -> i64 {
-        let (due, late) = self.wait_for_report(now);
+        self.arrival_with(size, windows, now, false)
+    }
+    fn rested(&self, now: Instant) -> bool {
+        let rtt = self.path.budget.srtt;
+        self.tick
+            .burst
+            .is_some_and(|(t, _)| now.saturating_duration_since(t) < rtt)
+            || self
+                .tick
+                .last
+                .is_none_or(|t| now.saturating_duration_since(t) > rtt)
+                && self.tick.bytes < FIRST / 8
+    }
+    fn arrival_with(&self, size: usize, windows: usize, now: Instant, rested: bool) -> i64 {
+        let (due, mut late) = self.wait_for_report(now);
+        if rested {
+            late = 0;
+        }
         let p = self.path;
         let pacing = self
             .tick
@@ -157,7 +174,12 @@ impl Picker {
                     .saturating_sub(base)
                     .saturating_add(o.duration(all));
                 let prev = best
-                    .arrival(size, 1, now)
+                    .arrival_with(
+                        size,
+                        1,
+                        now,
+                        self.main == Some(best.path.id) && best.rested(now),
+                    )
                     .saturating_sub(base)
                     .saturating_add(best.finish(all));
                 if t < prev.saturating_mul(3) / 4 {
@@ -171,10 +193,18 @@ impl Picker {
         }
         best.path
     }
-    fn first(&mut self, views: &[View], clock: &Clock, demand: Demand, now: Instant) -> View {
+    fn first(
+        &mut self,
+        views: &[View],
+        clock: &Clock,
+        demand: Demand,
+        now: Instant,
+        alternate: bool,
+    ) -> View {
         let Demand {
             size,
             all,
+            ready: _,
             short,
             windows,
             left,
@@ -224,18 +254,12 @@ impl Picker {
                 }
             }
         }
-        if all > 0 && best.blocked(size, windows, now) {
-            let deadline = main.arrival(size, 1, now).saturating_add(main.finish(all));
-            let late = main.wait_for_report(now).1 > 0;
+        if alternate && all > 0 && best.blocked(size, windows, now) {
             let other = views
                 .iter()
                 .map(|p| lane(clock, p))
                 .filter(|o| {
-                    o.path.id != best.path.id
-                        && !o.blocked(size, 1, now)
-                        && (o.path.id == main.path.id
-                            || (self.search.uses(o.path.id) || late)
-                                && o.conservative(size, 1, now) < deadline)
+                    !o.blocked(size, 1, now) && self.eligible(*o, main, best.path.id, demand, now)
                 })
                 .min_by_key(|p| p.arrival(size, 1, now));
             if let Some(alternative) = other {
@@ -244,6 +268,31 @@ impl Picker {
         }
         self.search.adjust(best.path, main.path)
     }
+    fn eligible(
+        &self,
+        other: Lane<'_>,
+        main: Lane<'_>,
+        first: usize,
+        d: Demand,
+        now: Instant,
+    ) -> bool {
+        if other.path.id == first
+            || d.all == 0
+            || d.ready == 0
+            || !d.short && first != main.path.id && d.ready == 1
+        {
+            return false;
+        }
+        if other.path.id == main.path.id {
+            return true;
+        }
+        let late = main.wait_for_report(now).1 > 0;
+        (self.search.uses(other.path.id) || late)
+            && other.conservative(d.size, 1, now)
+                < main
+                    .arrival(d.size, 1, now)
+                    .saturating_add(main.finish(d.all))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -251,24 +300,55 @@ struct Demand {
     size: usize,
     all: usize,
     short: bool,
+    ready: usize,
     windows: usize,
     left: usize,
 }
 
 impl Connection {
-    pub(crate) fn prepare_paths(&mut self, views: &[View], count: usize, now: Instant) {
+    pub(crate) fn prepare_paths(
+        &mut self,
+        views: &[View],
+        count: usize,
+        now: Instant,
+    ) -> [Option<usize>; crate::auth::PATHS] {
         let queued = self.backlog();
         let m = self.picker.main(views, &self.clock, self.mtu, queued, now);
         self.picker
             .search
             .refresh(views, m, &mut self.clock, count, queued, now);
+        // Offer only the work that can actually go on a path. Counting
+        // the entire backlog on an idle backup biases its rate samples.
+        let d = self.demand();
+        let first = self.picker.first(views, &self.clock, d, now, false);
+        let mut offers = [None; crate::auth::PATHS];
+        for v in views {
+            let l = lane(&self.clock, v);
+            offers[v.id] = if first.id == v.id {
+                Some(if v.id == m.id {
+                    queued
+                } else if d.short {
+                    queued - self.queued
+                } else {
+                    d.left
+                })
+            } else if self
+                .picker
+                .eligible(l, lane(&self.clock, &m), first.id, d, now)
+            {
+                Some(self.queued)
+            } else if l.tick.bytes > 0 {
+                Some(0)
+            } else {
+                None
+            };
+        }
+        offers
     }
     pub(crate) fn path_action(&mut self, id: usize) -> Action {
         self.picker.search.action(id)
     }
-    /// Choose before making a packet so pacing, stripe membership and
-    /// tunnel delivery samples all use the same path.
-    pub(crate) fn poll_on(&mut self, views: &[View], now: Instant) -> R<Option<(usize, Vec<u8>)>> {
+    fn demand(&self) -> Demand {
         let id = self.choose().map(|n| self.scheduled[n]);
         let first = id.and_then(|id| self.pending.get(&id));
         let short = self.encoder.owed()
@@ -283,17 +363,23 @@ impl Connection {
         } else {
             1
         };
-        let demand = Demand {
+        Demand {
+            ready: self.scheduled.len(),
             size: self.mtu,
             all: self.queued,
             left,
             short,
             windows,
-        };
-        let view = self.picker.first(views, &self.clock, demand, now);
+        }
+    }
+    /// Choose before making a packet so pacing, stripe membership and
+    /// tunnel delivery samples all use the same path.
+    pub(crate) fn poll_on(&mut self, views: &[View], now: Instant) -> R<Option<(usize, Vec<u8>)>> {
+        let demand = self.demand();
+        let view = self.picker.first(views, &self.clock, demand, now, true);
         self.clock.lane = view.id;
         self.encoder.lane = view.id;
-        self.set_send_budget(view.budget)?;
+        self.install_budget(view.budget)?;
         self.set_policy(view.policy);
         let before = self.pn;
         let Some(data) = self.poll_transmit(now) else {
@@ -408,4 +494,42 @@ fn a_full_lane_does_not_charge_another_lanes_window() {
     assert_eq!(c.ticks[0].bytes, FIRST);
     c.progress(3, &ways, now);
     assert!(!c.in_flight());
+}
+
+#[test]
+fn reports_do_not_free_another_tunnels_window() {
+    let now = Instant::now();
+    let mut conn = Connection::new(1, true);
+    let b = example(0).budget;
+    conn.set_send_budget(b).unwrap();
+    conn.tunnel_flight(0, 0, b.window, Some(now), now);
+    conn.tunnel_flight(1, 0, 500, Some(now), now);
+    conn.clock.progress(42, &[42; crate::auth::PATHS], now);
+    conn.tunnel_flight(1, 500, 0, None, now);
+    assert!(!conn.clock.open(now, 1100, false));
+    assert_eq!(conn.clock.ticks[0].since(), Some(now));
+    assert_eq!(conn.clock.ticks[1].since(), None);
+    conn.tunnel_flight(0, b.window as u64, 0, None, now);
+    assert!(conn.clock.open(now, 1100, false));
+    conn.set_send_budget(b).unwrap();
+    conn.clock.charge(42, 900, 0, now);
+    conn.clock.progress(43, &Default::default(), now);
+    assert!(!conn.clock.in_flight());
+}
+
+#[test]
+fn idle_backup_is_not_offered_primary_backlog() {
+    let now = Instant::now();
+    let mut conn = Connection::new(1, true);
+    let id = conn.open("echo").unwrap();
+    conn.write(id, &[5; 32000]).unwrap();
+    let mut views = [example(0), example(1)];
+    views[1].out = 200_000_000;
+    views[1].low = views[1].out;
+    let offers = conn.prepare_paths(&views, 1, now);
+    assert_eq!(offers[0], Some(conn.backlog()));
+    assert_eq!(offers[1], None);
+    conn.tunnel_flight(1, 0, 1400, Some(now), now);
+    let offers = conn.prepare_paths(&views, 1, now);
+    assert_eq!(offers[1], Some(0));
 }

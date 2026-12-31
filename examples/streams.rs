@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tsubasa_wire_research::{
+    relay::tune_buffers,
     session::{HybridCache, HybridResponder, R, Session},
     streams::{Connection, Event},
 };
@@ -43,6 +44,7 @@ fn main() -> R<()> {
         return Err("local fixture".into());
     }
     let sock = UdpSocket::bind(if client { "127.0.0.1:0".parse()? } else { addr })?;
+    tune_buffers(&sock);
     let mode = args.get(3).map(|mode| mode == "packet");
     let mut session = if client {
         sock.connect(addr)?;

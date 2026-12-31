@@ -43,10 +43,16 @@ impl Path {
             self.asked = Some(Instant::now());
         }
     }
+    pub fn unconfirmed_since(&self, confirmed: u64) -> Option<Instant> {
+        let i = self
+            .sent
+            .partition_point(|(_, _, tag, _)| tag.sent_total() <= confirmed);
+        self.sent.get(i).map(|s| s.1)
+    }
     pub fn was_long(&self, ctr: u64) -> bool {
         self.long.contains(&ctr)
     }
-    pub fn record(&mut self, counter: u64, wire: &[u8]) {
+    pub fn record(&mut self, counter: u64, wire: &[u8], carries: bool) {
         if wire.len() >= 600 {
             if self.long.len() >= 128 {
                 self.long.pop_front();
@@ -60,7 +66,7 @@ impl Path {
         let tag = self
             .pacer
             .as_mut()
-            .map(|p| p.tag(wire.len(), self.srtt, now))
+            .map(|p| p.tag(if carries { wire.len() } else { 0 }, self.srtt, now))
             .unwrap_or_default();
         self.sent.push_back((counter, now, tag, wire.len()));
     }
@@ -138,4 +144,41 @@ fn held_time_and_duplicate_reports() {
     assert_eq!(p.srtt, Duration::from_millis(22));
     assert_eq!(p.variance, Duration::from_micros(11500));
     assert_eq!(p.minimum, Duration::from_millis(20));
+}
+
+#[test]
+fn stream_flight_trace() {
+    let mut p = Path {
+        pacer: Some(Default::default()),
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut sizes = vec![0_u64];
+    for i in 1_u64..=512 {
+        let at = start + Duration::from_micros(i * 100);
+        let n = if i % 5 < 2 { 72 } else { 1000 + i % 390 };
+        let tag = p
+            .pacer
+            .as_mut()
+            .unwrap()
+            .tag(if i % 5 < 2 { 0 } else { n as usize }, p.srtt, at);
+        p.sent.push_back((i, at, tag, n as usize));
+        sizes.push(sizes.last().unwrap() + n);
+        if i >= 16 && i % 4 == 0 {
+            let mut ack = [0_u8; 37];
+            let id = i - 9;
+            for (k, value) in [id, id, sizes[id as usize], id * 100 + 500]
+                .iter()
+                .enumerate()
+            {
+                ack[1 + k * 8..9 + k * 8].copy_from_slice(&value.to_be_bytes());
+            }
+            p.report(&ack, at, start);
+        }
+        let (sum, bytes) = p.pacer.as_ref().unwrap().flight();
+        let since = p
+            .unconfirmed_since(sum)
+            .map_or(0, |at| at.duration_since(start).as_micros());
+        println!("flight {i} {bytes} {since}");
+    }
 }

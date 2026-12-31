@@ -26,6 +26,11 @@ pub(crate) struct Tag {
     number: u64,
     clocked: bool,
 }
+impl Tag {
+    pub fn sent_total(&self) -> u64 {
+        self.sum
+    }
+}
 #[derive(Default)]
 pub(crate) struct Pacer {
     model: Controller,
@@ -60,6 +65,12 @@ impl Pacer {
             variation,
             probing_rtt: self.model.probing_rtt(),
         }
+    }
+    pub fn flight(&self) -> (u64, usize) {
+        (
+            self.confirmed,
+            (self.sent - self.confirmed).min(usize::MAX as u64) as usize,
+        )
     }
     pub fn bdp(&self) -> usize {
         self.model.bdp() as usize
@@ -159,6 +170,19 @@ impl Pacer {
         }
         self.sent += bytes as u64;
         self.number += 1;
+        // Control packets participate in packet/byte delivery reports and RTT
+        // samples. They do not consume the byte window or complete a probe.
+        if bytes == 0 {
+            return Tag {
+                prior,
+                sum: self.sent,
+                limited: true,
+                origin: Origin::default(),
+                trial_bytes: self.trial_bytes,
+                number: self.number,
+                clocked,
+            };
+        }
         let limited = self.model.paused(now)
             || self.model.probing_rtt()
             || if self.offered {

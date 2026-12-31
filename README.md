@@ -177,3 +177,12 @@ group. Pass the token, path and payload from `take_stream_packet_on` to
 the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
+
+The relay and examples request 8 MiB send and receive buffers. System
+limits can reduce the actual sizes. For sockets created by an embedding
+application, opt in with `relay::tune_buffers(&socket)` on each wire
+socket. The low-level session API preserves the host's choices.
+In `flush_stream`, controls remain eligible for RTT reports, but only data
+and repairs use the path's byte window. An ACK received over another path
+can advance the stream without releasing that window. The session frees
+bytes from the tunnel delivery counters of the path that carried them.

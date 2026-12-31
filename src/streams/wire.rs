@@ -42,6 +42,31 @@ impl<'a> Reader<'a> {
     }
 }
 
+// An unnumbered report or a numbered ping/credit update does not test
+// the path's capacity. Avoid rebuilding reports and payloads to classify
+// ordinary sends. This is a scheduling hint, not packet validation.
+pub(crate) fn carries(packet: &[u8]) -> bool {
+    let mut r = Reader(packet);
+    if packet.first() == Some(&0) {
+        let _ = r.byte();
+        if r.sized().is_err() {
+            return false;
+        }
+    }
+    if r.number().is_err() || r.number().is_err() {
+        return false;
+    }
+    match r.0.first() {
+        Some(1 | 7 | 10 | 17 | 20 | 24..=31) => true,
+        Some(_) => parse(packet).is_ok_and(|p| {
+            p.items
+                .iter()
+                .any(|i| matches!(i, Item::Data(..) | Item::Datagram(..) | Item::Repair(_)))
+        }),
+        None => false,
+    }
+}
+
 pub(super) enum Item<'a> {
     Frequency(u64, u64, u64),
     Datagram(u64, &'a [u8]),
@@ -268,4 +293,27 @@ pub(super) fn parse_datagram(packet: &[u8]) -> R<(u32, u64, &[u8])> {
     let token = u32::from_be_bytes(r.take(4)?.try_into()?);
     let id = r.number()?;
     Ok((token, id, r.0))
+}
+
+#[test]
+fn classify_payloads_after_tally_and_credit() {
+    for control in [
+        &[0, 1, 15][..],
+        &[1, 0, 6],
+        &[2, 1, 3, 1, 50],
+        &[3, 0, 14, 1, 1],
+        &[0, 0, 4, 0, 6],
+    ] {
+        assert!(!carries(control));
+    }
+    for data in [
+        &[1, 0, 10, 1, 1, 3][..],
+        &[0, 0, 2, 0, 3, 1, 2, 1, 0, 1, 0, 1, 9],
+        &[3, 0, 24, 1, 0, 4, 0, 0, 0],
+        &[1, 0, 9, 1, 3, 2, 11, 0, 0, 1, 0, 1, 0, 1, 1],
+        &[4, 0, 7, 1, 2, 1, 0, 0, 0, 4, 2, 7, 8],
+    ] {
+        parse(data).unwrap();
+        assert!(carries(data));
+    }
 }

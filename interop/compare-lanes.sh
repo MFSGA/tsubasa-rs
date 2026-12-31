@@ -61,3 +61,33 @@ done
 test "$(wc -l <"$work/go.out")" -eq 9532
 diff -u "$work/go.out" "$work/rust.out"
 echo "Matched 192 arrival estimates, 384 helper decisions, 48 sharing ratios and 8,908 reorder updates"
+
+cat >"$work/internal/cc/stream_flight_test.go" <<'GO'
+package cc
+import ("fmt";"time";"testing")
+func TestStreamFlight(t *testing.T) {
+ start:=time.Now()
+ e:=NewAt(start)
+ sizes:=[]uint64{0}
+ for i:=1;i<=512;i++ {
+    at:=start.Add(time.Duration(i)*100*time.Microsecond)
+    n,kind:=1000+i%390,Offered
+    if i%5<2 {n,kind=72,Filler}
+    e.OnSend(uint64(i),n,at,kind,kind==Offered)
+    sizes=append(sizes,sizes[i-1]+uint64(n))
+    if i>=16 && i%4==0 {
+        id:=uint64(i-9)
+        e.OnAck(Ack{Ctr:id,Number:id,Packets:id,Bytes:sizes[id],RecvAt:time.Duration(id*100+500)*time.Microsecond},at)
+    }
+    v:=e.View()
+    var since int64
+    if !v.Since.IsZero() {since=v.Since.Sub(start).Microseconds()}
+    fmt.Println("flight",i,v.InFlight,since)
+ }
+}
+GO
+(cd "$work" && go test -count=1 -run '^TestStreamFlight$' -v ./internal/cc) | grep '^flight ' >"$work/go.out"
+cargo test --locked --lib path::stream_flight_trace -- --nocapture | grep '^flight ' >"$work/rust.out"
+test "$(wc -l <"$work/go.out")" -eq 512
+diff -u "$work/go.out" "$work/rust.out"
+echo "Matched 512 outstanding byte counts and earliest send times including control traffic"

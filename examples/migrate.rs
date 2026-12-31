@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tsubasa_wire_research::{
+    relay::tune_buffers,
     session::{HybridCache, HybridResponder, R, Session, StreamPeer},
     streams::{Connection, Event},
 };
@@ -20,6 +21,7 @@ fn byte(j: usize, n: usize) -> u8 {
 }
 fn dial(addr: SocketAddr) -> R<(UdpSocket, Session)> {
     let s = UdpSocket::bind("127.0.0.1:0")?;
+    tune_buffers(&s);
     s.connect(addr)?;
     let link = HybridCache::default().dial_streams(&s, &KEY)?;
     s.set_nonblocking(true)?;
@@ -93,6 +95,7 @@ fn serve(c: &mut Connection, flows: &mut BTreeMap<u64, Echo>) -> R<bool> {
 
 fn server(addr: SocketAddr) -> R<()> {
     let s = UdpSocket::bind(addr)?;
+    tune_buffers(&s);
     s.set_nonblocking(true)?;
     let mut hs = HybridResponder::with_streams();
     let mut waiting = BTreeMap::<u32, Session>::new();
@@ -175,6 +178,7 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
     let mut sockets = Vec::new();
     if two_paths {
         let extra = UdpSocket::bind("127.0.0.1:0")?;
+        tune_buffers(&extra);
         extra.connect(addr)?;
         extra.set_nonblocking(true)?;
         link.add_path(&extra)?;

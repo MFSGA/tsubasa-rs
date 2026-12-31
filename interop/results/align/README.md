@@ -103,6 +103,22 @@ finding stalls and regressions. They do not characterize a physical link.
   157.171, 155.180 and 229.427. In ten Rust → Rust trials, every upload
   went predominantly by the lower-delay path, but no download did.
   This is a remaining difference from Go → Go (10/10 in each direction).
+- [Tunnel feedback](feedback/summary.csv) matched 512 additional Go
+  in-flight byte counts and earliest unconfirmed send times. In an
+  intermediate build with path-aware feedback, a single Rust → Rust
+  skew run fell to 33.594 Mbit/s. With diagnostic logging still enabled,
+  [three more runs](feedback/small-buffer.csv) gave a median of 64.036.
+  Asking the OS for the same 8 MiB socket buffers as Go raised the
+  [five-run median](feedback/tuned-buffer.csv) to 218.418. The OS may
+  cap this request. After removing logging and offering only the work
+  eligible for each path, the [12-run repeat](feedback/skew-repeat.csv)
+  gave medians of 269.068, 210.457, 244.875 and 221.373 Mbit/s. Large
+  packets used the faster upload leg 84.1%, 70.3%, 90.6% and 77.1% of
+  the time and the faster download leg 92.0%, 89.5%, 75.8% and 87.0%.
+  Rust → Rust favored the faster return leg in 12/12 trials, up from
+  0/10. Rust → Go favored the faster upload leg in 10/12. The host-wide
+  UDP receive-buffer error counter grew by 161 during this repeat. No
+  pair lost application bytes in any of the 48 transfers.
 
 ## Migration fixture
 

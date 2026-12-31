@@ -368,7 +368,18 @@ impl Session {
         id: usize,
         sock: &UdpSocket,
         peer: SocketAddr,
+        frame: Vec<u8>,
+    ) -> R<()> {
+        let carries = matches!(frame[0] & 63, 1 | 2 | 7 | 8 | 20..=24);
+        self.write_on(id, sock, peer, frame, carries)
+    }
+    pub(super) fn write_on(
+        &mut self,
+        id: usize,
+        sock: &UdpSocket,
+        peer: SocketAddr,
         mut frame: Vec<u8>,
+        carries: bool,
     ) -> R<()> {
         if self.chain.is_some() {
             return Err("upgrade pending".into());
@@ -411,7 +422,7 @@ impl Session {
             along.sent(id, ctr);
         }
         self.brief.sent(id, ctr);
-        r.path.record(ctr, &wire);
+        r.path.record(ctr, &wire, carries);
         Ok(())
     }
 }
