@@ -180,3 +180,10 @@ for both directions on the same session ID before accepting an echo.
 The matrix exercises Rust→Go, Go→Rust and Rust→Rust with required PQ.
 Rust uses RustCrypto ml-kem 0.3.7. No independent security audit has been
 performed.
+
+## Repair budget differential test
+
+Run `nix develop .#interop -c ./interop/compare-budget.sh` to compare the
+Rust tail calculation with upstream `fec.RepairsFor` for 7 generation
+sizes and 1001 loss probabilities each. The target is 0.001 and the
+repair bounds are 1 and 16. This isolates sizing from live loss sampling.
