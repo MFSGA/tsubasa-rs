@@ -46,7 +46,8 @@ pub(super) struct Tick {
     pub bytes: usize,
     spoken: usize,
     pub last: Option<Instant>,
-    pub(super) burst: Option<(Instant, f64)>,
+    pub run: Option<Instant>,
+    pub bursts: burst::Bursts,
 }
 impl Tick {
     pub fn since(&self) -> Option<Instant> {
@@ -69,6 +70,15 @@ pub(super) struct Clock {
     pub halve: Option<Instant>,
     pub repeat: Option<Instant>,
     pub probes: u32,
+    pub long: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Kind {
+    Other,
+    Member,
+    Repair,
+    Payload,
 }
 
 impl Clock {
@@ -100,7 +110,7 @@ impl Clock {
         let windows = if urgent && !b.probing_rtt { 2 } else { 1 };
         tick.bytes + size + b.overhead <= b.window.saturating_mul(windows)
     }
-    pub fn charge(&mut self, pn: u64, size: usize, queued: usize, now: Instant) {
+    pub fn charge(&mut self, pn: u64, size: usize, queued: usize, now: Instant, kind: Kind) {
         let Some(b) = self.budget else { return };
         let wire = size + b.overhead;
         let t = &mut self.ticks[self.lane];
@@ -109,19 +119,25 @@ impl Clock {
             return;
         }
         if t.last
-            .is_none_or(|at| now.saturating_duration_since(at) > b.trip())
-            && t.bytes < b.window / 8
+            .is_none_or(|at| now.saturating_duration_since(at) > b.srtt)
+            && t.bytes < lane::FIRST / 8
         {
-            let first = (queued + size).min(256 << 10) as f64 * 4. / b.trip().as_secs_f64();
-            t.burst = Some((now, first));
+            t.run = Some(now);
         }
         t.last = Some(now);
-        let rate = t
-            .burst
-            .filter(|(at, _)| now.saturating_duration_since(*at) < b.trip())
-            .map_or(b.bytes_per_second, |(_, first)| {
-                first.max(b.bytes_per_second)
-            });
+        t.bursts.expire(now, b.trip(), false);
+        let rested = t.bytes == 0 || t.bytes < t.bursts.mss() && t.bytes < lane::FIRST / 2;
+        if kind != Kind::Other && rested && !self.long {
+            let first = (queued + size).min(256 << 10) as f64 * 4. / b.trip().as_secs_f64();
+            t.bursts.start(b.bytes_per_second, first, now);
+        }
+        let rate = t.bursts.sent(
+            size,
+            kind == Kind::Member,
+            kind == Kind::Repair,
+            now,
+            b.bytes_per_second,
+        );
         let cost = wire + t.spoken.min(wire);
         t.spoken = 0;
         t.pace(cost, rate, now);
@@ -580,7 +596,7 @@ mod tests {
         for i in 0..64 {
             let now = start + Duration::from_micros(i * 200);
             let size = 900 + (i % 5) * 40;
-            c.charge(i + 1, size as usize, 0, now);
+            c.charge(i + 1, size as usize, 0, now, Kind::Other);
             let at = c.ticks[0]
                 .next
                 .unwrap()
@@ -598,7 +614,7 @@ mod tests {
         };
         let now = Instant::now();
         for pn in 1..=4 {
-            clock.charge(pn, 1050, 0, now);
+            clock.charge(pn, 1050, 0, now, Kind::Other);
         }
         assert!(!clock.open(now + MAX_ACK, 1100, false));
         assert!(clock.open(now + MAX_ACK, 1100, true));

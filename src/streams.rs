@@ -5,6 +5,8 @@
 //! then send poll_transmit output with Session::send_stream_packet. The
 //! application decides which targets to accept and owns its sockets.
 mod arrival;
+mod burst;
+pub use burst::BurstEstimate;
 pub(crate) mod lane;
 pub(crate) mod policy;
 mod schedule;
@@ -251,7 +253,11 @@ impl Connection {
         self.moved = true;
         self.requested_delay = 0;
         self.requested_every = 0;
-        self.clock = Default::default();
+        let old = std::mem::take(&mut self.clock);
+        for (previous, current) in old.ticks.into_iter().zip(&mut self.clock.ticks) {
+            current.bursts = previous.bursts;
+            current.bursts.restart();
+        }
         self.picker = Default::default();
         self.encoder.lane = 0;
         self.announced = 0;
@@ -268,6 +274,13 @@ impl Connection {
             return Ok(());
         }
         self.receive_at(packet, now)
+    }
+    /// Snapshot of pacing learned from short writes on a negotiated path.
+    pub fn burst_estimate(&self, path: u8) -> Option<BurstEstimate> {
+        self.clock
+            .ticks
+            .get(usize::from(path))
+            .map(|t| t.bursts.estimate())
     }
     pub fn coding_stats(&self) -> CodingStats {
         self.encoder.stats
@@ -870,14 +883,24 @@ impl Connection {
                 }
             } else if due {
                 self.feedback.clear(now, expanded);
-                self.clock.charge(0, ack.len(), 0, now);
+                self.clock
+                    .charge(0, ack.len(), 0, now, schedule::Kind::Other);
                 return Some(ack);
             }
         }
         if self.pn != before
             && let Some(ref p) = data
         {
-            self.clock.charge(self.pn, p.len(), self.queued, now);
+            let kind = if self.sent.contains_key(&self.pn) {
+                schedule::Kind::Member
+            } else if self.encoder.burst_repair {
+                schedule::Kind::Repair
+            } else if wire::carries(p) {
+                schedule::Kind::Payload
+            } else {
+                schedule::Kind::Other
+            };
+            self.clock.charge(self.pn, p.len(), self.queued, now, kind);
         }
         data
     }
@@ -885,6 +908,7 @@ impl Connection {
         !self.sent.is_empty() || self.clock.in_flight() && !self.pending.is_empty()
     }
     fn poll_numbered(&mut self, now: Instant, reserve: usize) -> Option<Vec<u8>> {
+        self.encoder.burst_repair = false;
         if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
             let first = self.encoder.earliest().unwrap_or(self.pn);
@@ -1008,6 +1032,7 @@ impl Connection {
             .front()
             .and_then(|id| self.pending.get(id)?.front())
             .is_some_and(|next| next.tag() == 10);
+        self.encoder.policy.burst_loss = self.clock.ticks[self.clock.lane].bursts.worst();
         self.encoder
             .member(pn, &mut p, now, self.mtu, boundary, last);
         debug_assert!(p.len() <= self.mtu);

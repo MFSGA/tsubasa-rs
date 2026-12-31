@@ -98,6 +98,22 @@ def summarize(root):
                         check(min(int(item[v]) for v in ("after_up","after_down")) >= 512
                               and int(item["lost_up"])+int(item["lost_down"]) > 0, item)
                 row.append(median(float(item["echo_mbps"]) for item in subset))
+    if (root / "bursts.csv").exists():
+        with (root / "bursts.csv").open() as f:
+            bursts = list(csv.DictReader(f))
+        check(len(bursts) == 24, "incomplete request/reply measurements")
+        for row in rows:
+            for case in ("clean", "loss"):
+                subset = [r for r in bursts if [r["client"], r["server"]] == row[:2] and r["case"] == case]
+                check(sorted(r["run"] for r in subset) == ["1", "2", "3"], subset)
+                for item in subset:
+                    check(item["echo_bytes"] == "524288" and item["lost_up"] == item["lost_down"]
+                          == ("3" if case == "loss" else "0") and min(float(item[f"request_{i}_ms"])
+                          for i in range(1, 17)) > 0, item)
+                    if row[0] == "Rust":
+                        check(0 < int(item["rust_samples"]) <= 16 and float(item["rust_rate_Bps"]) > 0, item)
+                row.append(median(float(item["p50_ms"]) for item in subset))
+                row.append(median(float(item["max_ms"]) for item in subset))
     if (root / "discovery.csv").exists():
         with (root / "discovery.csv").open() as f:
             discovery = list(csv.DictReader(f))
@@ -140,6 +156,8 @@ def summarize(root):
             columns += " late_mbps cutover_mbps smaller_mbps"
         if (root / "lanes.csv").exists():
             columns += " dual_mbps dual_skew_mbps dual_cut_mbps"
+        if (root / "bursts.csv").exists():
+            columns += " burst_p50_ms burst_max_ms burst_loss_p50_ms burst_loss_max_ms"
         if (root / "discovery.csv").exists():
             columns += " band_s combined_s"
         if (root / "dense.csv").exists():

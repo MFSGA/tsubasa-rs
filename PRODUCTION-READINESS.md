@@ -47,8 +47,9 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   queued data and half-size repairs. It still needs room for a repair of
   each outstanding stripe. If a live path shrinks below that size, large
   losses may remain unrecoverable. Multipath Streams have independent repair groups,
-  pacing and reorder feedback. Learned burst speeds and long-running tests
-  on physically distinct networks still need work.
+  pacing and reorder feedback. Short-write pacing matched 768
+  reference decisions. Long-running tests on physically distinct networks
+  are still outstanding.
   The embedding application must implement target policy and connections.
   Chimera Client and Server have not been linked or deployed.
 - The commands accept explicit IP endpoints. Full

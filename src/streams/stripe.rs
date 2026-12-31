@@ -212,6 +212,7 @@ pub(super) struct Encoder {
     pub lane: usize,
     open: [Option<(u64, Instant)>; crate::auth::PATHS],
     pub stats: CodingStats,
+    pub burst_repair: bool,
     pub far: (u64, u64, u64),
     pub ways: [u64; crate::auth::PATHS],
 }
@@ -304,6 +305,7 @@ impl Encoder {
         if b.cut == 1 {
             self.stats.whole_repairs += 1;
         }
+        self.burst_repair = b.policy.burst_loss.is_some();
         let f = b.repair(pn, self.lane, self.policy.compact);
         if f[0] >= 28 {
             self.stats.compact_repairs += 1;
@@ -323,7 +325,9 @@ impl Encoder {
         slot.1 = now + QUIET;
         let first = slot.0;
         let b = self.blocks.entry(first).or_default();
+        let burst = b.policy.burst_loss;
         b.policy = self.policy;
+        b.policy.burst_loss = b.policy.burst_loss.or(burst);
         b.lane = self.lane;
         wire::membership(packet, b.members.len(), pn - first, last);
         self.stats.compact_sources += u64::from(last);

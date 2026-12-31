@@ -42,7 +42,7 @@ func duplex(c net.Conn) {
 	}
 }
 
-func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net.UDPAddr, cfg relay.Config) {
+func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net.UDPAddr, cfg relay.Config, bursts bool) {
 	if server {
 		local, e := net.Listen("tcp4", "127.0.0.1:0")
 		check(e)
@@ -66,7 +66,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		return
 	}
 	var c *relay.Client
-	if cfg.Paths == 2 {
+	if cfg.Paths == 2 || bursts {
 		c = relay.NewClient(sock, addr, cfg, 0)
 	} else {
 		c = relay.NewMultiClient(sock, []*net.UDPAddr{addr, addr, addr}, cfg, 0)
@@ -74,6 +74,49 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 	check(c.Start(ctx))
 	if !c.StreamsAvailable() {
 		panic("missing Streams")
+	}
+	if bursts {
+		st, err := c.OpenStream("echo.test:7")
+		check(err)
+		defer st.Close()
+		check(st.SetDeadline(time.Now().Add(40 * time.Second)))
+		const length = 32768
+		var payload, reply [length]byte
+		var times []int64
+		for off := 0; off < perFlow; off += length {
+			for j := range payload {
+				payload[j] = sample(0, off+j)
+			}
+			now := time.Now()
+			n, e := st.Write(payload[:])
+			check(e)
+			if n != length {
+				panic("short write")
+			}
+			if off+length == perFlow {
+				check(st.(interface{ CloseWrite() error }).CloseWrite())
+			}
+			_, e = io.ReadFull(st, reply[:])
+			check(e)
+			times = append(times, time.Since(now).Microseconds())
+			for j, v := range reply {
+				if v != ^payload[j] {
+					panic("wrong reply")
+				}
+			}
+			if off+length != perFlow {
+				time.Sleep(6 * time.Millisecond)
+			}
+		}
+		if n, e := st.Read(reply[:]); n != 0 || e != io.EOF {
+			panic("expected end of stream")
+		}
+		fmt.Print("bursts ", perFlow)
+		for _, t := range times {
+			fmt.Print(" ", t)
+		}
+		fmt.Println()
+		return
 	}
 	var received atomic.Int64
 	var readClock sync.Mutex

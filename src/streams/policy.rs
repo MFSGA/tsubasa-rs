@@ -5,6 +5,8 @@ use crate::chance::{at_least, binomial, unusual};
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Loss {
     pub share: f64,
+    pub(super) total: u64,
+    pub(super) missing: u64,
     seen: usize,
     mask: u64,
     filled: usize,
@@ -33,6 +35,8 @@ impl Loss {
         if total > 4096 {
             return;
         }
+        self.total = self.total.saturating_add(total as u64);
+        self.missing = self.missing.saturating_add(missing as u64);
         for i in 0..total {
             let lost = (i + 1) * missing / total > i * missing / total;
             self.seen = (self.seen + 1).min(512);
@@ -96,6 +100,7 @@ pub(crate) struct Policy {
     pub limited: bool,
     pub drops: usize,
     pub background: Option<f64>,
+    pub burst_loss: Option<f64>,
 }
 
 impl Policy {
@@ -117,6 +122,9 @@ impl Policy {
             0.5
         };
         let mut p = self.loss.estimate(job.tail || job.small, job.critical);
+        if job.critical {
+            p = p.max(self.burst_loss.unwrap_or_default()).min(0.8);
+        }
         if conf < 0.97 {
             p = p.min(self.background.unwrap_or(1.));
         }

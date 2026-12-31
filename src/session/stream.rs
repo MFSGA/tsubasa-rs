@@ -53,6 +53,7 @@ impl Session {
             passed: path.lengths.passed.saturating_sub(overhead),
             drops: path.lengths.drops.saturating_sub(overhead),
             compact: self.tx.short,
+            burst_loss: None,
         }
     }
     /// Refresh delivery estimates on the steady path. Use flush_stream for
@@ -63,9 +64,20 @@ impl Session {
         let id = self.routes.steady();
         let mut policy = self.policy(id, overhead);
         let path = &mut self.routes.entries[id].path;
-        if let Some(p) = &mut path.pacer {
-            policy.limited = p.offer(conn.backlog(), Instant::now());
-            conn.set_send_budget(p.stream_budget(path.srtt, path.variance, overhead))?;
+        if let Some(p) = &path.pacer {
+            let now = Instant::now();
+            let mut v = p.stream_view(0, path, policy, overhead);
+            let long = conn.steady_demand(&v);
+            policy.limited = path
+                .pacer
+                .as_mut()
+                .unwrap()
+                .offer(if long { 1 << 30 } else { conn.backlog() }, now);
+            let p = path.pacer.as_ref().unwrap();
+            v.policy = policy;
+            v.budget = p.stream_budget(path.srtt, path.variance, overhead);
+            conn.set_send_budget(v.budget)?;
+            conn.delivery(&v, now, long);
         } else {
             conn.set_rtt(path.srtt);
         }
@@ -113,6 +125,7 @@ impl Session {
                 p.path_action(conn.path_action(v.id), now);
                 v.policy.limited = offers[v.id].is_none_or(|n| p.offer(n, now));
                 v.budget = p.stream_budget(path.srtt, path.variance, v.budget.overhead);
+                conn.path_delivery(v, now);
             }
         }
         while count < 64 {

@@ -6,8 +6,8 @@ use super::{
     *,
 };
 
-const FIRST: usize = 32 * 1452;
-const INIT: f64 = 2.885;
+pub(super) const FIRST: usize = 32 * 1452;
+pub(super) const INIT: f64 = 2.885;
 const SLACK: Duration = Duration::from_millis(2);
 
 fn nanos(d: Duration) -> i64 {
@@ -29,6 +29,7 @@ pub(crate) struct View {
     pub delivered: u64,
     pub receiver_at: u64,
     pub stood: Duration,
+    pub queue: Duration,
     pub keep: Duration,
 }
 
@@ -89,8 +90,8 @@ impl Lane<'_> {
     fn rested(&self, now: Instant) -> bool {
         let rtt = self.path.budget.srtt;
         self.tick
-            .burst
-            .is_some_and(|(t, _)| now.saturating_duration_since(t) < rtt)
+            .run
+            .is_some_and(|t| now.saturating_duration_since(t) < rtt)
             || self
                 .tick
                 .last
@@ -306,6 +307,35 @@ struct Demand {
 }
 
 impl Connection {
+    pub(crate) fn steady_demand(&self, main: &View) -> bool {
+        let bytes = self.queued.min(1 << 30);
+        lane(&self.clock, main).finish(bytes) > nanos(main.budget.srtt) * 3
+    }
+    pub(crate) fn path_delivery(&mut self, v: &View, now: Instant) {
+        self.delivery(v, now, self.clock.long);
+    }
+    pub(crate) fn delivery(&mut self, v: &View, now: Instant, long: bool) {
+        self.clock.long = long;
+        let t = &mut self.clock.ticks[v.id];
+        let quiet = self.queued == 0
+            && t.last
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(2));
+        let loss = v.policy.loss;
+        t.bursts.update(
+            burst::Delivery {
+                mss: v.policy.mss,
+                srtt: v.budget.trip(),
+                queue: v.queue,
+                bandwidth: v.bandwidth,
+                filled: v.filled,
+                limited: v.policy.limited,
+                packets: loss.total,
+                lost: loss.missing,
+            },
+            now,
+            quiet,
+        );
+    }
     pub(crate) fn prepare_paths(
         &mut self,
         views: &[View],
@@ -319,13 +349,17 @@ impl Connection {
             .refresh(views, m, &mut self.clock, count, queued, now);
         // Offer only the work that can actually go on a path. Counting
         // the entire backlog on an idle backup biases its rate samples.
+        let long = self.steady_demand(&m);
+        self.clock.long = long;
         let d = self.demand();
         let first = self.picker.first(views, &self.clock, d, now, false);
         let mut offers = [None; crate::auth::PATHS];
         for v in views {
             let l = lane(&self.clock, v);
             offers[v.id] = if first.id == v.id {
-                Some(if v.id == m.id {
+                Some(if long && views.len() == 1 {
+                    1 << 30
+                } else if v.id == m.id {
                     queued
                 } else if d.short {
                     queued - self.queued
@@ -437,6 +471,7 @@ fn example(id: usize) -> View {
         delivered: 0,
         receiver_at: 0,
         stood: Duration::ZERO,
+        queue: Duration::ZERO,
         keep: Duration::ZERO,
     }
 }
@@ -459,7 +494,13 @@ fn lane_trace() {
         };
         let elapsed = Duration::from_millis((i % 23) as u64 * 4);
         if !i.is_multiple_of(7) {
-            c.charge(1, 22000 - v.budget.overhead, 0, now - elapsed);
+            c.charge(
+                1,
+                22000 - v.budget.overhead,
+                0,
+                now - elapsed,
+                schedule::Kind::Other,
+            );
         }
         c.ticks[0].next = Some(now + Duration::from_millis((i % 3) as u64));
         v.heard = Some(now - Duration::from_millis((i % 21) as u64));
@@ -482,11 +523,11 @@ fn a_full_lane_does_not_charge_another_lanes_window() {
         budget: Some(example(0).budget),
         ..Default::default()
     };
-    c.charge(1, FIRST - 31, 0, now);
+    c.charge(1, FIRST - 31, 0, now, schedule::Kind::Other);
     assert!(!c.open(now, 1100, false));
     c.lane = 1;
     assert!(c.open(now, 1100, false));
-    c.charge(2, 1000, 0, now);
+    c.charge(2, 1000, 0, now, schedule::Kind::Other);
     let mut ways = [0; crate::auth::PATHS];
     ways[1] = 3;
     c.progress(1, &ways, now);
@@ -512,7 +553,7 @@ fn reports_do_not_free_another_tunnels_window() {
     conn.tunnel_flight(0, b.window as u64, 0, None, now);
     assert!(conn.clock.open(now, 1100, false));
     conn.set_send_budget(b).unwrap();
-    conn.clock.charge(42, 900, 0, now);
+    conn.clock.charge(42, 900, 0, now, schedule::Kind::Other);
     conn.clock.progress(43, &Default::default(), now);
     assert!(!conn.clock.in_flight());
 }

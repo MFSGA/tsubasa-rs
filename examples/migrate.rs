@@ -307,6 +307,89 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
     }
     Err(format!("deadline received {reads:?} written {writes:?}").into())
 }
+// Sixteen request/reply bursts share the same stream. Continue servicing
+// reports and timers while the application pauses between requests.
+fn bursts(addr: SocketAddr) -> R<()> {
+    const STEP: usize = 32768;
+    let (socket, link) = dial(addr)?;
+    let mut peer = StreamPeer::new(addr, link, 0x7a165782)?;
+    let id = peer.connection().open("echo.test:7")?;
+    let bytes: Vec<_> = (0..SIZE).map(|i| byte(0, i)).collect();
+    let start = Instant::now();
+    let mut next = start;
+    let mut issued = None;
+    let mut times = Vec::new();
+    let mut got = 0;
+    let mut buf = [0; 4096];
+    while start.elapsed() < Duration::from_secs(40) {
+        for _ in 0..32 {
+            match socket.recv(&mut buf) {
+                Ok(n) => {
+                    if n >= 4 && buf[..4] == peer.session().id().to_be_bytes() {
+                        peer.receive(&buf[..n], addr, Instant::now())?;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let connection = peer.connection();
+        while let Some(event) = connection.poll_event() {
+            match event {
+                Event::Data {
+                    id: stream,
+                    bytes: part,
+                } if stream == id => {
+                    let end = got + part.len();
+                    if end > SIZE
+                        || end > (times.len() + 1) * STEP
+                        || !part.iter().zip(&bytes[got..end]).all(|(&x, &y)| x == !y)
+                    {
+                        return Err("bad burst reply".into());
+                    }
+                    got = end;
+                    if got % STEP == 0 {
+                        let now = Instant::now();
+                        times.push(
+                            now.duration_since(issued.take().ok_or("unexpected data")?)
+                                .as_micros(),
+                        );
+                        next = now + Duration::from_millis(6);
+                    }
+                }
+                Event::Finished { id: stream } if stream == id && got == SIZE => {
+                    let state = connection.burst_estimate(0).unwrap();
+                    print!("bursts {SIZE}");
+                    for us in times {
+                        print!(" {us}");
+                    }
+                    println!(" {} {:.3} {}", state.samples, state.rate, state.held);
+                    return Ok(());
+                }
+                _ => return Err("unexpected burst event".into()),
+            }
+        }
+        if got < SIZE && issued.is_none() && Instant::now() >= next {
+            issued = Some(Instant::now());
+            if connection.write(id, &bytes[got..got + STEP])? != STEP {
+                return Err("short burst write".into());
+            }
+            if got + STEP == SIZE {
+                connection.finish(id)?;
+            }
+        }
+        if peer.flush(&socket, addr)? == 0 {
+            let timer = peer
+                .next_send()
+                .into_iter()
+                .chain((got < SIZE && issued.is_none()).then_some(next))
+                .min();
+            idle(std::iter::once(&socket), timer)?;
+        }
+    }
+    Err("burst deadline".into())
+}
+
 fn main() -> R<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next().ok_or("missing role")?;
@@ -315,7 +398,10 @@ fn main() -> R<()> {
         return Err("local fixture".into());
     }
     match mode.as_str() {
-        "client" => client(addr, args.next().as_deref() == Some("lanes")),
+        "client" => match args.next().as_deref() {
+            Some("bursts") => bursts(addr),
+            mode => client(addr, mode == Some("lanes")),
+        },
         "server" => server(addr),
         _ => Err("role".into()),
     }

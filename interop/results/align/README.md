@@ -167,6 +167,15 @@ finding stalls and regressions. They do not characterize a physical link.
   used the compact forms. Maximum group sizes ranged from 64 to 256.
   Application pauses under hard cutover were still long at 138.673 and
   261.777 ms for Rust → Go and Rust → Rust, versus 29.569 ms for Go → Go.
+- [Burst pacing](burst/summary.csv) matched 768 reference states
+  including held rates, retrials, queue growth and partial reports.
+  [24 single-stream trials](burst/bursts.csv) validated 384 replies.
+  Clean first-request medians were 12.668, 21.213, 21.675 and 21.419 ms.
+  Median request times were 12.044, 11.9775, 12.051 and 11.967 ms.
+  After three losses per direction, the median maximum request time was
+  27.695, 27.725, 26.638 and 26.538 ms. All 12 Rust-client measurements
+  had 15 completed short-write samples by EOF. The hard cut still had a
+  median maximum read gap of 189.744 ms for Rust → Rust.
 
 ## Migration fixture
 
@@ -208,3 +217,15 @@ closed stripe. `rust_compact_sources` counts LAST frames.
 `rust_whole` counts repairs whose source packets were coded whole.
 `rust_halved` counts changes of layout on already closed stripes. A
 stripe first closed as halves does not contribute to that column.
+
+## Timed short writes
+
+From the burst batch, `python3 interop/bursts.py out.csv` measures 16
+consecutive 32 KiB requests per trial over the same stream. The client
+checks inverted bytes and EOF. It pauses for 6 ms between replies and the
+next request. The relay adds 4 ms per direction with a separate send
+clock of 10 MB/s each way. The loss case drops the 120th, 121st and
+250th packets of at least 800 bytes in each direction. The rows report
+each request in ms, p50 and the maximum. Summary values are medians of
+three trials, including the median of the three maxima. Learned rates
+are in bytes per second. Application scheduling is part of each timing.

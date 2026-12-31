@@ -42,6 +42,7 @@ pub(crate) struct Pacer {
     trial_bytes: u64,
     phases: VecDeque<(u64, Origin)>,
     offset: Option<i128>,
+    forward_queue: Duration,
     burst_start: Option<Instant>,
     limited_until: Option<u64>,
     offered: bool,
@@ -109,6 +110,7 @@ impl Pacer {
             receiver_at: self.baseline.received,
             keep: self.model.keep(),
             stood: self.model.stood(),
+            queue: self.forward_queue,
         }
     }
     pub fn filling(&self) -> bool {
@@ -297,6 +299,7 @@ impl Pacer {
         self.offset = Some(low);
         let excess = offset - low;
         let queue = Duration::from_nanos(excess.min(i128::from(u64::MAX)) as u64);
+        self.forward_queue = queue;
         let min = self.model.min_rtt();
         let least = if min.is_zero() { rtt } else { min.min(rtt) };
         self.model.outbound_rtt(least.saturating_add(queue));
