@@ -15,7 +15,7 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
 ## Remaining compatibility and release work
 
 - The client serves one local application socket and one server. It retries
-  handshakes and reconnects. Path selection under mixed delays, automatic selection of thirds
+  handshakes and reconnects. Path selection under mixed delays, persistent path history
   and long-running session recovery still need implementation and testing.
 - The server caps active peers at 32, expires them after 120 seconds of
   inactivity and tracks up to 4096 recent handshake keys.
@@ -25,7 +25,10 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   repair requests run with `-fec`. Adding `-hybrid` enables sliding repairs
   when negotiated. Adaptive sizing uses source statistics and packet gaps.
   Congestion control with `-cc` implements delivery estimation and pacing.
-  Loss heuristics and path selection still differ. Calibration and streams remain open.
+  Loss heuristics and path selection still differ. Link sizing covers probes, declared limits and a coarse search with
+  bisection. A detected loss band can reduce fragment capacity below the
+  band. The Go calibrator uses a different statistical confidence test.
+  Streams remain open.
 - The commands accept explicit IP endpoints. Full
   configuration compatibility, TUN, cross-platform testing and real
   network performance have not been validated.

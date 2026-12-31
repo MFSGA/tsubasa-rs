@@ -23,6 +23,8 @@ def run(client, server):
             root = "target/" if lang == "Go" else "target/release/"
             cmd = [root + "tsubasa-" + role, "-listen", address(sock), *args, "-fec"]
             cmd.extend(flags if lang == "Go" else ["-hybrid"])
+            if lang == "Rust" and role == "client":
+                cmd.extend(flags)
             sock.close()
             proc = subprocess.Popen(cmd, env=env)
             stack.callback(stop, proc)

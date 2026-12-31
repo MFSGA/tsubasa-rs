@@ -41,6 +41,8 @@ pub struct Transport {
     pub handshake: Handshake,
     pub fec: bool,
     pub cc: bool,
+    pub mtu: u16,
+    pub calibrate: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Client {
@@ -58,6 +60,20 @@ pub struct Server {
 fn check(dest: SocketAddr) -> R<()> {
     if dest.port() == 0 || dest.ip().is_unspecified() {
         return Err("expected a concrete destination address and port".into());
+    }
+    Ok(())
+}
+fn dont_fragment(sock: &UdpSocket) -> R<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::net::sockopt::{
+            Ipv4PathMtuDiscovery, Ipv6PathMtuDiscovery, set_ip_mtu_discover, set_ipv6_mtu_discover,
+        };
+        if sock.local_addr()?.is_ipv4() {
+            set_ip_mtu_discover(sock, Ipv4PathMtuDiscovery::DO)?;
+        } else {
+            set_ipv6_mtu_discover(sock, Ipv6PathMtuDiscovery::DO)?;
+        }
     }
     Ok(())
 }
@@ -83,6 +99,8 @@ impl Client {
                     cc,
                     fec,
                     handshake: mode,
+                    mtu,
+                    calibrate,
                 },
         } = self;
         check(dest)?;
@@ -94,12 +112,14 @@ impl Client {
         let mut cache = HybridCache::default();
         while !stop.load(Ordering::Relaxed) {
             let wire = outbound(dest)?;
+            dont_fragment(&wire)?;
             let result = if mode == Handshake::Hybrid {
                 cache.dial(&wire, psk, fec)
             } else {
                 dial_with_policy(&wire, psk, mode == Handshake::Upgrade)
             };
             if let Ok(mut session) = result {
+                session.configure_link(mtu, calibrate)?;
                 if cc {
                     session.enable_cc()
                 }
@@ -110,6 +130,7 @@ impl Client {
                 let mut wires = vec![wire];
                 for _ in 1..paths {
                     let extra = outbound(dest)?;
+                    dont_fragment(&extra)?;
                     extra.set_nonblocking(true)?;
                     session.add_path(&extra)?;
                     wires.push(extra);
@@ -217,6 +238,8 @@ impl Server {
                     cc,
                     fec,
                     handshake: mode,
+                    mtu,
+                    calibrate,
                 },
         } = self;
         check(dest)?;
@@ -226,6 +249,7 @@ impl Server {
             idle
         };
         use std::{collections::HashMap, net::IpAddr, time::Instant};
+        dont_fragment(&wire)?;
         let mut peers = HashMap::<(IpAddr, u32), Peer>::new();
         let mut hybrid = HybridResponder::with_fec(fec);
         let mut seen = HashMap::<[u8; 32], Instant>::new();
@@ -270,6 +294,7 @@ impl Server {
                             if peers.contains_key(&(addr.ip(), session.id())) {
                                 continue;
                             }
+                            session.configure_link(mtu, calibrate)?;
                             if cc {
                                 session.enable_cc()
                             }

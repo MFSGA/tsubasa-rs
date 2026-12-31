@@ -55,6 +55,8 @@ def run(client, server, defaults=False, cc=False, pq=False, fec=False, hybrid=Fa
                 cmd.append("-cc")
             if fec:
                 cmd.append("-fec")
+            if lang == "Rust" and role == "client":
+                cmd.extend(flags)
             sock.close()
             proc = subprocess.Popen(cmd, env=env)
             stack.callback(stop, proc)

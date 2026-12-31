@@ -14,7 +14,12 @@ FEC with adaptive repair requests, and `-cc` for optional pacing. Append
 v314.03 already advertises this capability. Use `-hybrid` instead of
 `-pq` to carry ML-KEM pieces in the handshake. Combine it with `-fec`
 for sliding repairs when negotiated. Add `-paths 2` on the client
-to open two UDP paths in one session. See the [test matrix](interop/README.md)
+to open two UDP paths in one session. Short headers, compact feedback and
+compact data frames are negotiated. The hybrid client remembers paths where
+thirds can be used for a later handshake. The client calibrates by default.
+Use `-calibrate=false` to disable the periodic survey or `-mtu N` on either
+end for a UDP payload ceiling of 508–2048 bytes (default 1452). Reactive
+size probes can still run after apparent loss of large packets. See the [test matrix](interop/README.md)
 and [remaining gaps](PRODUCTION-READINESS.md) before interpreting the results.
 
 The [comparison report](interop/results/README.md) includes Go→Go,

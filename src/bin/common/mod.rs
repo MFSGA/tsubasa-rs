@@ -20,6 +20,8 @@ pub fn run(role: &str) -> R<()> {
     let listen: SocketAddr = args[1].parse()?;
     let dest: SocketAddr = args[3].parse()?;
     let mut paths = 1usize;
+    let mut mtu = 0u16;
+    let mut calibrate = client;
     let mut mode = Handshake::Ordinary;
     let mut cc = false;
     let mut fec = false;
@@ -35,6 +37,17 @@ pub fn run(role: &str) -> R<()> {
             } else {
                 Handshake::Hybrid
             };
+            continue;
+        }
+        if flag == "-mtu" {
+            mtu = options.next().ok_or("missing MTU")?.parse()?;
+            if !(508..=2048).contains(&mtu) {
+                return Err("MTU must be 508..=2048".into());
+            }
+            continue;
+        }
+        if client && let Some(on) = flag.strip_prefix("-calibrate=") {
+            calibrate = on.parse()?;
             continue;
         }
         if client && flag == "-paths" {
@@ -72,6 +85,8 @@ pub fn run(role: &str) -> R<()> {
     let stop = AtomicBool::new(false);
     let transport = Transport {
         handshake: mode,
+        mtu,
+        calibrate,
         fec,
         cc,
     };

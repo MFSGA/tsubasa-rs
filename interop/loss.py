@@ -27,6 +27,8 @@ def run(client, server, fec=True, losses=1, delayed=False, hybrid=False):
                 cmd.append("-hybrid")
             if fec:
                 cmd.append("-fec")
+            if lang == "Rust" and role == "client":
+                cmd.extend(flags)
             sock.close()
             proc = subprocess.Popen(cmd, env=env)
             stack.callback(stop, proc)

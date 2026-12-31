@@ -25,7 +25,7 @@ def run(client, server, test):
                 cmd.append("-hybrid")
             if lang == "Go" and role == "server":
                 cmd.append("-firewall=false")
-            if role == "client" and test != "mtu" and lang == "Go":
+            if role == "client" and test != "mtu":
                 cmd.append("-calibrate=false")
             sock.close()
             proc = subprocess.Popen(cmd, env=env)
@@ -33,6 +33,8 @@ def run(client, server, test):
             if role == "server":
                 time.sleep(0.5)
         app.connect(dest)
+        if test=="mtu":
+            return mtu(client,server,app,echo,relay,remote)
         peer = sid = None
         start = time.monotonic()
         send = start + 0.8
@@ -78,7 +80,54 @@ def run(client, server, test):
         raise TimeoutError((test,client,server,list(flights.values()),received))
 
 
+def mtu(client,server,app,echo,relay,remote):
+    # Only downstream is constrained. The calibrator must declare the new size
+    # to its peer for that peer to fragment the return traffic correctly.
+    peer = None
+    start = time.monotonic()
+    send = start+0.8
+    largest = drops = replies = 0
+    seq = 0
+    valid = set()
+    while time.monotonic()-start<55:
+        now=time.monotonic()
+        if now>=send:
+            app.send(seq.to_bytes(4,"big")+bytes(32))
+            seq+=1
+            send=now+0.15
+        for sock in select.select([relay,echo,app],[],[],0.01)[0]:
+            data,addr=sock.recvfrom(65536)
+            if sock is echo:
+                echo.sendto(data+bytes(4096),addr)
+            elif sock is app:
+                assert len(data)==4132 and data[4:]==bytes(4128)
+                valid.add(int.from_bytes(data[:4],"big"))
+                replies+=1
+                if len(valid)>=10 and drops and largest == 1273:
+                    print("mtu",client,server,largest,drops,replies,round(now-start,3),flush=True)
+                    return
+            elif addr==remote:
+                if len(data)>1273:
+                    drops+=1
+                    continue
+                largest=max(largest,len(data))
+                relay.sendto(data,peer)
+            else:
+                peer=addr
+                relay.sendto(data,remote)
+    raise TimeoutError((client,server,largest,drops,replies))
+
+
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:]==["mtu"]:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as pool:
+            jobs=[pool.submit(run,c,s,"mtu") for c,s in PAIRS]
+            for job in jobs:
+                job.result()
+        sys.exit()
+
     for pair in PAIRS:
         run(*pair, "thirds")
         run(*pair, "fallback")

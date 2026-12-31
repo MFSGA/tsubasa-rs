@@ -1,9 +1,11 @@
 //! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
 mod brief;
+mod calibration;
+pub use calibration::Sizes;
 mod hybrid;
 const SHORT: u64 = 1 << 15;
 const BRIEF: u64 = 1 << 25;
-const COMMON: u64 = SHORT | BRIEF;
+const COMMON: u64 = SHORT | BRIEF | calibration::PROBED;
 const THIRDS: u64 = 1 << 24;
 mod routes;
 mod upgrade;
@@ -154,6 +156,7 @@ fn session(
         caps,
         brief: Default::default(),
         highest_seq: 0,
+        link: Default::default(),
         long_received: false,
         long_confirmed: false,
         started: Instant::now(),
@@ -317,6 +320,7 @@ struct Stats {
     bytes: u64,
     received: u64,
     requested: bool,
+    probe: bool,
     closed: bool,
     told: Option<(Instant, u64)>,
 }
@@ -328,6 +332,7 @@ pub struct Session {
     seen: std::collections::BTreeMap<u8, u16>,
     brief: brief::Clock,
     highest_seq: u64,
+    link: calibration::Link,
     long_received: bool,
     long_confirmed: bool,
     chain: Option<Zeroizing<[u8; 32]>>,
@@ -382,6 +387,7 @@ impl Session {
         if self.chain.is_some() {
             return Ok(());
         }
+        self.flush_link(sock, peer)?;
         self.probe_paths(sock, peer)?;
         for id in 0..self.routes.entries.len() {
             while let Some((seq, data)) = self.routes.entries[id]
@@ -441,7 +447,7 @@ impl Session {
                 self.started.elapsed().as_micros() as u64,
                 self.caps & BRIEF != 0,
             );
-            if self.along.is_some() {
+            if self.along.is_some() || std::mem::take(&mut s.probe) {
                 value.extend((s.came as u64).to_be_bytes());
                 value.extend(((s.came >> 64) as u64).to_be_bytes());
             }
@@ -476,14 +482,22 @@ impl Session {
         data: &[u8],
         id: usize,
     ) -> R<()> {
-        const CHUNK: usize = 1200;
+        // Reserve for a FRAG and the longest repair it may produce.
+        let repair = if self.fec.is_some() {
+            15
+        } else if self.along.is_some() {
+            7
+        } else {
+            0
+        };
+        let chunk = self.wire_limit() - self.overhead() - 13 - repair;
         let total = u16::try_from(data.len())?;
         let protect = self
             .fec
             .as_mut()
-            .is_some_and(|c| c.begin_message(data.len(), data.len().max(1).div_ceil(CHUNK)));
-        for offset in (0..data.len().max(1)).step_by(CHUNK) {
-            let frame = if data.len() <= CHUNK {
+            .is_some_and(|c| c.begin_message(data.len(), data.len().max(1).div_ceil(chunk)));
+        for offset in (0..data.len().max(1)).step_by(chunk) {
+            let frame = if data.len() <= chunk {
                 Frame::Data { seq, payload: data }
             } else {
                 Frame::Fragment {
@@ -491,7 +505,7 @@ impl Session {
                     seq,
                     offset: offset as u16,
                     total,
-                    payload: &data[offset..(offset + CHUNK).min(data.len())],
+                    payload: &data[offset..(offset + chunk).min(data.len())],
                 }
             };
             let bytes = if self.tx.short && matches!(frame, Frame::Data { .. }) {
@@ -563,8 +577,11 @@ impl Session {
         let id = (wire[4] & 127) as usize;
         self.routes.learn(id, addr, ctr)?;
         self.long_received |= wire.len() >= 600;
+        self.link
+            .incoming(id, &packet.frame, wire.len(), self.overhead());
         for field in &packet.fields {
             let now = Instant::now();
+            self.link.field(field, &mut self.seen);
             if field.tag == 0x17 && field.value.len() == 6 {
                 let v = u16::from_be_bytes(field.value[..2].try_into()?);
                 if self
@@ -619,6 +636,8 @@ impl Session {
         }
         s.packets += 1;
         s.bytes += wire.len() as u64;
+        s.probe |= self.caps & calibration::PROBED != 0
+            && matches!(packet.frame, Frame::Other { kind: 5, .. });
         s.requested |= packet.report_requested
             || !matches!(packet.frame, Frame::Empty)
                 && self.every.is_some_and(|(_, period)| {

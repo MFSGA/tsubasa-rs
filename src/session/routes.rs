@@ -10,6 +10,7 @@ pub(super) struct Route {
     socket: Option<UdpSocket>,
     peer: Option<SocketAddr>,
     pub(super) path: Path,
+    pub(super) reach: calibration::Reach,
     pub(super) stats: Stats,
     last_question: Option<Instant>,
     waiting: Option<Instant>,
@@ -42,6 +43,7 @@ impl Route {
         let last = self.path.last_answer;
         let prior_loss = self.path.loss;
         let returning = self.silent(now);
+        self.reach.report(value, now);
         self.path.report(value, now);
         if self.path.last_answer != last {
             // Start a fresh interval on recovery. The missing counters span
@@ -202,10 +204,24 @@ impl Session {
         let r = &mut self.routes.entries[id];
         r.path.mark(&mut frame);
         let (wire, ctr) = self.tx.seal_counted(id, &frame).map_err(|_| "seal")?;
-        r.socket
+        let size = wire.len() as u16;
+        let send = r
+            .socket
             .as_ref()
             .unwrap_or(sock)
-            .send_to(&wire, r.peer.unwrap_or(peer))?;
+            .send_to(&wire, r.peer.unwrap_or(peer));
+        if let Err(e) = send {
+            if e.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) {
+                if frame[0] & 63 != 5 {
+                    r.reach.too_big(size);
+                }
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        if self.caps & calibration::PROBED != 0 {
+            r.reach.note(ctr, size, &frame);
+        }
         if frame[0] & 0x40 != 0 {
             let now = Instant::now();
             if r.silent(now) {
