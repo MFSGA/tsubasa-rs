@@ -47,7 +47,7 @@ impl Outgoing {
         }
     }
     pub(super) fn size(&mut self, now: Instant) {
-        let soon = self.span(now, 8) as f64;
+        let soon = self.soon.count(&self.history, self.next) as f64;
         self.run = soon.max(self.run * (1. - 1. / (2. * self.run + 8.)));
         if self.sized.is_some_and(|(at, n)| {
             now.saturating_duration_since(at) < Duration::from_millis(1) && self.run < n * 1.125
@@ -55,7 +55,9 @@ impl Outgoing {
             return;
         }
         self.sized = Some((now, self.run));
-        let sure = self.run.max(self.span(now, 40) as f64);
+        let sure = self
+            .run
+            .max(self.sure.count(&self.history, self.next) as f64);
         let Line {
             loss: p,
             clump: c,
@@ -80,9 +82,14 @@ mod tests {
     fn plan_trace() {
         let mut now = Instant::now();
         let mut tx = Outgoing::default();
-        for i in 0..1024u64 {
-            let us = [1, 20, 43, 182, 744, 1430, 2300, 5700][i as usize / 128];
-            now += Duration::from_micros(us + i * 17 % 41);
+        for i in 0..8192u64 {
+            // Fill the entire send history, then hit exact window boundaries.
+            let us = match i {
+                0..1024 => [1, 20, 43, 182, 744, 1430, 2300, 5700][i as usize / 128] + i * 17 % 41,
+                1024..6144 => 1,
+                _ => [8000, 0, 32000, 20000, 40000, 60000, 1, 2000][i as usize % 8],
+            };
+            now += Duration::from_micros(us);
             tx.push(vec![1, 0, 0, 0, 0, 0, 0], now).unwrap();
             let b = tx.budget;
             println!(
@@ -92,7 +99,7 @@ mod tests {
                 (b.share * 1e8).round() as i64,
                 (b.reads * 1e6).round() as i64
             );
-            let most = i as usize + 1;
+            let most = (i + 1).min(super::super::KEEP) as usize;
             let k = 1 + i as usize * 1011 % most;
             let b = Budget {
                 share: (i * 113 % 2201) as f64 / 1000.,

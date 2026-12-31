@@ -52,9 +52,14 @@ func TestPlanTrace(t *testing.T) {
     l.ps.active.Store(&[]uint8{})
     a:=l.along
     now:=time.Unix(1,0)
-    for i:=0;i<1024;i++{
-        us:=[]int{1,20,43,182,744,1430,2300,5700}[i/128]
-        now=now.Add(time.Duration(us+i*17%41)*time.Microsecond)
+    for i:=0;i<8192;i++{
+        us:=1
+        if i<1024 {
+            us=[]int{1,20,43,182,744,1430,2300,5700}[i/128]+i*17%41
+        } else if i>=6144 {
+            us=[]int{8000,0,32000,20000,40000,60000,1,2000}[i%8]
+        }
+        now=now.Add(time.Duration(us)*time.Microsecond)
         a.gap=max(min(now.Sub(a.last),alongLater),a.gap-a.gap/16)
         a.last=now
         a.sent.Add([]byte{1,0,0,0,0,0,0},now)
@@ -67,14 +72,14 @@ cat > "$work/internal/fec/thin_trace_test.go" <<'GO'
 package fec
 import ("fmt";"testing")
 func TestThinTrace(t *testing.T){
-    for i:=0;i<1024;i++{
-        most:=i+1
+    for i:=0;i<8192;i++{
+        most:=min(i+1,keepMost)
         fmt.Println("thin",i,howFor(1+i*1011%most,most,float64(i*113%2201)/1000,float64(i*7%321)/10))
     }
 }
 GO
 (cd "$work" && go test -count=1 -run '^Test(Plan|Thin)Trace$' -v ./link ./internal/fec) |grep -E '^(plan|thin) ' | sort >"$work/go.out"
 cargo test --locked --lib along::plan::tests::plan_trace -- --nocapture | grep -E '^(plan|thin) ' | sort >"$work/rust.out"
-test "$(wc -l <"$work/go.out")" -eq 2048
+test "$(wc -l <"$work/go.out")" -eq 16384
 diff -u "$work/go.out" "$work/rust.out"
-echo "Matched 1,024 sliding-window budgets and 1,024 repair memberships"
+echo "Matched 8,192 sliding-window budgets and 8,192 repair memberships"
