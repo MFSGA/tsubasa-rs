@@ -78,6 +78,11 @@ policy before opening a destination.
 
 ## Verify interoperability
 
+The [Linux performance report](interop/results/main/linux-performance/README.md)
+compares the Streams gateway and standalone UDP commands after v0.1.0
+with the published binaries and upstream Go. It includes eight rounds
+per pairing and the two-path p99 latency tradeoff.
+
 The [current report](interop/results/main/README.md) includes raw results
 for Go → Go, Rust → Go, Go → Rust and Rust → Rust. It measures payload
 throughput, RTT percentiles, loss recovery and active transfers across

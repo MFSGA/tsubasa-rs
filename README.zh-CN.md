@@ -72,6 +72,10 @@ Cargo 包名为 `tsubasa-wire-research`。启用可选的 `transport` 功能即�
 
 ## 验证互操作性
 
+[Linux 性能报告](interop/results/main/linux-performance/README.md)分别对比了
+v0.1.0 发布后的 Streams 网关和独立 UDP 程序、已发布版本与上游 Go 实现。
+每组配对各测八轮，报告也记录了双路径下 p99 延迟升高的情况。
+
 [当前报告](interop/results/main/README.md)提供 Go → Go、Rust → Go、Go → Rust、
 Rust → Rust 四组原始数据，涵盖有效吞吐量、往返时间分位数、丢包恢复和传输中的会话切换。
 [Streams 报告](interop/results/main/chimera-linux/README.md)还包含 Mihomo 和 Chimera，

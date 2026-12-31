@@ -1,5 +1,10 @@
 # Tracking Tsubasa main
 
+The [post-v0.1.0 Linux report](linux-performance/README.md) compares
+the Streams gateway and the downloadable UDP commands against Go in
+192 trials. It includes raw data, CPU placement, archived build hashes
+and the two-path p99 latency regression.
+
 The current [Go revision](../../upstream.rev) is
 [e06cc89](https://github.com/AFK-in-RL/tsubasa/commit/e06cc89237427763668f77b8517386c28983a465).
 The first column is the client. Each run builds the pinned Go commands and
