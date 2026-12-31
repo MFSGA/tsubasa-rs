@@ -111,7 +111,14 @@ impl Lane<'_> {
     }
     fn arrival_with(&self, size: usize, windows: usize, now: Instant, rested: bool) -> i64 {
         if self.path.stale {
-            return nanos(Duration::from_secs(3600));
+            // Delivery times share the peer's arbitrary clock offset.
+            // A literal hour can precede a healthy compact report whose
+            // time base starts at 2^32 microseconds. Keep the penalty
+            // relative to that offset and leave the lane attached.
+            return self
+                .path
+                .low
+                .saturating_add(nanos(Duration::from_secs(3600)));
         }
         let (due, mut late) = self.wait_for_report(now);
         if rested {
@@ -304,7 +311,8 @@ impl Picker {
         d: Demand,
         now: Instant,
     ) -> bool {
-        if other.path.id == first
+        if other.path.stale
+            || other.path.id == first
             || d.all == 0
             || d.ready == 0
             || !d.short && first != main.path.id && d.ready == 1
@@ -781,4 +789,36 @@ fn helper_takes_bulk_bytes_and_leaves_control_and_short_work_for_first() {
     assert!(c.streams[&bulk].waiting_bytes < 12000);
     assert_eq!(c.encoder.stats.interactive_sources, 0);
     assert_eq!(c.encoder.stats.helper_sources, 1);
+}
+
+#[test]
+fn after_a_rest_the_remote_clock_does_not_promote_a_stale_lane() {
+    let now = Instant::now();
+    let clock = Clock::default();
+    for epoch_us in [0_i64, 1 << 32, -(1 << 32), 1 << 46] {
+        let mut pair = [example(0), example(1)];
+        for v in &mut pair {
+            v.low = epoch_us * 1000;
+            v.out = v.low;
+        }
+        pair[0].stale = true;
+        let mut picker = Picker {
+            main: Some(0),
+            quick: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(picker.main(&pair, &clock, 1100, 1024, now).id, 1);
+        for short in [false, true] {
+            let d = Demand {
+                short,
+                size: 1100,
+                all: 1024,
+                windows: 1,
+                left: 1024,
+                ready: 1,
+                bulk_repair: false,
+            };
+            assert_eq!(picker.first(&pair, &clock, d, now, true).0.id, 1);
+        }
+    }
 }

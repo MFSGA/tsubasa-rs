@@ -3,10 +3,7 @@
 use super::*;
 use std::collections::VecDeque;
 
-fn report_size(short: bool, bitmap: bool) -> usize {
-    // One type octet, one length, the counters and optional delivery map.
-    2 + if short { 17 } else { 37 } + if bitmap { 16 } else { 0 }
-}
+use super::feedback::report_size;
 
 fn reserved(count: usize, short: bool, bitmap: bool) -> usize {
     if count == 0 {
@@ -163,8 +160,7 @@ impl Session {
         }
         let overhead = self.stream_overhead(conn.token());
         let now = Instant::now();
-        let waiting = conn.backlog();
-        let (ids, limit, stale) = self.routes.stream_paths(now, waiting > 0);
+        let (ids, limit, stale) = self.routes.stream_paths(now);
         self.refresh_mss();
         conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
         let mut views = Vec::with_capacity(ids.len());

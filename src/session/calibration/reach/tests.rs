@@ -142,3 +142,32 @@ fn silent_link_uses_short_markers_and_backs_off() {
     assert!(r.due(now, 1452, 24).is_empty());
     assert_eq!(r.deadline(), Some(now + RECHECK));
 }
+
+// Search different starting limits against the same wire ceiling. Even
+// without random loss the integer grid can finish just below that ceiling.
+#[test]
+fn reach_grid_trace() {
+    let now = Instant::now();
+    for initial in 1200..=1452 {
+        let mut path = Path::default();
+        let mut reach = Reach::default();
+        reach.begin(initial, now);
+        for step in 0..5 {
+            let bits = sweep(&mut reach, now, 10 * step + 1, 948);
+            let answered = reach.report(&bits, now, &mut path, Signal::default(), limits());
+            println!(
+                "grid {initial} {step} {} {} {} {}",
+                reach.limit(),
+                reach.under,
+                reach.over,
+                answered
+            );
+            assert!(reach.limit() <= 948);
+            if answered {
+                assert!(reach.limit() > 948 - STEPS);
+                break;
+            }
+            assert!(step < 4);
+        }
+    }
+}

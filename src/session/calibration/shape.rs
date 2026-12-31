@@ -36,6 +36,16 @@ impl Shape {
     pub(in crate::session) fn fits(self, plain: usize) -> bool {
         plain + self.around <= self.limit
     }
+    /// Keep fields below a forbidden size band when a frame starts there.
+    pub(in crate::session) fn behind(self, plain: usize) -> usize {
+        let wire = plain + self.around;
+        let cap = if self.low <= self.high && wire < self.low {
+            self.limit.min(self.low - 1)
+        } else {
+            self.limit
+        };
+        cap.saturating_sub(wire)
+    }
     pub(in crate::session) fn header(self, n: usize, short: Option<usize>) -> Option<usize> {
         if let Some(h) = short
             && self.fits(n + h)

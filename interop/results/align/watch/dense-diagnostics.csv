@@ -1,0 +1,12 @@
+variant,trial,client,server,case,detect_s,verify_s,search_sent,search_replies,initial_drops,verified,verify_bytes,padded_up,padded_down,max_down,verify_drops
+idle,1,Rust,Rust,dense,62.45,62.562,6057,2763,3390,51,65745,18,18,1452,0
+idle,2,Rust,Rust,dense,80.337,80.448,7795,3553,4314,51,65745,18,18,1452,0
+idle,3,Rust,Rust,dense,,,8741,3975,4766,0,0,0,0,0,0
+keep,1,Rust,Rust,dense,37.407,37.517,3594,1643,2029,51,65745,18,18,1452,0
+keep,2,Rust,Rust,dense,26.851,26.958,2561,1173,1466,51,65745,18,18,1452,0
+keep,3,Rust,Rust,dense,32.129,32.249,3076,1408,1731,51,65745,18,18,1452,0
+keep,4,Rust,Rust,dense,65.196,65.304,6320,2883,3518,51,65745,18,18,1452,0
+held,1,Rust,Rust,dense,16.128,16.235,1505,693,884,51,65745,18,18,1452,0
+held,2,Rust,Rust,dense,16.563,16.672,1547,713,930,51,65745,18,18,1452,0
+held,3,Rust,Rust,dense,16.725,16.833,1562,718,931,51,65745,18,18,1452,0
+held,4,Rust,Rust,dense,16.519,16.627,1540,708,904,51,65745,18,18,1452,0

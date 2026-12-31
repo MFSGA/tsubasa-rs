@@ -81,9 +81,7 @@ fn single_path_requests_a_report_without_waiting_for_keepalive() {
     r.alarm.sent(at + ms(25), Some(at), ms(20), 512);
     assert_eq!(routes.next_probe(at + ms(25)), Some(at + ms(80)));
     let r = &mut routes.entries[0];
-    r.waiting = Some(at + ms(81));
-    r.last_question = r.waiting;
-    r.questions = 1;
+    r.watch.simulate(at + ms(81), 1, 4, ms(40));
     assert_eq!(routes.next_probe(at + ms(82)), Some(at + ms(121)));
     let r = &mut routes.entries[0];
     r.open = false;

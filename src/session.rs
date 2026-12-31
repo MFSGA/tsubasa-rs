@@ -357,10 +357,13 @@ struct Stats {
     bytes: u64,
     received: u64,
     requested: bool,
+    wait: Option<Instant>,
     probe: bool,
     closed: bool,
     told: Option<(Instant, u64)>,
 }
+
+mod feedback;
 
 pub struct Session {
     initiator: bool,
@@ -409,6 +412,7 @@ impl Session {
             .into_iter()
             .chain(self.along.as_ref().and_then(|a| a.deadline()))
             .chain(self.reports.deadline())
+            .chain(self.routes.entries.iter().filter_map(|r| r.stats.wait))
             .chain(self.migration.deadline())
             .chain(self.link.deadline())
             .chain(self.reach_deadline())
@@ -440,6 +444,14 @@ impl Session {
         if self.chain.is_some() {
             return Ok(());
         }
+        if self
+            .routes
+            .entries
+            .iter()
+            .any(|r| r.stats.wait.is_some_and(|at| Instant::now() >= at))
+        {
+            self.answer(sock, peer)?;
+        }
         self.send_move(sock, peer)?;
         self.flush_link(sock, peer)?;
         self.send_request(sock, peer)?;
@@ -469,7 +481,11 @@ impl Session {
         Ok(())
     }
     fn report_value(&mut self, id: usize) -> (u8, Vec<u8>) {
+        self.delivery_report(id, true)
+    }
+    fn delivery_report(&mut self, id: usize, bitmap: bool) -> (u8, Vec<u8>) {
         let s = &mut self.routes.entries[id].stats;
+        s.wait = None;
         s.told = Some((Instant::now(), s.bytes));
         let (tag, mut value) = brief::report(
             id,
@@ -477,7 +493,7 @@ impl Session {
             self.started.elapsed().as_micros() as u64,
             self.caps & BRIEF != 0,
         );
-        if std::mem::take(&mut s.probe) || self.along.is_some() {
+        if bitmap && (std::mem::take(&mut s.probe) || self.along.is_some()) {
             value.extend((s.came as u64).to_be_bytes());
             value.extend(((s.came >> 64) as u64).to_be_bytes());
         }
@@ -499,7 +515,7 @@ impl Session {
         }
         for id in 0..self.routes.entries.len() {
             let s = &mut self.routes.entries[id].stats;
-            if !std::mem::take(&mut s.requested) {
+            if s.wait.is_some_and(|at| Instant::now() < at) || !std::mem::take(&mut s.requested) {
                 continue;
             }
             let (tag, value) = self.report_value(id);
@@ -712,7 +728,7 @@ impl Session {
         s.bytes += wire.len() as u64;
         s.probe |= self.caps & calibration::PROBED != 0
             && matches!(packet.frame, Frame::Other { kind: 5, .. });
-        s.requested |= packet.report_requested
+        let asks = packet.report_requested
             || !matches!(packet.frame, Frame::Empty)
                 && self.every.is_some_and(|(_, period)| {
                     !period.is_zero()
@@ -720,6 +736,9 @@ impl Session {
                             every::Request::worth(at.elapsed(), period, s.bytes - bytes)
                         })
                 });
+        if asks {
+            s.request(now, matches!(packet.frame, Frame::Other { kind: 3, .. }));
+        }
         s.closed |= matches!(
             packet.frame,
             Frame::Other {

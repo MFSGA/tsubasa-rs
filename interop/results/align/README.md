@@ -375,6 +375,27 @@ finding stalls and regressions. They do not characterize a physical link.
   and 441.613, 25.082, 23.088 and 8.551 ms with path one cut. The
   independent [dense UDP survey](lull/dense.csv) still exceeded 90 s on
   Rust → Rust. Go → Rust needed 79.756 s.
+- [Path questions and feedback](watch/summary.csv) matched 2,048 inbound
+  loss measurements and 2,048 question deadlines. On the [dense band](watch/dense.csv)
+  the four peers took 23.978, 15.319, 23.681 and 17.108 s, followed by
+  204 verified replies. A report for a KEEP can wait for returning data.
+  The [first](watch/step-incomplete.csv) and [second](watch/step-repeat-incomplete.csv)
+  builds with delayed reports but no UDP piggyback both missed 948 bytes
+  on Rust → Rust downloads, reaching 947 and delivering 1,747 of 1,758
+  and 1,741 of 1,752 requests. With piggyback, the [repeat](watch/ride.csv)
+  and [formal matrix](watch/step.csv) each passed all 32 strict stages.
+  First downstream packets at 948 bytes took 292.404, 292.471, 291.666 and
+  291.762 ms in the latter. The [first lane run](watch/lanes-incomplete.csv)
+  stopped on Go → Go, third skew trial. An initial 68-byte path-one
+  packet arrived via port zero. All 36 trials passed on an unchanged rerun.
+  A stale lane's penalty now uses the remote clock origin. Compare the
+  [original](watch/before-offset.csv) and [adjusted](watch/offset.csv)
+  clock tests. This deliberately avoids ranking a stale lane earlier
+  just because the compact feedback clock starts above one hour.
+  [After a pause](watch/rest.csv) on path one the medians of the slowest
+  replies were 477.633, 499.747, 8.661 and 8.606 ms. Rust → Rust [bulk
+  cuts](watch/lanes.csv) were slower than the preceding batch, falling
+  from 329.694 to 106.560 Mbit/s in this three-trial sample.
 
 ## Migration fixture
 
@@ -611,3 +632,18 @@ at each downward transition. The stage deadline is 75 seconds.
 oversize wire packets including calibration probes. Lost application
 messages can occur during the transition. The two directions can have
 different recheck delays because each sender uses its own loss history.
+
+The exact-size test is stricter than the reference's eight-byte search
+interval. `./interop/compare-reach.sh` runs the same 948-byte ceiling from
+253 starting limits (1,200 through 1,452). The Go and Rust search steps
+agreed. 205 finished at 948 bytes, 32 at 947, and 16 at 941–946. Distinct
+rechecks can begin at different sizes after an outage. Compare the
+`replies` and `largest_passed` columns if a stage fails. A stage below the
+exact target still fails the test.
+
+In the watch batch, the [instrumented dense runs](watch/dense-diagnostics.csv)
+used only Rust peers with a trace of the size classifier. The idle variant
+is the idle batch. The keep variant schedules UDP keepalives from outgoing
+traffic with jitter. The held variant also allows up to 20 ms for a KEEP
+report. These isolate timer changes. The normal matrix uses release
+binaries without classifier logging.

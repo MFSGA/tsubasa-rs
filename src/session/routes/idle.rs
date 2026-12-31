@@ -12,6 +12,7 @@ impl Routes {
     }
     pub(in crate::session) fn heard(&mut self, id: usize, now: Instant, counter: u64) {
         let r = &mut self.entries[id];
+        r.watch.inbound.add(counter & ((1u64 << 56) - 1), now);
         if r.stats.packets == 0 || counter > r.stats.highest {
             r.high_at = Some(now);
         }
@@ -34,22 +35,21 @@ impl Routes {
         }
     }
     pub(in crate::session) fn activity(&mut self, now: Instant, busy: bool) {
-        if self.entries.len() < 2 {
-            return;
-        }
-        if self.responder && !self.busy_at(now) {
-            self.age(now);
+        if !self.busy_at(now) {
+            if self.responder && self.entries.len() > 1 {
+                self.age(now);
+            }
+            if busy {
+                self.began = Some(now);
+            }
         }
         if busy {
             self.busy = Some(now);
+            self.crossed = self.crossed.saturating_add(1);
         }
     }
-    pub(in crate::session) fn stream_paths(
-        &mut self,
-        now: Instant,
-        busy: bool,
-    ) -> (Vec<usize>, usize, u16) {
-        self.activity(now, busy);
+    pub(in crate::session) fn stream_paths(&mut self, now: Instant) -> (Vec<usize>, usize, u16) {
+        self.activity(now, false);
         self.evaluate(now);
         let timed = self.entries.iter().enumerate().fold(0u16, |bits, (i, r)| {
             bits | (u16::from(r.path.direction.limits().is_some()) << i)
@@ -106,9 +106,12 @@ fn idle_trace() {
             let ms = ages[(n * (i + 1) + i * 7 + n / 3) % ages.len()];
             r.high_at = Some(now - Duration::from_millis(ms));
             r.open = true;
-            r.questions = if dead & (1 << i) != 0 { 4 } else { 0 };
-            r.waiting = Some(now - Duration::from_secs(1));
-            r.last_question = r.waiting;
+            r.watch.simulate(
+                now - Duration::from_secs(1),
+                if dead & (1 << i) != 0 { 4 } else { 0 },
+                3,
+                Duration::from_millis(20),
+            );
         }
         routes.age(now);
         let stale = routes

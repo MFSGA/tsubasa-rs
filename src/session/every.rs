@@ -81,9 +81,7 @@ impl Session {
             return;
         }
         let extra = if frame[0] & 128 == 0 { 10 } else { 8 };
-        let shape = self.shape();
-        let size = frame.len() + extra;
-        if !shape.fits(size) || shape.padded(size) != size {
+        if self.shape().behind(frame.len()) < extra {
             return;
         }
         let mut length = 8;

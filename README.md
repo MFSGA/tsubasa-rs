@@ -286,6 +286,18 @@ The counts decay with a 15-second time constant. A later delivery report
 can fill a gap without adding another RTT sample. FEC still counts
 missing packets in its own packet-based window.
 
+The route monitor estimates the reverse direction from incoming
+counters. Inspect `incoming_loss` and `incoming_samples` alongside
+`loss`, `unanswered` and the cumulative `questions` count. A series of
+missed reports uses both directions to set a retry threshold. The delay
+is measured from the latest request. Traffic on other paths can trigger
+short samples without requesting immediate delivery reports.
+
+A KEEP can leave a report pending for up to 20 ms. Ordinary traffic can
+carry it earlier, with preference given to the outgoing path. A full
+payload or an excluded size band can leave the report pending. Call
+`Session::flush` when `next_send` comes due even on an otherwise idle link.
+
 For multiple Streams paths, enable CC, call `Session::flush` and
 `Session::answer`, then `Session::flush_stream`. That method chooses the
 path before producing each packet and drains at most 64 per call. Each

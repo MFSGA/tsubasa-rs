@@ -85,10 +85,42 @@ func TestReachTrace(t *testing.T) {
     }
  }
 }
+func TestGridTrace(t *testing.T) {
+ for initial:=1200;initial<=1452;initial++ {
+    l,err:=New(&crypto.Session{},sizing.Window{},1452,0)
+    if err!=nil {t.Fatal(err)}
+    p,now:=l.paths[0],time.Now()
+    r:=&p.reach
+    r.under,r.over=initial/2+reachRoom,initial
+    r.most=r.under
+    for step:=0;step<5;step++ {
+        r.tried=nil
+        var bits [2]uint64
+        for j:=0;j<10;j++ {
+            n:=r.under+(r.over-r.under)*j/8
+            if j==9 {n=r.under}
+            if n<=948 {bits[0]|=1<<(9-j)}
+            r.tried=append(r.tried,tried{n:uint64(10*step+j+1),long:n})
+        }
+        r.take(uint64(10*step+10),bits)
+        l.answerLocked(p,now)
+        answered:=l.Reached()!=0
+        fmt.Println("grid",initial,step,r.most,r.under,r.over,answered)
+        if answered{break}
+    }
+ }
+}
 GO
-(cd "$work" && go test -count=1 -run '^TestReachTrace$' -v ./link) >"$work/out" || { tail -20 "$work/out"; exit 1; }
+(cd "$work" && go test -count=1 -run '^Test(Reach|Grid)Trace$' -v ./link) >"$work/out" || { tail -20 "$work/out"; exit 1; }
 grep '^reach ' "$work/out" >"$work/go.out"
 cargo test --locked --lib reach::tests::reach_trace -- --nocapture | grep '^reach ' >"$work/rust.out"
 test "$(wc -l <"$work/go.out")" -eq 1280
 diff -u "$work/go.out" "$work/rust.out"
 echo "Matched 1,280 bitmap search, recovery and retry states"
+
+grep '^grid ' "$work/out" >"$work/go.grid"
+cargo test --locked --lib reach::tests::reach_grid_trace -- --nocapture | grep '^grid ' >"$work/rust.grid"
+test "$(grep -c ' true$' "$work/go.grid")" -eq 253
+diff -u "$work/go.grid" "$work/rust.grid"
+echo "Matched 253 searches for the same ceiling with different starting sizes"
+awk '$NF=="true" { n[$4]++ } END{for (k in n) print "Limit", k, n[k]}' "$work/go.grid" | sort
