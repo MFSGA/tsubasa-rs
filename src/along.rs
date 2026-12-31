@@ -1,7 +1,7 @@
 //! Wire v2 §5.12. Sliding repairs use a stream of source numbers per direction.
 use crate::{
     Frame, decode,
-    fec::{mixed, mul, recover, unpack_symbol},
+    fec::{add_scaled, mixed, recover, unpack_symbol},
     session::R,
 };
 use std::{
@@ -209,11 +209,10 @@ struct Outgoing {
 impl Outgoing {
     fn span(&self, at: Instant, ms: u64) -> usize {
         let d = Duration::from_millis(ms);
-        self.history
-            .iter()
-            .rev()
-            .take_while(|s| at.duration_since(s.at) < d)
-            .count()
+        self.history.len()
+            - self
+                .history
+                .partition_point(|s| at.duration_since(s.at) >= d)
     }
     fn repairs(&mut self, last: u64, k: usize, count: usize, out: &mut Vec<Vec<u8>>) -> R<()> {
         let base = self.next - self.history.len() as u64;
@@ -360,14 +359,12 @@ impl Outgoing {
 }
 
 fn subtract(value: &mut [u8], data: &[u8], coefficient: u8) {
-    for (dst, x) in value.iter_mut().zip(
-        (data.len() as u16)
-            .to_be_bytes()
-            .into_iter()
-            .chain(data.iter().copied()),
-    ) {
-        *dst ^= mul(coefficient, x);
-    }
+    add_scaled(
+        &mut value[..2],
+        &(data.len() as u16).to_be_bytes(),
+        coefficient,
+    );
+    add_scaled(&mut value[2..], data, coefficient);
 }
 struct Equation {
     unknown: BTreeMap<u64, u8>,

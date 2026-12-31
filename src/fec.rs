@@ -10,21 +10,34 @@ pub enum FecError {
 const MAX_SOURCES: usize = 128;
 const MAX_SYMBOL: usize = 65535;
 
-pub(crate) fn mul(mut a: u8, mut b: u8) -> u8 {
-    let mut r = 0;
-    while b != 0 {
-        if b & 1 != 0 {
-            r ^= a;
+// Each row is one coefficient applied to all possible symbol bytes.
+// Derive the even products by doubling, the odd ones by adding the row.
+static PRODUCTS: [[u8; 256]; 256] = {
+    let mut table = [[0u8; 256]; 256];
+    let mut a = 0;
+    while a < 256 {
+        let mut b = 0;
+        while b < 128 {
+            let x = table[a][b];
+            let twice = (x << 1) ^ if x & 128 == 0 { 0 } else { 0x1d };
+            table[a][2 * b] = twice;
+            table[a][2 * b + 1] = twice ^ a as u8;
+            b += 1;
         }
-        let high = a & 0x80 != 0;
-        a <<= 1;
-        if high {
-            a ^= 0x1d;
-        }
-        b >>= 1;
+        a += 1;
     }
-    r
+    table
+};
+fn mul(a: u8, b: u8) -> u8 {
+    PRODUCTS[a as usize][b as usize]
 }
+pub(crate) fn add_scaled(dst: &mut [u8], src: &[u8], c: u8) {
+    let row = &PRODUCTS[c as usize];
+    for (x, &b) in dst.iter_mut().zip(src) {
+        *x ^= row[b as usize];
+    }
+}
+
 fn inv(a: u8) -> u8 {
     debug_assert_ne!(a, 0);
     let mut r = 1;
@@ -87,9 +100,7 @@ pub(crate) fn combine(sources: &[Vec<u8>], cs: &[u8]) -> Result<Vec<u8>, FecErro
     }
     let mut coded = vec![0; width];
     for (&c, s) in cs.iter().zip(sources) {
-        for (dst, &src) in coded.iter_mut().zip(s) {
-            *dst ^= mul(c, src)
-        }
+        add_scaled(&mut coded, s, c);
     }
     Ok(coded)
 }
@@ -122,12 +133,8 @@ pub fn recover(k: usize, equations: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Vec<u8>
         for row in a.iter_mut().chain(tail.iter_mut()) {
             let factor = row.0[col];
             if factor != 0 {
-                for (x, &p) in row.0.iter_mut().zip(&pivot_row.0) {
-                    *x ^= mul(factor, p)
-                }
-                for (x, &p) in row.1.iter_mut().zip(&pivot_row.1) {
-                    *x ^= mul(factor, p)
-                }
+                add_scaled(&mut row.0, &pivot_row.0, factor);
+                add_scaled(&mut row.1, &pivot_row.1, factor);
             }
         }
     }
@@ -161,6 +168,25 @@ pub(crate) fn mixed(generation: u32, index: u32, n: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_symbol_products_match_polynomial_multiplication() {
+        for a in 0u16..256 {
+            for b in 0u16..256 {
+                let mut p = 0;
+                for bit in 0..8 {
+                    if (b >> bit) & 1 != 0 {
+                        p ^= a << bit;
+                    }
+                }
+                for bit in (8..=14).rev() {
+                    if p >> bit != 0 {
+                        p ^= 0x11d << (bit - 8);
+                    }
+                }
+                assert_eq!(mul(a as u8, b as u8), p as u8);
+            }
+        }
+    }
     #[test]
     fn multiplicative_inverses() {
         for a in 1..=255u8 {
