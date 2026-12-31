@@ -203,6 +203,13 @@ A single pacing delay above 50 ms or a full queue drops the write.
 `Session::datagram_stats()` reports pending, emitted and dropped writes,
 plus payload and wire byte totals. This covers paced UDP only.
 
+With sliding repairs, the sender estimates loss separately on transmissions
+that follow a longer gap. When they see significantly fewer drops, their
+loss rate sets the repair budget. Four consecutive forward queue estimates
+over 3 ms also suppress the extra repair floor on large groups. The budget
+uses only active paths and skips the MTU probe sequence. The sender adjusts
+how many older sources enter a repair as traffic and coding costs grow.
+
 A host that owns its own delivery estimator can call `set_send_budget`.
 Without an estimator, standalone connections use immediate reports, a
 32-packet flight limit and timer-based packet retries.

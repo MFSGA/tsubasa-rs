@@ -261,6 +261,9 @@ impl Session {
             probed: self.caps & PROBED != 0,
         };
         let r = &mut self.routes.entries[id];
+        if let Some(along) = &mut self.along {
+            along.report(v, r.path.forward_delay, now);
+        }
         let gap = signal.vanished > 0 && signal.vanished != r.path.lengths.drops;
         let found = r.reach.report(v, now, &mut r.path, signal, limits);
         self.refresh_mss();
@@ -385,8 +388,13 @@ impl Session {
                 let pending = self.routes.entries[id]
                     .reach
                     .due(Instant::now(), max, overhead);
-                for f in pending {
-                    self.send_on(id, sock, peer, f)?;
+                if !pending.is_empty() {
+                    for f in pending {
+                        self.send_on(id, sock, peer, f)?;
+                    }
+                    if let Some(along) = &mut self.along {
+                        along.after_probe(id);
+                    }
                 }
             }
         }

@@ -255,6 +255,11 @@ impl Routes {
         }
         Ok(changed)
     }
+    pub(super) fn active_mask(&self) -> u16 {
+        self.entries.iter().enumerate().fold(0, |mask, (id, r)| {
+            mask | (u16::from(r.open && r.active) << id)
+        })
+    }
     pub(super) fn report(&mut self, id: usize, v: &[u8], now: Instant) -> crate::path::Signal {
         self.entries[id].report(v, now, self.epoch)
     }

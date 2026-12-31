@@ -67,116 +67,10 @@ fn enough(p: f64, clump: f64, k: f64, miss: f64) -> f64 {
     r
 }
 
-#[derive(Default)]
-struct PathLoss {
-    sent: u64,
-    last: Option<Instant>,
-    gap: f64,
-    judged: u64,
-    at: Option<Instant>,
-    count: f64,
-    lost: f64,
-    dispersion: f64,
-    clean: f64,
-}
-impl PathLoss {
-    fn sent(&mut self, n: u64, now: Instant) {
-        let gap = self
-            .last
-            .replace(now)
-            .map_or(0.02, |t| now.duration_since(t).as_secs_f64().min(0.02));
-        self.gap += (gap - self.gap) / 32.;
-        self.sent = n;
-    }
-    fn report(&mut self, n: u64, bits: u128, now: Instant) {
-        if bits == 0 || n > self.sent || n <= self.judged {
-            return;
-        }
-        // Leave a short tail for packets that were overtaken in flight.
-        let defer = ((0.003 / self.gap.max(1e-6)) as u64)
-            .min((n - self.judged) / 2)
-            .min(64);
-        let first = (self.judged + 1).max(n.saturating_sub(127));
-        let last = n - defer;
-        let mut holes = 0.;
-        let mut missing = 0.;
-        let mut previous = true;
-        for i in first..=last {
-            let here = bits >> (n - i) & 1 != 0;
-            if !here {
-                missing += 1.;
-                if previous {
-                    holes += 1.;
-                }
-            }
-            previous = here;
-        }
-        self.judged = last;
-        let total = (last - first + 1) as f64;
-        let fade = self
-            .at
-            .replace(now)
-            .map_or(1., |at| (-now.duration_since(at).as_secs_f64() / 2.).exp());
-        self.count *= fade;
-        self.lost *= fade;
-        self.dispersion *= fade;
-        let expected = self.lost.max(1.) / self.count.max(1.) * total;
-        if holes > expected + 4. * expected.sqrt() + 1. {
-            self.count = 0.;
-            self.lost = 0.;
-            self.dispersion = 0.;
-        }
-        self.count += total;
-        self.lost += missing;
-        self.dispersion += (missing - total * self.lost / self.count).powi(2);
-        self.clean = if missing > 0. {
-            0.
-        } else {
-            (self.clean + total).min(1e5)
-        };
-    }
-}
-
-#[derive(Default)]
-struct Weather(Vec<PathLoss>);
-impl Weather {
-    fn update(&mut self, v: &[u8]) {
-        if v.len() != 53 || v[0] != v[1] & 127 {
-            return;
-        }
-        let get = |at| u64::from_be_bytes(v[at..at + 8].try_into().unwrap());
-        if let Some(path) = self.0.get_mut(v[0] as usize) {
-            path.report(
-                get(1) & ((1 << 56) - 1),
-                (u128::from(get(45)) << 64) | u128::from(get(37)),
-                Instant::now(),
-            );
-        }
-    }
-    fn estimate(&self) -> (f64, f64) {
-        let (mut weight, mut lost, mut clump) = (0f64, 0f64, 1f64);
-        for path in &self.0 {
-            if path.lost < 0.01 {
-                weight += path.count.max(path.clean);
-            } else {
-                weight += path.count;
-                lost += path.lost;
-                let variance = path.lost * (1. - path.lost / path.count);
-                if variance > 0. {
-                    clump = clump.max(path.dispersion / variance);
-                }
-            }
-        }
-        let n = weight.max(0.001);
-        let p = lost / n;
-        (
-            crate::adapt::upper(p, n, 1.645)
-                .min(0.1f64.max(p * 1.5))
-                .min(0.6),
-            clump,
-        )
-    }
-}
+mod plan;
+use plan::Budget;
+mod weather;
+use weather::{Line, Weather};
 
 struct Saved {
     at: Instant,
@@ -189,6 +83,9 @@ struct Outgoing {
     history: VecDeque<Saved>,
     weather: Weather,
     run: f64,
+    sized: Option<(Instant, f64)>,
+    gap: Duration,
+    budget: Budget,
     credit: f64,
     asked: Option<u16>,
     spent: usize,
@@ -204,20 +101,20 @@ impl Outgoing {
                 .history
                 .partition_point(|s| at.duration_since(s.at) >= d)
     }
-    fn repairs(&mut self, last: u64, k: usize, count: usize, out: &mut Vec<Vec<u8>>) -> R<()> {
+    fn repairs(
+        &mut self,
+        last: u64,
+        k: usize,
+        count: usize,
+        budget: Budget,
+        out: &mut Vec<Vec<u8>>,
+    ) -> R<()> {
         let base = self.next - self.history.len() as u64;
         if last < base || last >= self.next || k == 0 {
             return Ok(());
         }
         let index = (last - base) as usize;
-        let mut code = 1;
-        while code < 63 && reach(code) < k && reach(code + 1) <= index + 1 {
-            code += 1;
-        }
-        let mut how = code << 10;
-        while reach(code).saturating_sub(32) >> (how >> 7 & 7) > 96 {
-            how += 128;
-        }
+        let how = budget.header(k, index + 1);
         for _ in 0..count.min(32) {
             let sent = &mut self.history[index];
             let how = how | u16::from(sent.seed);
@@ -243,6 +140,7 @@ impl Outgoing {
         Ok(())
     }
     fn push(&mut self, frame: Vec<u8>, now: Instant) -> R<Vec<Vec<u8>>> {
+        let wait = self.spacing(now);
         let id = self.next;
         self.next += 1;
         let mut wire = vec![23];
@@ -258,22 +156,14 @@ impl Outgoing {
         }
         self.spent = self.spent.saturating_sub(1);
         let mut out = vec![wire];
-        let soon = self.span(now, 8) as f64;
-        self.run = soon.max(self.run * (1. - 1. / (2. * self.run + 8.)));
-        let sure = self.run.max(self.span(now, 40) as f64);
-        let (p, c) = self.weather.estimate();
-        let quota = |n: f64, target: f64, max: f64| enough(p, c, n, (n * target).min(max)) / n;
-        let mut share = quota(self.run, 0.002, 0.02).max(quota(sure, 0.0001, 0.001));
-        if self.run > 16. {
-            share = share.max(enough(p / c, 1., 16., 0.01) / 16.);
-        }
-        self.credit += share.min(1f64.max(16. / self.run).max(2. * p / (1. - p)));
+        self.size(now);
+        self.credit += self.budget.share;
         let count = self.credit.floor() as usize;
         self.credit -= count as f64;
         if count > 0 {
-            self.repairs(id, self.span(now, 60), count, &mut out)?
+            self.repairs(id, self.span(now, 60), count, self.budget, &mut out)?
         }
-        self.close = Some(now + Duration::from_millis(2));
+        self.close = Some(now + wait);
         self.delayed = None;
         Ok(out)
     }
@@ -292,7 +182,9 @@ impl Outgoing {
         if self.close.is_some_and(|t| now >= t) {
             self.close = None;
             self.credit = 0.;
-            let (p, c) = self.weather.estimate();
+            let Line {
+                loss: p, clump: c, ..
+            } = self.weather.estimate();
             let mut need = 0usize;
             let mut n = 1usize;
             while n <= self.span(at, 8) {
@@ -306,14 +198,21 @@ impl Outgoing {
                 need = need.max(want.saturating_sub(made));
                 n += 1 + n / 4;
             }
-            self.repairs(self.next - 1, self.span(at, 60), need, out)?;
+            let k = self.span(at, 60);
+            self.repairs(
+                self.next - 1,
+                k,
+                need,
+                self.budget.final_burst(need, k),
+                out,
+            )?;
             if enough(p, c, 1., 0.002) > 0. {
                 self.delayed = Some(at + Duration::from_millis(25));
             }
         }
         if self.delayed.is_some_and(|t| now >= t) {
             self.delayed = None;
-            self.repairs(self.next - 1, self.span(at, 60), 1, out)?;
+            self.repairs(self.next - 1, self.span(at, 60), 1, self.budget, out)?;
         }
         Ok(())
     }
@@ -335,14 +234,16 @@ impl Outgoing {
             if need == 0 || need > 16 || span < need || span > 256 {
                 continue;
             }
-            let (p, c) = self.weather.estimate();
+            let Line {
+                loss: p, clump: c, ..
+            } = self.weather.estimate();
             let count = (need + enough(p / c, 1., need as f64, 0.05) as usize).min(32);
             if self.spent + 2 * count > 512 {
                 continue;
             }
             self.asked = Some(serial);
             self.spent += 2 * count;
-            self.repairs(last, span, count, out)?;
+            self.repairs(last, span, count, Budget::requested(count, span), out)?;
         }
         Ok(())
     }
@@ -582,14 +483,19 @@ impl Along {
         self.tx.push(frame, now)
     }
     pub fn sent(&mut self, id: usize, counter: u64) {
-        let paths = &mut self.tx.weather.0;
-        if paths.len() <= id {
-            paths.resize_with(id + 1, Default::default);
-        }
-        paths[id].sent(counter & ((1 << 56) - 1), Instant::now());
+        self.tx.weather.sent(id, counter, Instant::now());
     }
-    pub fn report(&mut self, v: &[u8]) {
-        self.tx.weather.update(v);
+    pub fn after_probe(&mut self, id: usize) {
+        self.tx.weather.after_probe(id);
+    }
+    pub fn active(&mut self, paths: u16) {
+        self.tx.weather.active = paths;
+    }
+    pub fn report(&mut self, v: &[u8], queue: Duration, now: Instant) {
+        self.tx.weather.update(v, queue, now);
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.tx.close.or(self.tx.delayed)
     }
     pub fn due(&mut self, now: Instant) -> R<Vec<Vec<u8>>> {
         let mut out = std::mem::take(&mut self.extra);
@@ -628,7 +534,7 @@ mod tests {
             frames.push(tx.push(inner, t).unwrap().remove(0));
         }
         let mut repairs = Vec::new();
-        tx.repairs(4, 5, 4, &mut repairs).unwrap();
+        tx.repairs(4, 5, 4, tx.budget, &mut repairs).unwrap();
         let mut got = vec![];
         for i in [4, 1, 3] {
             got.extend(rx.input(23, &frames[i][1..], t).unwrap());

@@ -276,6 +276,17 @@ finding stalls and regressions. They do not characterize a physical link.
   high. The two Rust clients attempted 19,675,593 and 19,778,385 bytes
   upstream during overload. Recovery P95 medians were 12.590, 316.756,
   13.741 and 155.484 ms.
+- [Sliding FEC under congestion](weather/summary.csv) matched 2,048
+  line estimates plus 1,024 repair budgets and 1,024 thinning decisions.
+  [The same load](weather/load.csv) delivered all 4,500 overload echoes
+  and all 1,200 recovery echoes for each pair. Across the three overload
+  runs Rust → Go attempted 8,926,825 upstream bytes, compared with
+  19,675,593 in [the preceding batch](bucket/load.csv). Rust → Rust
+  dropped from 19,778,385 to 7,973,973. Median recovery P95 was
+  17.569, 18.324, 11.268 and 15.922 ms. This fixture counts replies
+  up to 1.5 seconds after overload, so full delivery can still mean
+  a long wait. Median P95 during overload was 946.474, 761.441,
+  788.922 and 436.522 ms.
 
 ## Migration fixture
 

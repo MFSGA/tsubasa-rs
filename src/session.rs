@@ -406,6 +406,7 @@ impl Session {
         self.outgoing
             .deadline()
             .into_iter()
+            .chain(self.along.as_ref().and_then(|a| a.deadline()))
             .chain(self.reports.deadline())
             .chain(self.migration.deadline())
             .chain(self.link.deadline())
@@ -444,6 +445,7 @@ impl Session {
         self.probe_paths(sock, peer)?;
         self.flush_datagrams(sock, peer)?;
         if let Some(along) = &mut self.along {
+            along.active(self.routes.active_mask());
             for frame in along.due(Instant::now())? {
                 self.transmit(sock, peer, frame)?;
             }
@@ -579,6 +581,7 @@ impl Session {
             };
             bytes.resize(shape.padded(bytes.len()), 0);
             let frames = if let Some(along) = &mut self.along {
+                along.active(self.routes.active_mask());
                 along.push(bytes, Instant::now())?
             } else if protect && let Some(codec) = &mut self.fec {
                 codec.push(bytes)?
@@ -683,9 +686,6 @@ impl Session {
                 self.long_confirmed |= r.path.was_long(u64::from_be_bytes(v[1..9].try_into()?));
             }
             self.measure_report(v, now);
-            if let Some(along) = &mut self.along {
-                along.report(v);
-            }
         }
         if let Some(codec) = &mut self.fec {
             let path = &self.routes.entries[id].path;

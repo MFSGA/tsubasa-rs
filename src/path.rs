@@ -33,6 +33,8 @@ pub(crate) struct Path {
     pub lengths: Box<Lengths>,
     pub ceiling: Option<usize>,
     previous: Option<Report>,
+    delivery_floor: crate::controller::Low<i128>,
+    pub forward_delay: Duration,
     late: u64,
     pub last_answer: Option<Instant>,
 }
@@ -137,6 +139,7 @@ impl Path {
         (signal, share)
     }
     pub fn report(&mut self, v: &[u8], now: Instant, epoch: Instant) -> Signal {
+        self.forward_delay = Duration::ZERO;
         if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
             return Signal::default();
         }
@@ -181,6 +184,11 @@ impl Path {
             self.variance = (self.variance * 3 + self.srtt.abs_diff(sample)) / 4;
             self.srtt = (self.srtt * 7 + sample) / 8;
         }
+        // This observation is also needed by sliding FEC when the
+        // host has not requested a congestion controller.
+        let floor = self.delivery_floor.add(now, difference);
+        self.forward_delay =
+            Duration::from_nanos((difference - floor).min(i128::from(u64::MAX)) as u64);
         self.direction.sample(
             now,
             self.last_answer,
