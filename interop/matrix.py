@@ -30,8 +30,8 @@ def stop(proc):
         proc.wait()
 
 
-def run(client, server, defaults=False, cc=False):
-    print(f"{client} -> {server} defaults={defaults} cc={cc}", flush=True)
+def run(client, server, defaults=False, cc=False, pq=False, fec=False):
+    print(f"{client} -> {server} defaults={defaults} cc={cc} pq={pq} fec={fec}", flush=True)
     env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
     with ExitStack() as stack:
         app, echo, front, back = [stack.enter_context(udp()) for _ in range(4)]
@@ -45,8 +45,12 @@ def run(client, server, defaults=False, cc=False):
             cmd = [root + "tsubasa-" + role, "-listen", address(sock), *args]
             if lang == "Go":
                 cmd.extend(flags)
+            if pq and lang == "Rust":
+                cmd.append("-pq")
             if cc:
                 cmd.append("-cc")
+            if fec:
+                cmd.append("-fec")
             sock.close()
             proc = subprocess.Popen(cmd, env=env)
             stack.callback(stop, proc)
@@ -97,8 +101,15 @@ def run(client, server, defaults=False, cc=False):
 
 if __name__ == "__main__":
     failures = []
-    for pair in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust"),
-                 ("Go", "Go", True), ("Go", "Rust", True), ("Rust","Go",False,True), ("Go","Rust",False,True)]:
+    cases = [
+        ("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust"),
+        ("Go", "Go", True), ("Go", "Rust", True),
+        ("Rust", "Go", False, True), ("Go", "Rust", False, True),
+    ]
+    for client, server in [("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
+        cases.append((client, server, False, False, True))
+        cases.append((client, server, False, True, True, True))
+    for pair in cases:
         try:
             run(*pair)
         except (OSError, RuntimeError, ValueError) as exc:

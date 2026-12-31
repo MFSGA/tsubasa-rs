@@ -15,14 +15,16 @@ pub enum Error {
     Replay,
     Exhausted,
 }
-/// A one-direction, one-path, phase-zero sender. Construct only with a
+/// A one-direction, one-path sender. Construct only with a
 /// fresh direction key; never reuse a key/counter pair across instances.
 pub struct Sender {
+    second: bool,
     cipher: Aes256Gcm,
     session: u32,
     next: Option<u64>,
 }
 pub struct Receiver {
+    second: bool,
     cipher: Aes256Gcm,
     session: u32,
     highest: Option<u64>,
@@ -34,11 +36,17 @@ fn nonce(counter: u64) -> [u8; 12] {
     n
 }
 impl Sender {
+    pub(crate) fn second(session: u32, key: &[u8; 32]) -> Result<Self, Error> {
+        let mut state = Self::new(session, key)?;
+        state.second = true;
+        Ok(state)
+    }
     pub fn new(session: u32, key: &[u8; 32]) -> Result<Self, Error> {
         if session == 0 {
             return Err(Error::InvalidSession);
         }
         Ok(Self {
+            second: false,
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
             session,
             next: Some(0),
@@ -48,7 +56,8 @@ impl Sender {
         if plain.is_empty() || plain.len() > 65507 - 28 {
             return Err(Error::Bounds);
         }
-        let c = self.next.ok_or(Error::Exhausted)?;
+        let number = self.next.ok_or(Error::Exhausted)?;
+        let c = number | (u64::from(self.second) << 63);
         let mut header = [0; 12];
         header[..4].copy_from_slice(&self.session.to_be_bytes());
         header[4..].copy_from_slice(&c.to_be_bytes());
@@ -62,18 +71,28 @@ impl Sender {
                 },
             )
             .map_err(|_| Error::Authentication)?;
-        self.next = if c < MAX_NUMBER { Some(c + 1) } else { None };
+        self.next = if number < MAX_NUMBER {
+            Some(number + 1)
+        } else {
+            None
+        };
         let mut out = header.to_vec();
         out.extend_from_slice(&result);
         Ok(out)
     }
 }
 impl Receiver {
+    pub(crate) fn second(session: u32, key: &[u8; 32]) -> Result<Self, Error> {
+        let mut state = Self::new(session, key)?;
+        state.second = true;
+        Ok(state)
+    }
     pub fn new(session: u32, key: &[u8; 32]) -> Result<Self, Error> {
         if session == 0 {
             return Err(Error::InvalidSession);
         }
         Ok(Self {
+            second: false,
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| Error::Authentication)?,
             session,
             highest: None,
@@ -90,7 +109,7 @@ impl Receiver {
             return Err(Error::InvalidSession);
         }
         let counter = u64::from_be_bytes(header[4..].try_into().map_err(|_| Error::Bounds)?);
-        if counter > MAX_NUMBER {
+        if counter >> 56 != (u64::from(self.second) << 7) {
             return Err(Error::Bounds);
         }
         let plain = self

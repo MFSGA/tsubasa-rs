@@ -158,3 +158,25 @@ datagrams above 50 ms of wait or 256 queued entries. This is a subset of
 upstream's controller. It lacks full probe cycles, loss compensation and
 application-limited sample filtering. The matrix checks delivery with
 `-cc` enabled on both peers, not bandwidth fairness.
+
+## Wire v2 key phases
+
+`-pq` is a Rust-only policy flag. It requires capability bit 0 and refuses
+a peer that omits it. The Go binaries advertise that capability by default.
+The Rust side uses the ordinary handshake followed by the section 6
+ML-KEM-768 exchange. It does not negotiate section 3.7 hybrid handshake
+pieces. The change from phase 0 to phase 1 occurs once per negotiated
+session. Application traffic starts only after the upgrade. Reconnection
+creates a new handshake and new session keys.
+
+The responder accepts authenticated phase-zero KEM retry requests for up
+to five seconds after responding, ending that window on the first valid
+phase-one packet. Phase-zero application data is rejected throughout a
+PQ session. The client retries at a fixed 250 ms interval for up to five
+seconds. The timing and retention policies are local choices.
+
+`phase.py` drops 20 initial ciphertext datagrams and checks the phase bit
+for both directions on the same session ID before accepting an echo.
+The matrix exercises Rust→Go, Go→Rust and Rust→Rust with required PQ.
+Rust uses RustCrypto ml-kem 0.3.7. No independent security audit has been
+performed.

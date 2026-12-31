@@ -28,7 +28,8 @@ func main() {
  if _,e=conn.Write(session.Seal(pl));e!=nil{panic(e)}
  n,e=conn.Read(buf);if e!=nil{panic(e)}
  result,e:=session.Open(buf[:n]);if e!=nil{panic(e)}
- f,e:=frame.Parse(result);if e!=nil{panic(e)}
+ body,_,_,e:=frame.Split(result);if e!=nil{panic(e)}
+ f,e:=frame.Parse(body);if e!=nil{panic(e)}
  if !bytes.Equal(f.Data,message)||f.Seq!=7{panic("echo mismatch")}
  fmt.Println("OFFICIAL_GO_CLIENT_CORE_LOOPBACK_ECHO_OK")
 }

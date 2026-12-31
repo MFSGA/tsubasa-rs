@@ -4,7 +4,7 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
 
 ## Verified locally
 
-- 36 ordinary Rust tests plus the separate Go core loopback test.
+- 41 ordinary Rust tests plus the separate Go core loopback test.
 - DATA, FRAG, reassembly, password derivation and authenticated packet
   fixtures. Tests cover wrong keys, modified handshake responses and replay.
 - Both Rust commands interoperate with their upstream counterparts under
@@ -13,16 +13,16 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
 ## Remaining compatibility and release work
 
 - The client serves one local application socket and one server. It retries
-  handshakes and reconnects. Adaptive path selection, key updates
+  handshakes and reconnects. Adaptive path selection, hybrid handshake pieces
   and long-running session recovery still need implementation and testing.
 - The server caps active peers at 32, expires them after 120 seconds of
   inactivity and tracks up to 4096 recent handshake keys.
   Limits, overload behavior and upstream error handling need load tests.
-- Only ordinary phase-zero, single-path UDP is implemented. Fragment
+- Single-path UDP supports phase zero and the optional section 6 upgrade. Fragment
   reassembly does not reorder complete datagrams. Generation FEC and extra
-  repair requests run with `-fec`. Adaptive repair sizing,
-  calibration, congestion control,
-  multipath, optional handshakes and stream support remain open.
+  repair requests run with `-fec`. Adaptive sizing uses a local sampling window.
+  Congestion control with `-cc` implements delivery estimation and pacing.
+  Full probe cycles, calibration, multipath and stream support remain open.
 - The command line accepts only the documented loopback options. Full
   configuration compatibility, TUN, cross-platform testing and real
   network performance have not been validated.

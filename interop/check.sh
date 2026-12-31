@@ -35,3 +35,4 @@ TSUBASA_LOCAL_GO_ORACLE="$work/loopback" cargo test --locked --test go_server_lo
 python3 interop/matrix.py
 python3 -B interop/lifecycle.py
 python3 -B interop/loss.py
+python3 -B interop/phase.py

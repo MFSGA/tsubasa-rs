@@ -6,7 +6,7 @@ use std::{
 };
 use tsubasa_wire_research::{
     keys::derive_psk,
-    session::{R, Session, dial, respond},
+    session::{R, Session, dial_with_policy, respond_with_policy},
 };
 use zeroize::Zeroizing;
 
@@ -22,11 +22,16 @@ pub fn run(role: &str) -> R<()> {
     if !listen.ip().is_loopback() || !dest.ip().is_loopback() || dest.port() == 0 {
         return Err("loopback addresses required".into());
     }
+    let mut pq = false;
     let mut cc = false;
     let mut fec = false;
     let mut interval = Duration::from_secs(if client { 15 } else { 120 });
     let mut options = args[4..].iter();
     while let Some(flag) = options.next() {
+        if flag == "-pq" {
+            pq = true;
+            continue;
+        }
         if flag == "-cc" {
             cc = true;
             continue;
@@ -56,14 +61,14 @@ pub fn run(role: &str) -> R<()> {
         if interval.is_zero() {
             interval = Duration::from_secs(120);
         }
-        return serve(local, dest, &psk, interval, fec, cc);
+        return serve(local, dest, &psk, interval, fec, cc, pq);
     }
     local.set_nonblocking(true)?;
     let mut connected = false;
     loop {
         let wire = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         wire.connect(dest)?;
-        if let Ok(mut session) = dial(&wire, &psk) {
+        if let Ok(mut session) = dial_with_policy(&wire, &psk, pq) {
             if cc {
                 session.enable_cc()
             }
@@ -166,6 +171,7 @@ fn serve(
     timeout: Duration,
     fec: bool,
     cc: bool,
+    pq: bool,
 ) -> R<()> {
     use std::{collections::HashMap, net::SocketAddr, time::Instant};
     let mut peers = HashMap::<(SocketAddr, u32), Peer>::new();
@@ -196,7 +202,7 @@ fn serve(
                     if seen.contains_key(&public) || seen.len() >= 4096 || peers.len() >= 32 {
                         continue;
                     }
-                    if let Ok((reply, mut session)) = respond(packet, psk) {
+                    if let Ok((reply, mut session)) = respond_with_policy(packet, psk, pq) {
                         if peers.contains_key(&(addr, session.id())) {
                             continue;
                         }

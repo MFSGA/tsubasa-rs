@@ -1,4 +1,5 @@
-//! Ordinary Wire v2, one authenticated peer per session. No optional capabilities.
+//! Ordinary Wire v2, one authenticated peer per session. Optional ML-KEM key upgrade.
+mod upgrade;
 use crate::{
     Frame, Packet,
     auth::{Receiver, Sender},
@@ -45,6 +46,9 @@ pub fn accept(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
 }
 
 pub fn respond(buf: &[u8], psk: &[u8; 32]) -> R<(Vec<u8>, Session)> {
+    respond_with_policy(buf, psk, false)
+}
+pub fn respond_with_policy(buf: &[u8], psk: &[u8; 32], pq: bool) -> R<(Vec<u8>, Session)> {
     let n = buf.len();
     if !(128..=280).contains(&n) || buf[..4] != [0, 0, 0, 0] {
         return Err("invalid greeting".into());
@@ -67,7 +71,10 @@ pub fn respond(buf: &[u8], psk: &[u8; 32]) -> R<(Vec<u8>, Session)> {
     let timestamp = u64::from_be_bytes(plaintext[..8].try_into()?);
     validate_timestamp(timestamp, now()?).map_err(|_| "greeting time")?;
     let offer = parse_offer(&plaintext[8..]).map_err(|_| "greeting fields")?;
-    negotiate(offer, 0).map_err(|_| "unsupported version")?;
+    if pq && offer.capabilities & 1 == 0 {
+        return Err("PQ required".into());
+    }
+    negotiate(offer, u64::from(pq)).map_err(|_| "unsupported version")?;
     let secret = StaticSecret::random_from_rng(OsRng);
     let srv_public = PublicKey::from(&secret).to_bytes();
     let shared = secret.diffie_hellman(&PublicKey::from(client_public));
@@ -90,6 +97,7 @@ pub fn respond(buf: &[u8], psk: &[u8; 32]) -> R<(Vec<u8>, Session)> {
     response_plain[..8].copy_from_slice(&now()?.to_be_bytes());
     response_plain[8..12].copy_from_slice(&sid.to_be_bytes());
     response_plain[12..15].copy_from_slice(&[1, 1, 2]);
+    response_plain[17] = u8::from(pq);
     response_plain[15..17].copy_from_slice(&[2, 8]);
     let mut nonce = [0; 12];
     random.fill_bytes(&mut nonce);
@@ -105,7 +113,7 @@ pub fn respond(buf: &[u8], psk: &[u8; 32]) -> R<(Vec<u8>, Session)> {
     let mut response = srv_public.to_vec();
     response.extend_from_slice(&nonce);
     response.extend_from_slice(&sealed);
-    Ok((response, session(psk, shared, transcript, sid, false)?))
+    Ok((response, session(psk, shared, transcript, sid, false, pq)?))
 }
 
 fn session(
@@ -114,6 +122,7 @@ fn session(
     mut transcript: Vec<u8>,
     sid: u32,
     client: bool,
+    pq: bool,
 ) -> R<Session> {
     transcript.push(2);
     let (prk, _) = Hkdf::<Sha256>::extract(Some(psk), shared.as_bytes());
@@ -121,7 +130,18 @@ fn session(
     let s2c = expand(&prk, b"tsubasa key s2c v0|", &transcript)?;
 
     let (send, receive) = if client { (c2s, s2c) } else { (s2c, c2s) };
+    let chain = if pq {
+        transcript.extend(1u64.to_le_bytes());
+        Some(expand(&prk, b"tsubasa chain v1|", &transcript)?)
+    } else {
+        None
+    };
     Ok(Session {
+        chain,
+        upgraded: false,
+        retry_keys: None,
+        symbols: Default::default(),
+        replies: vec![],
         rx: Receiver::new(sid, &receive).map_err(|_| "receive session")?,
         tx: Sender::new(sid, &send).map_err(|_| "send session")?,
         fragments: Reassembler::new(64),
@@ -132,7 +152,7 @@ fn session(
     })
 }
 pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
-    let attempt = Attempt::send(sock, psk)?;
+    let attempt = Attempt::send(sock, psk, false)?;
     let mut buf = [0; 281];
     let n = sock.recv(&mut buf)?;
     attempt.finish(&buf[..n], psk)
@@ -140,6 +160,9 @@ pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
 
 /// Keep every outstanding ordinary greeting until the five-second dial expires.
 pub fn dial(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
+    dial_with_policy(sock, psk, false)
+}
+pub fn dial_with_policy(sock: &UdpSocket, psk: &[u8; 32], pq: bool) -> R<Session> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut wait = Duration::from_millis(250);
@@ -148,7 +171,7 @@ pub fn dial(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
     while Instant::now() < deadline {
         let next = deadline.min(Instant::now() + wait);
         wait *= 2;
-        match Attempt::send(sock, psk) {
+        match Attempt::send(sock, psk, pq) {
             Ok(attempt) => pending.push(attempt),
             Err(e) => {
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -164,7 +187,10 @@ pub fn dial(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
             match sock.recv(&mut buf) {
                 Ok(n) => {
                     for attempt in pending.iter().rev() {
-                        if let Ok(session) = attempt.finish(&buf[..n], psk) {
+                        if let Ok(mut session) = attempt.finish(&buf[..n], psk) {
+                            if pq {
+                                session.exchange_kem(sock)?;
+                            }
                             return Ok(session);
                         }
                     }
@@ -180,11 +206,12 @@ pub fn dial(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
 }
 
 struct Attempt {
+    pq: bool,
     secret: StaticSecret,
     public: [u8; 32],
 }
 impl Attempt {
-    fn send(sock: &UdpSocket, psk: &[u8; 32]) -> R<Self> {
+    fn send(sock: &UdpSocket, psk: &[u8; 32], pq: bool) -> R<Self> {
         if !sock.peer_addr()?.ip().is_loopback() {
             return Err("local peer required".into());
         }
@@ -197,6 +224,7 @@ impl Attempt {
         let mut plain = [0; 64];
         plain[..8].copy_from_slice(&now()?.to_be_bytes());
         plain[8..14].copy_from_slice(&[1, 2, 2, 2, 2, 8]);
+        plain[14] = u8::from(pq);
         let mut hello = vec![0; 4];
         hello.extend(public);
         hello.extend(nonce);
@@ -212,7 +240,7 @@ impl Attempt {
                 .map_err(|_| "hello")?,
         );
         sock.send(&hello)?;
-        Ok(Self { secret, public })
+        Ok(Self { secret, public, pq })
     }
     fn finish(&self, buf: &[u8], psk: &[u8; 32]) -> R<Session> {
         let n = buf.len();
@@ -243,12 +271,15 @@ impl Attempt {
         // Convert the selected version into a singleton range for TLV validation.
         let mut fields = vec![1, 2, 2, 2];
         fields.extend_from_slice(&reply[15..]);
-        parse_offer(&fields).map_err(|_| "response fields")?;
+        let peer = parse_offer(&fields).map_err(|_| "response fields")?;
+        if self.pq && peer.capabilities & 1 == 0 {
+            return Err("PQ required".into());
+        }
         let shared = secret.diffie_hellman(&PublicKey::from(server));
         if !shared.was_contributory() {
             return Err("invalid public key".into());
         }
-        session(psk, shared, transcript, sid, true)
+        session(psk, shared, transcript, sid, true, self.pq)
     }
 }
 #[derive(Default)]
@@ -263,6 +294,11 @@ struct Stats {
 }
 
 pub struct Session {
+    chain: Option<Zeroizing<[u8; 32]>>,
+    upgraded: bool,
+    retry_keys: Option<Box<upgrade::Retry>>,
+    symbols: upgrade::Symbols,
+    replies: Vec<Vec<u8>>,
     id: u32,
     tx: Sender,
     rx: Receiver,
@@ -276,6 +312,9 @@ impl Session {
         self.path.srtt
     }
     fn transmit(&mut self, sock: &UdpSocket, peer: SocketAddr, mut frame: Vec<u8>) -> R<()> {
+        if self.chain.is_some() {
+            return Err("upgrade pending".into());
+        }
         self.path.mark(&mut frame);
         let wire = self.tx.seal(&frame).map_err(|_| "seal")?;
         sock.send_to(&wire, peer)?;
@@ -289,6 +328,15 @@ impl Session {
         self.fec.get_or_insert_with(Default::default);
     }
     pub fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
+        if self.retry_keys.as_ref().is_some_and(|keys| keys.expired()) {
+            self.retry_keys = None;
+        }
+        for reply in self.replies.drain(..) {
+            sock.send_to(&reply, peer)?;
+        }
+        if self.chain.is_some() {
+            return Ok(());
+        }
         while let Some((seq, data)) = self
             .path
             .pacer
@@ -388,7 +436,21 @@ impl Session {
         Ok(self.receive(wire)?.pop())
     }
     pub fn receive(&mut self, wire: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
+        if wire.get(4).is_some_and(|v| v & 128 == 0)
+            && let Some(keys) = &mut self.retry_keys
+        {
+            self.replies.extend(keys.answer(wire)?);
+            return Ok(vec![]);
+        }
         let bytes = self.rx.open(wire).map_err(|_| "open")?;
+        self.retry_keys = None;
+        if self.chain.is_some() {
+            self.respond_kem(&bytes)?;
+            return Ok(vec![]);
+        }
+        if self.upgraded && bytes[0] & 63 == 14 {
+            return Err("late KEM frame".into());
+        }
         let packet = decode(&bytes)?;
         for field in &packet.fields {
             if field.tag == 1 {
