@@ -263,6 +263,28 @@ authentication enabled and disable client calibration. Use `--latency-samples 20
 for a longer p99 measurement. This changes the number of serial requests
 only. The bulk timer still covers the same number of application bytes.
 
+### Cross-check the UDP load generator
+
+The optional [native driver](native_udp.rs) uses the Rust standard library
+for both the load generator and an echo thread. It runs the same workload
+for all four pairings. Build it from the repository root in the interop
+shell, then add `--native-driver target/native-udp` to the command above.
+
+```sh
+rustc --edition=2024 --test interop/native_udp.rs -o target/test-native-udp
+target/test-native-udp
+rustc --edition=2024 -O interop/native_udp.rs -o target/native-udp
+python3 -B interop/check_native_udp.py target/native-udp
+```
+
+The driver checks every inverted byte, accepts reordered bulk replies and
+rejects duplicates, unsent sequence numbers and corrupt payloads. The
+three-second receive timeout, packet sizes, window depth and percentile
+calculation match the Python workload. The driver reports its results over
+a pipe after timing each trial. The output directory includes `driver.txt`
+for native runs. Keep Python and native results separate when comparing
+throughput or latency.
+
 ## Wire v2 key phases
 
 `-pq` is a Rust-only policy flag. It requires capability bit 0 and refuses

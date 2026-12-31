@@ -1,9 +1,11 @@
 """Compare two native UDP relay builds against the pinned Go commands on Linux."""
 import argparse
+import math
 import os
 import secrets
+import subprocess
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from itertools import product
 from pathlib import Path
 
@@ -12,7 +14,46 @@ from endpoint_traffic import HOST, Traffic, destination, summary
 from matrix import address, udp
 
 
-def measure(client, server, directory, target, options):
+@contextmanager
+def driver(executable):
+    """Run the same load generator and echo target for both builds."""
+    if not executable:
+        with destination(separate=True) as port:
+            yield port, None
+        return
+    with subprocess.Popen([executable.resolve()], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            ready = proc.stdout.readline()
+            if not ready or not 1 <= int(ready) <= 65535:
+                raise RuntimeError("the native UDP echo process failed to start")
+            yield int(ready), proc
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if proc.returncode:
+            raise RuntimeError(f"native UDP driver exited with {proc.returncode}")
+
+
+def native_trial(proc, port, probes, packets):
+    proc.stdin.write(f"{port} {probes} {packets}\n")
+    proc.stdin.flush()
+    values = proc.stdout.readline().split()
+    if len(values) != 5:
+        raise RuntimeError("native UDP driver returned an incomplete result")
+    p50, p95, p99 = map(float, values[:3])
+    count, rate = int(values[3]), float(values[4])
+    if not (0 <= p50 <= p95 <= p99 < math.inf and 0 < rate < math.inf and count == probes + packets):
+        raise RuntimeError("invalid native UDP timing or reply count")
+    return {"udp_p50_ms": p50, "udp_p95_ms": p95, "udp_p99_ms": p99,
+            "udp_echoes": count, "udp_mbps": rate}
+
+
+def measure(client, server, directory, target, options, native=None):
     password = secrets.token_hex(24)
     env = dict(os.environ, TSUBASA_PASSWORD=password)
     with ExitStack() as stack:
@@ -42,6 +83,8 @@ def measure(client, server, directory, target, options):
             port = sock.getsockname()[1]
             sock.close()
             stack.enter_context(running(kind, role, work, cmd, port, password, env, protocol="udp"))
+        if native:
+            return native_trial(native, app, options.latency_samples, options.udp_count)
         flow = Traffic(app, target, False, options.latency_samples)
         return flow.udp(options.udp_count, warmup=16)
 
@@ -55,6 +98,7 @@ def main():
     traffic_options(parser, 16384)
     parser.add_argument("--client-cpus")
     parser.add_argument("--server-cpus")
+    parser.add_argument("--native-driver", type=Path, help="path to the compiled native_udp.rs fixture")
     parser.add_argument("--cc", action="store_true")
     parser.add_argument("--fec", action="store_true")
     parser.add_argument("--paths", type=int, choices=range(1, 17), default=1)
@@ -69,12 +113,14 @@ def main():
     args.out.mkdir(parents=True)
     (args.out / "upstream.rev").write_bytes((ROOT / "interop/upstream.rev").read_bytes())
     samples = {version: [] for version in builds}
-    with destination(separate=True) as target:
+    if args.native_driver:
+        (args.out / "driver.txt").write_text("native_udp.rs\n")
+    with driver(args.native_driver) as (target, native):
         for i in range(args.rounds):
             order = list(builds) if i % 2 == 0 else list(reversed(builds))
             for client, server in product(("Go", "Rust"), repeat=2):
                 for version in order:
-                    row = measure(client, server, builds[version], target, args)
+                    row = measure(client, server, builds[version], target, args, native)
                     samples[version].append({
                         "client": client, "server": server, "round": i + 1,
                         "paths": args.paths, "cc": int(args.cc), "fec": int(args.fec), **row,
