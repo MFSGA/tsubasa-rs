@@ -564,9 +564,9 @@ fn a_full_lane_does_not_charge_another_lanes_window() {
         ..Default::default()
     };
     c.charge(1, FIRST - 31, 0, now, schedule::Kind::Other);
-    assert!(!c.open(now, 1100, false));
+    assert!(!c.open(now, 1100, schedule::Service::Ordinary));
     c.lane = 1;
-    assert!(c.open(now, 1100, false));
+    assert!(c.open(now, 1100, schedule::Service::Ordinary));
     c.charge(2, 1000, 0, now, schedule::Kind::Other);
     let mut ways = [0; crate::auth::PATHS];
     ways[1] = 3;
@@ -587,11 +587,11 @@ fn reports_do_not_free_another_tunnels_window() {
     conn.tunnel_flight(1, 0, 500, Some(now), now);
     conn.clock.progress(42, &[42; crate::auth::PATHS], now);
     conn.tunnel_flight(1, 500, 0, None, now);
-    assert!(!conn.clock.open(now, 1100, false));
+    assert!(!conn.clock.open(now, 1100, schedule::Service::Ordinary));
     assert_eq!(conn.clock.ticks[0].since(), Some(now));
     assert_eq!(conn.clock.ticks[1].since(), None);
     conn.tunnel_flight(0, b.window as u64, 0, None, now);
-    assert!(conn.clock.open(now, 1100, false));
+    assert!(conn.clock.open(now, 1100, schedule::Service::Ordinary));
     conn.set_send_budget(b).unwrap();
     conn.clock.charge(42, 900, 0, now, schedule::Kind::Other);
     conn.clock.progress(43, &Default::default(), now);

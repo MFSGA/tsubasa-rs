@@ -46,7 +46,14 @@ fn main() -> R<()> {
     let sock = UdpSocket::bind(if client { "127.0.0.1:0".parse()? } else { addr })?;
     tune_buffers(&sock);
     let brief = args.get(3).is_some_and(|s| s == "brief");
+    let mixed = args.get(3).is_some_and(|s| s == "mixed");
     let mut seen = 0u64;
+    let mut first_udp = None;
+    let mut last_udp = 0;
+    let mut tcp_us = 0;
+    let mut longest = 0;
+    let mut waiting = BTreeMap::new();
+    let mut delayed = vec![];
     let mut last = 0;
     let mode = args.get(3).map(|mode| mode == "packet");
     let mut session = if client {
@@ -77,12 +84,14 @@ fn main() -> R<()> {
     let start = Instant::now();
     if client {
         let mut c = Connection::new(0x13572468, true);
-        for j in 0..4 {
-            if mode.is_some() {
+        for j in 0..if mixed { 8 } else { 4 } {
+            if mode.is_some() && (!mixed || j >= 4) {
+                let j = j % 4;
                 let id = c.open_udp("echo.test:7")?;
                 requests.insert(id, (16 * j) as u8);
                 for i in 0..if brief { 16 } else { 1 } {
-                    outgoing.push((id, vec![(16 * j + i) as u8; 512]));
+                    let batch = if mixed { &mut delayed } else { &mut outgoing };
+                    batch.push((id, vec![(16 * j + i) as u8; 512]));
                 }
                 continue;
             }
@@ -112,6 +121,11 @@ fn main() -> R<()> {
                                 last = start.elapsed().as_micros();
                                 continue;
                             }
+                            if mixed {
+                                last_udp = start.elapsed().as_micros();
+                                first_udp.get_or_insert(last_udp);
+                                longest = longest.max(last_udp - waiting.remove(&id).unwrap());
+                            }
                             assert_eq!(bytes, vec![*index; 512]);
                             *index += 1;
                             if *index % 16 == 0 {
@@ -130,7 +144,7 @@ fn main() -> R<()> {
                     Event::Data { id, bytes } => {
                         contents.get_mut(&id).ok_or("unopened")?.extend(bytes)
                     }
-                    Event::Finished { id } if mode.is_some() => {
+                    Event::Finished { id } if mode.is_some() && !contents.contains_key(&id) => {
                         c.finish(id)?;
                         c.release(id)?;
                     }
@@ -141,6 +155,7 @@ fn main() -> R<()> {
                         }
                         body.iter_mut().for_each(|x| *x ^= 255);
                         if client {
+                            tcp_us = start.elapsed().as_micros();
                             if body != pattern((id as usize - 1) / 2) {
                                 return Err("content mismatch".into());
                             }
@@ -161,8 +176,14 @@ fn main() -> R<()> {
                     e => return Err(format!("unexpected stream event {e:?}").into()),
                 }
             }
+            if mixed && start.elapsed() >= Duration::from_millis(8) {
+                outgoing.append(&mut delayed);
+            }
             if !session.separate_datagrams() {
                 for (id, payload) in outgoing.drain(..) {
+                    if client && mixed {
+                        waiting.insert(id, start.elapsed().as_micros());
+                    }
                     c.send_datagram(id, &payload)?;
                 }
             }
@@ -188,11 +209,19 @@ fn main() -> R<()> {
                 );
                 return Ok(());
             }
-            if client && done == 4 && mode.is_some() {
+            if client && mixed && done == 8 {
+                println!(
+                    "verified 8 294912 {} {tcp_us} {} {last_udp} {longest}",
+                    start.elapsed().as_micros(),
+                    first_udp.unwrap()
+                );
+                return Ok(());
+            }
+            if client && !mixed && done == 4 && mode.is_some() {
                 println!("verified 4 32768 {}", start.elapsed().as_micros());
                 return Ok(());
             }
-            if client && done == 4 {
+            if client && !mixed && done == 4 {
                 println!("verified 4 {} {}", 4 * SIZE, start.elapsed().as_micros());
                 return Ok(());
             }

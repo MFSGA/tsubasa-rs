@@ -158,6 +158,14 @@ a packet. Check `stream_payload_limit_for(token)` when providing your
 own send loop. `compact_sources` and `compact_repairs` count these
 encodings. Neither the report prefix nor tunnel padding enters FEC.
 
+`Connection::unsettled_bytes()` tracks the contiguous sequence of
+numbered payloads still awaiting Streams feedback across all paths.
+Tunnel delivery updates release capacity on their own path independently.
+`datagram_flight()` estimates current wire bytes charged to brief stripes,
+including outstanding repairs. The sender gives this traffic its own
+single window even during a large byte transfer. It can send early if
+the next scheduled send is less than 8 ms away.
+
 The default `fast-fec` feature uses safe vector operations from `pulp`
 on x86-64-v3 and AArch64 NEON. All other CPUs use scalar arithmetic.
 Embedders can set `default-features = false` to omit this dependency.

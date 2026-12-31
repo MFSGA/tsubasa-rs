@@ -235,6 +235,19 @@ finding stalls and regressions. They do not characterize a physical link.
   dropped across the two tests. Rust → Go and Rust → Rust sent 320
   source packets each for the extra bursts and 79 and 90 repairs.
   Their clients rebuilt 19 and 20 incoming packets respectively.
+- [Separate flight accounting](flight/summary.csv) matched 512 contiguous
+  TALLY settlements and 512 datagram admission decisions. Comparing
+  [five extra runs before](flight/mixed-before.csv) and
+  [after](flight/mixed-repeat.csv), median maximum UDP request time with
+  loss changed from 49.007, 42.660, 42.491 and 58.578 ms to 49.886,
+  43.058, 44.353 and 59.176 ms. These measurements show no consistent
+  latency win. Window isolation is also checked with a full path in a
+  deterministic test. The [first migration run](flight/migration-incomplete.csv)
+  stopped at Rust → Rust, clean trial 2. Its third session carried only
+  3 large uploads, though 881 large replies and all application bytes
+  arrived. After reserving end-of-transfer work, [the full set](flight/migration.csv)
+  passed the original threshold. Every final session carried at least
+  572 large uploads and 1,570 large replies.
 
 ## Migration fixture
 
@@ -247,6 +260,11 @@ The Rust application uses StreamPeer. Each switch starts a new session to
 the same service. The proxy checks three distinct client ports and session
 IDs, each carrying at least 16 large packets in each direction. It drops
 every 512th packet of 800 bytes or more per direction in the loss case.
+From the flight batch both clients cap each flow at 288 KiB until the
+first switch has committed and 480 KiB until the second has committed.
+This leaves meaningful upload work after each handshake even when a
+worker is delayed. Per-session counts in the migration fixture exclude
+the intentional drops. The minimum traffic check is unchanged.
 Columns `gap1_ms` and `gap2_ms` measure time at the proxy from the last large reply of one
 session to the first of its successor, counting overlap as zero. These
 measurements do not include any later application delivery delays.
@@ -309,6 +327,21 @@ sources. A lost packet can contain several datagrams. A separate
 `serial` run uses identical drops with one outstanding request per flow.
 Each of 64 replies must arrive before the application deadline. Neither
 fixture retries application messages.
+
+## Mixed load
+
+From the flight batch, `python3 interop/streams.py out.csv mixed` shares one
+session between four reliable 64 KiB transfers and four UDP flows. Each
+UDP flow starts sending after 8 ms, checking the previous response before
+sending its next 512-byte datagram. Every run requires all 64 responses,
+all 262,144 reliable bytes and all four reliable EOFs. After handshake,
+the relay adds 4 ms per direction and independent 2.5 MB/s transmit
+clocks. The loss case drops packets 5 and 71 of at least 800 bytes per
+direction. The TCP and first UDP columns time completion of all reliable
+streams and arrival of the first datagram response from the same start.
+The maximum UDP column records the worst single request. CSV rows use
+microseconds, summary medians use milliseconds. The clients include
+socket scheduling and the fixture's local echo service in these times.
 
 ## Repair computation
 

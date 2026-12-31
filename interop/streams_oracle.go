@@ -46,8 +46,9 @@ func main() {
 	}
 	udp := len(os.Args) > 3
 	brief := udp && os.Args[3] == "brief"
+	mixed := udp && os.Args[3] == "mixed"
 	if udp {
-		cfg.CC = os.Args[3] == "inline" || brief
+		cfg.CC = os.Args[3] == "inline" || brief || mixed
 	}
 	if server {
 		ud, e := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -114,11 +115,17 @@ func main() {
 	var wg sync.WaitGroup
 	var counts [4]int
 	var last [4]int64
-	for j := 0; j < 4; j++ {
+	var first, longest, big [4]int64
+	workers := 4
+	if mixed {
+		workers = 8
+	}
+	for j := 0; j < workers; j++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if udp {
+			if udp && (!mixed || j >= 4) {
+				j := j % 4
 				st, e := c.OpenUDP("echo.test:7")
 				check(e)
 				defer st.Close()
@@ -143,12 +150,23 @@ func main() {
 						last[j] = time.Since(t).Microseconds()
 					}
 				}
+				if mixed {
+					time.Sleep(time.Until(t.Add(8 * time.Millisecond)))
+				}
 				for i := 0; i < 16; i++ {
+					start := time.Now()
 					payload := bytes.Repeat([]byte{byte(16*j + i)}, 512)
 					check(st.SendDatagram(payload))
 					check(st.SetReadDeadline(time.Now().Add(4 * time.Second)))
 					data, e := st.ReadDatagram()
 					check(e)
+					if mixed {
+						last[j] = time.Since(t).Microseconds()
+						if i == 0 {
+							first[j] = last[j]
+						}
+						longest[j] = max(longest[j], time.Since(start).Microseconds())
+					}
 					if !bytes.Equal(data, bytes.Repeat([]byte{^payload[0]}, 512)) {
 						panic("datagram mismatch")
 					}
@@ -170,12 +188,17 @@ func main() {
 			}
 			got, e := io.ReadAll(io.LimitReader(st, 65537))
 			check(e)
+			big[j] = time.Since(t).Microseconds()
 			if !bytes.Equal(got, data) {
 				panic(fmt.Sprintf("stream %d mismatch %d", j, len(got)))
 			}
 		}()
 	}
 	wg.Wait()
+	if mixed {
+		fmt.Println("verified", 8, 294912, time.Since(t).Microseconds(), max(big[0], big[1], big[2], big[3]), min(first[0], first[1], first[2], first[3]), max(last[0], last[1], last[2], last[3]), max(longest[0], longest[1], longest[2], longest[3]))
+		return
+	}
 	if brief {
 		fmt.Println("verified", 4, (counts[0]+counts[1]+counts[2]+counts[3])*512, max(last[0], last[1], last[2], last[3]))
 		return

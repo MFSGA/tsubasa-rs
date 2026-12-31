@@ -127,6 +127,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		return
 	}
 	var received atomic.Int64
+	var committed atomic.Int32
 	var readClock sync.Mutex
 	var lastReply, longest time.Duration
 	var wg sync.WaitGroup
@@ -149,7 +150,19 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 			pos, sent := 0, 0
 			var buf [16384]byte
 			for {
-				if end := min(pos+(128<<10), perFlow); sent < end {
+				// Reserve some traffic for each successful cutover.
+				limit := perFlow
+				if cfg.Paths != 2 {
+					limit = [3]int{288 << 10, 480 << 10, perFlow}[committed.Load()]
+					if pos == limit && limit < perFlow {
+						if ctx.Err() != nil {
+							panic(ctx.Err())
+						}
+						time.Sleep(time.Millisecond)
+						continue
+					}
+				}
+				if end := min(pos+(128<<10), limit); sent < end {
 					n, e := st.Write(payloads[j][sent:end])
 					check(e)
 					sent += n
@@ -205,6 +218,7 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		if c.ActiveServer() != i+1 || !c.StreamsAvailable() {
 			panic("replacement handshake failed")
 		}
+		committed.Store(int32(i + 1))
 	}
 	wg.Wait()
 	fmt.Println("migrated", flows, received.Load(), at[0], at[1], time.Since(start).Microseconds(), longest.Microseconds())

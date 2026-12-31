@@ -78,6 +78,22 @@ def summarize(root):
                       and r["up_drops"] == r["down_drops"] == "2"
                       and r["mode"] == "serial" and r["streams"] == "4", r)
             row.append(median(float(r["echo_mbps"]) for r in group))
+    if (root / "mixed.csv").exists():
+        with (root / "mixed.csv").open() as f:
+            data = list(csv.DictReader(f))
+        check(len(data) == 24, "partial mixed trial set")
+        for row in rows:
+            for loss in ("0", "1"):
+                group = [r for r in data if [r["client"], r["server"]] == row[:2] and r["loss"] == loss]
+                check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
+                for r in group:
+                    check(r["sent_bytes"] == r["echoed_bytes"] == "294912" and r["streams"] == "8"
+                          and int(r["up_drops"]) == int(r["down_drops"]) == 2*int(loss)
+                          and 0 < int(r["first_udp_us"]) <= int(r["udp_us"]) <= int(r["elapsed_us"])
+                          and 0 < int(r["tcp_us"]) <= int(r["elapsed_us"])
+                          and 0 < int(r["max_udp_us"]) < int(r["udp_us"]), r)
+                for key in ("tcp_us", "first_udp_us", "max_udp_us"):
+                    row.append(median(int(r[key]) for r in group) / 1000)
     if (root / "migration.csv").exists():
         with (root / "migration.csv").open() as f:
             migrations = list(csv.DictReader(f))
@@ -90,6 +106,12 @@ def summarize(root):
                 for item in subset:
                     check(item["echo_bytes"] == "8388608" and item["sids"] == item["ports"] == "3"
                           and item["flows"] == "16", item)
+                    if "up2" in item:
+                        check(min(int(item[d + str(i)]) for d in ("up", "down")
+                                  for i in range(3)) >= 16, item)
+                        for direction in ("up", "down"):
+                            check(sum(int(item[direction + str(i)]) for i in range(3)) ==
+                                  int(item[direction + "_large"]) - int(item[direction + "_drops"]), item)
                 row.append(median(float(item["echo_mbps"]) for item in subset))
     if (root / "pressure.csv").exists():
         with (root / "pressure.csv").open() as f:
@@ -185,6 +207,9 @@ def summarize(root):
         columns = "client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
         if (root / "brief.csv").exists():
             columns += " brief_echoes_of_192 serial_mbps"
+        if (root / "mixed.csv").exists():
+            columns += " mixed_tcp_ms mixed_first_ms mixed_max_ms"
+            columns += " mixed_loss_tcp_ms mixed_loss_first_ms mixed_loss_max_ms"
         if (root / "migration.csv").exists():
             columns += " migration_mbps migration_loss_mbps"
         if (root / "pressure.csv").exists():

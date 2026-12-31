@@ -6,8 +6,9 @@ pub(crate) const SPAN: Duration = Duration::from_millis(8);
 const LIFE: Duration = Duration::from_secs(1);
 const HEADER: usize = 22;
 
-#[derive(Clone, Copy)]
 pub(super) struct Brief {
+    flight: VecDeque<(u64, usize, usize)>,
+    bytes: usize,
     pub began: Instant,
     pub crowded: bool,
 }
@@ -15,6 +16,7 @@ pub(super) struct Brief {
 #[derive(Default)]
 pub(super) struct Schedule {
     pub open: Option<(u64, Instant)>,
+    pub charging: Option<u64>,
     last: Option<Instant>,
     gap: Duration,
     crowded: Option<Instant>,
@@ -35,7 +37,45 @@ impl Schedule {
     }
 }
 
+impl Brief {
+    pub(super) fn settle(&mut self, complete: bool, past: impl Fn(usize) -> u64) {
+        if complete {
+            self.flight.clear();
+            self.bytes = 0;
+        } else {
+            self.flight.retain(|&(pn, lane, n)| {
+                if pn < past(lane) {
+                    self.bytes -= n;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+}
 impl Encoder {
+    pub fn account_brief(&mut self, pn: u64, size: usize) {
+        if let Some(first) = self.schedule.charging.take()
+            && let Some(d) = self.blocks.get_mut(&first).and_then(|b| b.brief.as_mut())
+        {
+            d.bytes += size;
+            d.flight.push_back((pn, self.lane, size));
+        }
+    }
+    pub fn owes_brief(&self) -> bool {
+        self.has_brief() && self.blocks.values().any(|b| b.brief.is_some() && b.due > 0)
+    }
+    pub fn brief_flight(&self, overhead: usize) -> usize {
+        if !self.has_brief() {
+            return 0;
+        }
+        self.blocks
+            .values()
+            .filter_map(|b| b.brief.as_ref())
+            .map(|d| d.bytes + d.flight.len() * overhead)
+            .sum()
+    }
     pub fn has_brief(&self) -> bool {
         self.briefs != 0
     }
@@ -63,8 +103,11 @@ impl Encoder {
             b.brief = Some(Brief {
                 began: now,
                 crowded: false,
+                bytes: 0,
+                flight: VecDeque::new(),
             });
         }
+        self.schedule.charging = Some(first);
         let d = b.brief.as_mut().unwrap();
         d.crowded = self
             .schedule
@@ -90,7 +133,7 @@ impl Encoder {
         let deadline = self
             .blocks
             .values()
-            .find_map(|b| b.brief.map(|d| d.began + LIFE));
+            .find_map(|b| b.brief.as_ref().map(|d| d.began + LIFE));
         deadline
             .into_iter()
             .chain(self.schedule.open.map(|s| s.1))
@@ -110,7 +153,7 @@ impl Encoder {
             self.briefs -= 1;
             return;
         }
-        let d = b.brief.unwrap();
+        let d = b.brief.as_ref().unwrap();
         b.cut = if ahead && b.longest + HEADER <= mtu * 7 / 8 {
             1
         } else {
@@ -151,7 +194,7 @@ impl Encoder {
             return;
         }
         self.blocks.retain(|_, b| {
-            if let Some(d) = b.brief
+            if let Some(d) = b.brief.as_ref()
                 && now.saturating_duration_since(d.began) >= LIFE
             {
                 self.briefs -= 1;

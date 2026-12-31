@@ -325,7 +325,10 @@ impl Encoder {
             self.stats.halved += 1;
         }
         self.stats.repairs += 1;
-        self.stats.datagram_repairs += u64::from(b.brief.is_some());
+        if b.brief.is_some() {
+            self.schedule.charging = Some(b.members[0].0);
+            self.stats.datagram_repairs += 1;
+        }
         if b.cut == 1 {
             self.stats.whole_repairs += 1;
         }
@@ -407,6 +410,9 @@ impl Encoder {
                 _ if first < limit(b.lane) && (!t.more || first < named) => (below, 0),
                 _ => return true,
             };
+            if let Some(d) = &mut b.brief {
+                d.settle(got == k, limit);
+            }
             b.received = got;
             if got == k {
                 for (pn, _) in &b.members {
@@ -444,7 +450,7 @@ impl Encoder {
                     need,
                     tail: false,
                     small,
-                    critical: b.brief.map_or(small, |d| !d.crowded),
+                    critical: b.brief.as_ref().map_or(small, |d| !d.crowded),
                 };
                 let requested = if b.brief.is_some() {
                     b.policy.brief_retry(&work, self.again)

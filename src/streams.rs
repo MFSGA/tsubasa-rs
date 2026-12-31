@@ -299,6 +299,20 @@ impl Connection {
         self.encoder.stats
     }
 
+    /// Bytes in numbered Streams packets still awaiting a contiguous
+    /// delivery report. Excludes tunnel envelopes and unnumbered reports
+    /// sent on their own. The estimate begins when a send budget is set.
+    pub fn unsettled_bytes(&self) -> usize {
+        self.clock.unsettled()
+    }
+
+    /// Bytes charged to the independent in-band datagram window.
+    pub fn datagram_flight(&self) -> usize {
+        self.clock
+            .budget
+            .map_or(0, |b| self.encoder.brief_flight(b.overhead))
+    }
+
     pub(crate) fn backlog(&self) -> usize {
         self.queued + self.mtu * self.encoder.waiting_groups()
     }
@@ -929,6 +943,7 @@ impl Connection {
             } else {
                 schedule::Kind::Other
             };
+            self.encoder.account_brief(self.pn, p.len());
             self.clock.charge(self.pn, p.len(), self.queued, now, kind);
         }
         data
@@ -1002,11 +1017,8 @@ impl Connection {
             self.clock.wake = None;
             return None;
         }
-        if !probe
-            && !self
-                .clock
-                .open(now, self.mtu, self.encoder.owed() || self.waiting())
-        {
+        let datagram = self.datagram_waits() && !self.encoder.owes_brief();
+        if !probe && !self.clock.open(now, self.mtu, self.service(datagram)) {
             return None;
         }
         let pn = self.pn + 1;
@@ -1021,6 +1033,19 @@ impl Connection {
             .unwrap_or(pn);
         let mut p = Vec::with_capacity(self.mtu);
         numbers(&mut p, &[pn, pn - oldest]);
+        if datagram {
+            if self.take_datagram(&mut p, now) {
+                self.encoder
+                    .datagram(pn, &mut p, now, self.mtu, self.trip());
+                self.pn = pn;
+                return Some(p);
+            }
+            // All datagrams may have expired while waiting. Bulk work
+            // must still qualify for the ordinary pacing and byte limits.
+            if !probe && !self.clock.open(now, self.mtu, self.service(false)) {
+                return None;
+            }
+        }
         if let Some(f) = self.encoder.parity(pn, now, self.mtu, p.len()) {
             p.extend(f);
             self.pn = pn;
@@ -1030,10 +1055,6 @@ impl Connection {
             return None;
         }
         if self.take_datagram(&mut p, now) {
-            if self.encoder.policy.compact && self.clock.budget.is_some() {
-                self.encoder
-                    .datagram(pn, &mut p, now, self.mtu, self.trip());
-            }
             self.pn = pn;
             return Some(p);
         }

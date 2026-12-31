@@ -2,6 +2,8 @@
 //! Only numbered packets count against the byte window. Reports can leave
 //! even when every byte of that window is in flight.
 use super::*;
+mod flight;
+pub(super) use flight::Service;
 const QUANTUM: Duration = Duration::from_millis(1);
 const MAX_ACK: Duration = Duration::from_millis(5);
 
@@ -63,6 +65,7 @@ impl Tick {
 
 #[derive(Default)]
 pub(super) struct Clock {
+    pub listed: flight::Listed,
     pub budget: Option<SendBudget>,
     pub lane: usize,
     pub ticks: [Tick; crate::auth::PATHS],
@@ -87,6 +90,7 @@ impl Clock {
         self.ticks.iter().any(|t| t.bytes != 0)
     }
     pub fn progress(&mut self, reported: u64, ways: &[u64; crate::auth::PATHS], now: Instant) {
+        self.listed.settle(reported, ways);
         let mut progress = false;
         for (t, way) in self.ticks.iter_mut().zip(ways) {
             let reported = reported.max(*way);
@@ -100,16 +104,21 @@ impl Clock {
             self.repeat = self.budget.map(|b| now + b.probe_timeout());
         }
     }
-    pub fn open(&mut self, now: Instant, size: usize, urgent: bool) -> bool {
+    pub fn unsettled(&self) -> usize {
+        self.listed.bytes()
+    }
+    pub fn open(&mut self, now: Instant, size: usize, service: Service) -> bool {
         self.wake = None;
         let Some(b) = self.budget else { return true };
         let tick = &self.ticks[self.lane];
-        if tick.next.is_some_and(|at| at > now + 2 * QUANTUM) {
+        if tick
+            .next
+            .is_some_and(|at| !service.paced(at.saturating_duration_since(now)))
+        {
             self.wake = tick.next.map(|at| at - QUANTUM);
             return false;
         }
-        let windows = if urgent && !b.probing_rtt { 2 } else { 1 };
-        tick.bytes + size + b.overhead <= b.window.saturating_mul(windows)
+        service.admits(tick.bytes, size, b)
     }
     pub fn charge(&mut self, pn: u64, size: usize, queued: usize, now: Instant, kind: Kind) {
         let Some(b) = self.budget else { return };
@@ -128,7 +137,9 @@ impl Clock {
         }
         t.last = Some(now);
         t.bursts.expire(now, b.trip(), false);
-        let rested = t.bytes == 0 || t.bytes < t.bursts.mss() && t.bytes < first_window / 2;
+        let rested =
+            t.bytes == 0 || self.listed.bytes() < t.bursts.mss() && t.bytes < first_window / 2;
+        self.listed.sent(pn, self.lane, size);
         if kind != Kind::Other && rested && !self.long {
             let first = (queued + size).min(256 << 10) as f64 * 4. / b.trip().as_secs_f64();
             t.bursts.start(b.bytes_per_second, first, now);
@@ -280,6 +291,25 @@ impl Connection {
             .enumerate()
             .min_by_key(|&(_, id)| self.priority(*id))
             .map(|(i, _)| i)
+    }
+    pub(super) fn datagram_waits(&self) -> bool {
+        self.clock.budget.is_some()
+            && self.encoder.policy.compact
+            && !self.datagram_order.is_empty()
+            && self
+                .choose()
+                .is_some_and(|i| self.pending[&self.scheduled[i]][0].tag() == 10)
+    }
+    pub(super) fn service(&self, datagram: bool) -> Service {
+        if let Some(b) = self.clock.budget
+            && (datagram || self.encoder.owes_brief())
+        {
+            Service::Brief(self.encoder.brief_flight(b.overhead))
+        } else if self.encoder.owed() || self.waiting() {
+            Service::Prompt
+        } else {
+            Service::Ordinary
+        }
     }
     pub(super) fn waiting(&self) -> bool {
         let Some(i) = self.choose() else {
@@ -758,12 +788,12 @@ mod tests {
         for pn in 1..=4 {
             clock.charge(pn, 1050, 0, now, Kind::Other);
         }
-        assert!(!clock.open(now + MAX_ACK, 1100, false));
-        assert!(clock.open(now + MAX_ACK, 1100, true));
+        assert!(!clock.open(now + MAX_ACK, 1100, Service::Ordinary));
+        assert!(clock.open(now + MAX_ACK, 1100, Service::Prompt));
         clock.budget.as_mut().unwrap().probing_rtt = true;
-        assert!(!clock.open(now + MAX_ACK, 1100, true));
+        assert!(!clock.open(now + MAX_ACK, 1100, Service::Prompt));
         clock.progress(2, &Default::default(), now + MAX_ACK);
-        assert!(clock.open(now + MAX_ACK, 1100, false));
+        assert!(clock.open(now + MAX_ACK, 1100, Service::Ordinary));
         let mut f = Feedback::default();
         f.request(2, 3, 1500);
         f.request(1, 1, 0);

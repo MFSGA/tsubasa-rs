@@ -268,8 +268,16 @@ fn client(addr: SocketAddr, two_paths: bool) -> R<()> {
             at.push(got);
             switch = Some(thread::spawn(move || dial(addr)));
         }
+        // Keep application data for each replacement even if the
+        // handshake worker is delayed while the old socket keeps sending.
+        let committed = at.len() - usize::from(switch.is_some());
+        let limit = if two_paths {
+            SIZE
+        } else {
+            [288 << 10, 480 << 10, SIZE][committed]
+        };
         for (j, &id) in ids.iter().enumerate() {
-            let end = SIZE.min(reads[j] + (128 << 10));
+            let end = limit.min(reads[j] + (128 << 10));
             if writes[j] < end {
                 let n = c.write(id, &data[j][writes[j]..end])?;
                 writes[j] += n;
