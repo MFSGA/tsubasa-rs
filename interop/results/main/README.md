@@ -1,5 +1,10 @@
 # Tracking Tsubasa main
 
+The [UDP forwarding comparison](udp-forwarding/README.md) covers the
+changes after v0.2.0. It includes 16 rounds with the hosted Linux
+commands, a separate native UDP driver, the Streams gateways, and
+additional checks under varying CPU load.
+
 The [v0.2.0 release comparison](v0.2.0/README.md) uses the two published
 Linux archives, the tagged Streams gateways and the pinned Go binaries.
 It includes 768 trials with 2,048 latency probes per protocol, host CPU
