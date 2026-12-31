@@ -1,6 +1,7 @@
 """Exercise the pinned relay library and Rust Streams over real hybrid UDP sessions."""
 import csv
 import heapq
+import os
 import select
 import subprocess
 import sys
@@ -19,7 +20,8 @@ def run(client, server, loss, mode=None):
     inline_loss = mode in ("brief", "serial")
     drop_at = (5, 13) if inline_loss else (5, 71)
     size = 294912 if mixed else 32768 if mode else 262144
-    exe = {"Go": "target/go-streams", "Rust": "target/release/examples/streams"}
+    fixture = "async_streams" if os.getenv("TSUBASA_TEST_TOKIO") else "streams"
+    exe = {"Go": "target/go-streams", "Rust": "target/release/examples/" + fixture}
     with ExitStack() as stack:
         back, relay = [stack.enter_context(udp()) for _ in range(2)]
         target, wire = address(back), back.getsockname()

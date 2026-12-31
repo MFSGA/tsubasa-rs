@@ -1,0 +1,361 @@
+use super::*;
+use handle::Handle;
+
+#[derive(Default)]
+pub(super) struct Channel {
+    pub incoming: VecDeque<Vec<u8>>,
+    pub start: usize,
+    pub reader: Option<Waker>,
+    pub writer: Option<Waker>,
+    pub udp: bool,
+    pub eof: bool,
+    pub fin: bool,
+    pub error: bool,
+    pub abandoned: Option<Instant>,
+}
+impl Channel {
+    pub fn unread(&self) -> usize {
+        self.incoming.iter().map(Vec::len).sum::<usize>() - self.start
+    }
+    fn wake(&mut self, wakes: &mut Vec<Waker>) {
+        wakes.extend(self.reader.take());
+        wakes.extend(self.writer.take());
+    }
+}
+
+pub(super) struct State {
+    pub link: StreamPeer<usize>,
+    pub flows: HashMap<u64, Channel>,
+    pub remote: SocketAddr,
+    pub seq: u32,
+    pub closed: bool,
+}
+impl State {
+    pub fn reset(&mut self, id: u64) {
+        if let Some(c) = self.flows.get_mut(&id) {
+            c.error = true;
+            let _ = self.link.connection().reset(id, 1);
+        }
+    }
+}
+pub(super) struct Shared {
+    state: Mutex<State>,
+    pub socket: std::sync::Weak<UdpSocket>,
+    dirty: AtomicBool,
+    notify: Arc<Notify>,
+}
+impl Shared {
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+    pub fn schedule(&self) {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.notify.notify_one();
+        }
+    }
+    pub fn open(self: &Arc<Self>, target: &str, udp: bool, last: bool) -> io::Result<Handle> {
+        if !valid_target(target) {
+            return Err(invalid("expected a host and port"));
+        }
+        let mut state = self.lock();
+        if state.closed {
+            return Err(closed());
+        }
+        if udp && !state.link.session().stream_datagrams() {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "peer did not negotiate Tsubasa UDP",
+            ));
+        }
+        let c = state.link.connection();
+        let id = if udp {
+            c.open_udp(target)
+        } else if last {
+            c.open_last(target)
+        } else {
+            c.open(target)
+        }
+        .map_err(protocol)?;
+        state.flows.insert(
+            id,
+            Channel {
+                udp,
+                ..Default::default()
+            },
+        );
+        self.schedule();
+        Ok(Handle {
+            peer: self.clone(),
+            id,
+        })
+    }
+}
+
+pub(super) struct Driver {
+    pub shared: Arc<Shared>,
+    socket: Arc<UdpSocket>,
+    pub user: usize,
+    pub heard: Instant,
+    pub beat: Option<Beat>,
+    next: Option<Instant>,
+    reap: Instant,
+    wakes: Vec<Waker>,
+}
+
+impl Driver {
+    pub fn new(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        link: StreamPeer<usize>,
+        user: usize,
+        notify: Arc<Notify>,
+    ) -> Self {
+        let now = Instant::now();
+        let shared = Arc::new(Shared {
+            socket: Arc::downgrade(&socket),
+            notify,
+            dirty: AtomicBool::new(true),
+            state: Mutex::new(State {
+                link,
+                flows: HashMap::new(),
+                remote,
+                seq: 0,
+                closed: false,
+            }),
+        });
+        Self {
+            shared,
+            socket,
+            user,
+            heard: now,
+            beat: None,
+            next: Some(now),
+            reap: now + Duration::from_secs(5),
+            wakes: Vec::new(),
+        }
+    }
+    pub fn deadline(&self) -> Instant {
+        self.next
+            .into_iter()
+            .chain(self.beat.as_ref().and_then(Beat::deadline))
+            .fold(self.reap, Instant::min)
+    }
+    pub fn receive(&mut self, data: &[u8], source: SocketAddr, now: Instant) {
+        let mut state = self.shared.lock();
+        if state.link.receive(data, source, now).is_ok() {
+            self.heard = now;
+            if let Some(beat) = &mut self.beat {
+                beat.heard(now);
+            }
+            self.next = Some(now);
+        }
+    }
+    pub fn activate(&mut self, now: Instant) {
+        self.heard = now;
+        self.next = Some(now);
+    }
+    /// Service timers and app notifications without scanning idle streams
+    /// when an unrelated peer is active on the same socket.
+    pub fn drive(
+        &mut self,
+        now: Instant,
+        accept: Option<(&mpsc::Sender<Incoming>, &Arc<str>)>,
+    ) -> R<()> {
+        let dirty = self.shared.dirty.swap(false, Ordering::AcqRel);
+        if !dirty && now < self.deadline() {
+            return Ok(());
+        }
+        let mut state = self.shared.lock();
+        if state.closed || state.link.session().closed() {
+            return Err("closed stream session".into());
+        }
+        if let Some(beat) = &mut self.beat {
+            beat.tick(state.link.session_mut(), &self.socket)?;
+        }
+        events(&self.shared, &mut state, accept, &mut self.wakes)?;
+        if now >= self.reap {
+            self.reap = now + Duration::from_secs(5);
+            let State { flows, link, .. } = &mut *state;
+            flows.retain(|&id, c| {
+                if c.abandoned
+                    .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(10))
+                {
+                    let _ = link.connection().reset(id, 1);
+                    let _ = link.connection().release(id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let remote = state.remote;
+        let count = state.link.flush(&self.socket, remote)?;
+        self.next = if count >= 64 {
+            Some(now)
+        } else {
+            state.link.next_send()
+        };
+        for ch in state.flows.values_mut() {
+            self.wakes.extend(ch.writer.take());
+        }
+        drop(state);
+        for w in self.wakes.drain(..) {
+            w.wake();
+        }
+        Ok(())
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.closed = true;
+        // Best effort on shutdown. A lost GONE is covered by the
+        // server's idle deadline or the client's keepalive checks.
+        let token = state.link.connection().token();
+        let remote = state.remote;
+        let gone = state.link.connection().close();
+        let _ = state
+            .link
+            .session_mut()
+            .send_stream_packet(&self.socket, remote, token, &gone);
+        for c in state.flows.values_mut() {
+            c.wake(&mut self.wakes);
+        }
+        drop(state);
+        for w in self.wakes.drain(..) {
+            w.wake();
+        }
+    }
+}
+
+// Reject reserved prefixes, invalid IPv6 brackets and missing ports
+// before the application routes the target. The host still owns policy.
+fn valid_target(target: &str) -> bool {
+    let Some((host, port)) = target.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || !port.parse::<u16>().is_ok_and(|p| p != 0)
+    {
+        return false;
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !host.contains([':', '/', '[', ']', '@', '\\'])
+            && !host.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
+}
+
+fn events(
+    shared: &Arc<Shared>,
+    state: &mut State,
+    accept: Option<(&mpsc::Sender<Incoming>, &Arc<str>)>,
+    wakes: &mut Vec<Waker>,
+) -> R<()> {
+    let State {
+        link,
+        flows,
+        remote,
+        ..
+    } = state;
+    let udp_ok = link.session().stream_datagrams();
+    let conn = link.connection();
+    while let Some(event) = conn.take_event() {
+        match event {
+            Event::Opened { id, target } => {
+                let udp = target.starts_with("udp:");
+                let target = target.strip_prefix("udp:").unwrap_or(&target);
+                let Some((permit, user)) = accept
+                    .filter(|_| valid_target(target) && (!udp || udp_ok))
+                    .and_then(|(tx, user)| tx.try_reserve().ok().map(|p| (p, user)))
+                else {
+                    conn.reset(id, 1)?;
+                    if conn.release(id).is_err() {
+                        flows.insert(
+                            id,
+                            Channel {
+                                udp,
+                                error: true,
+                                abandoned: Some(Instant::now()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    continue;
+                };
+                flows.insert(
+                    id,
+                    Channel {
+                        udp,
+                        ..Default::default()
+                    },
+                );
+                let h = Handle {
+                    peer: shared.clone(),
+                    id,
+                };
+                let flow = if udp {
+                    Flow::Udp(Datagram(h))
+                } else {
+                    Flow::Tcp(Stream(h))
+                };
+                permit.send(Incoming {
+                    user: user.clone(),
+                    source: *remote,
+                    target: target.to_owned(),
+                    flow,
+                });
+            }
+            Event::Data { id, bytes } => {
+                let Some(ch) = flows.get_mut(&id) else {
+                    conn.consumed_by_app(id, bytes.len());
+                    continue;
+                };
+                if ch.abandoned.is_some() || ch.error || ch.udp {
+                    conn.consumed_by_app(id, bytes.len());
+                    continue;
+                }
+                // Coalesce tiny fragments to bound queue metadata. Large
+                // blocks move into the read queue without another copy.
+                if let Some(last) = ch.incoming.back_mut()
+                    && last.len() < 1024
+                    && bytes.len() < 1024
+                {
+                    last.extend_from_slice(&bytes);
+                } else {
+                    ch.incoming.push_back(bytes);
+                }
+                wakes.extend(ch.reader.take());
+            }
+            Event::Datagram { id, bytes } => {
+                if let Some(ch) = flows.get_mut(&id)
+                    && ch.udp
+                    && ch.abandoned.is_none()
+                    && !ch.error
+                {
+                    if ch.incoming.len() == 64 {
+                        ch.incoming.pop_front();
+                    }
+                    ch.incoming.push_back(bytes);
+                    wakes.extend(ch.reader.take());
+                }
+            }
+            Event::Finished { id } | Event::Reset { id, .. } => {
+                if let Some(ch) = flows.get_mut(&id) {
+                    ch.eof = true;
+                    ch.error |= matches!(event, Event::Reset { .. });
+                    ch.wake(wakes);
+                    if ch.abandoned.is_none() {
+                        continue;
+                    }
+                    flows.remove(&id);
+                }
+                let _ = conn.release(id);
+            }
+            Event::Closed => return Err("remote closed Streams".into()),
+        }
+    }
+    Ok(())
+}

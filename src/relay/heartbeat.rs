@@ -14,7 +14,7 @@ fn spread(d: Duration) -> Duration {
         .max(Duration::from_nanos(1))
 }
 
-pub(super) struct Beat {
+pub(crate) struct Beat {
     nominal: Duration,
     every: Duration,
     again: Duration,
@@ -23,7 +23,7 @@ pub(super) struct Beat {
     missed: u8,
 }
 impl Beat {
-    pub(super) fn new(nominal: Duration, now: Instant) -> Self {
+    pub(crate) fn new(nominal: Duration, now: Instant) -> Self {
         let every = spread(nominal);
         Self {
             nominal,
@@ -34,14 +34,18 @@ impl Beat {
             missed: 0,
         }
     }
-    pub(super) fn heard(&mut self, now: Instant) {
+    pub(crate) fn heard(&mut self, now: Instant) {
         self.missed = 0;
         self.heard = now;
+    }
+    #[cfg(feature = "transport")]
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        (!self.nominal.is_zero()).then(|| self.checked + self.again)
     }
     fn due(&self, now: Instant) -> bool {
         !self.nominal.is_zero() && now.duration_since(self.checked) >= self.again
     }
-    pub(super) fn tick(&mut self, session: &mut Session, socket: &UdpSocket) -> R<()> {
+    pub(crate) fn tick(&mut self, session: &mut Session, socket: &UdpSocket) -> R<()> {
         let now = Instant::now();
         if !self.due(now) {
             return Ok(());

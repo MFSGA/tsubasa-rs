@@ -234,6 +234,9 @@ impl Session {
         Ok(count)
     }
 
+    pub fn stream_datagrams(&self) -> bool {
+        self.caps & (STREAM | DATAGRAM) == STREAM | DATAGRAM
+    }
     pub fn separate_datagrams(&self) -> bool {
         self.caps & (STREAM | DATAGRAM | PACKET) == STREAM | DATAGRAM | PACKET
     }

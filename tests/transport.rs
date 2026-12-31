@@ -1,0 +1,291 @@
+#![cfg(feature = "transport")]
+use std::{io::ErrorKind, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
+use tsubasa_wire_research::transport::*;
+use zeroize::Zeroizing;
+
+fn user(name: &str, byte: u8) -> User {
+    User {
+        name: name.into(),
+        key: Zeroizing::new([byte; 32]),
+    }
+}
+fn local() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+fn server() -> Listener {
+    Listener::bind(
+        local(),
+        vec![user("a", 1), user("b", 2)],
+        Default::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn mux_identity_half_close_and_large_credit_window() {
+    timeout(Duration::from_secs(60), async {
+        let mut listener = server();
+        let client = Client::connect(
+            listener.local_addr(),
+            user("", 2).key,
+            ClientConfig {
+                paths: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut stream = client.open_tcp("echo.test:80").unwrap();
+        let mut fast = client.open_background("[::1]:443").unwrap();
+        let size = 9 * 1024 * 1024 + 17;
+        let data = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let outgoing = tokio::spawn(async move {
+            stream.write_all(&data).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"complete");
+        });
+        fast.write_all(b"short").await.unwrap();
+        fast.shutdown().await.unwrap();
+        let mut slow = None;
+        for _ in 0..2 {
+            let msg = listener.accept().await.unwrap();
+            assert_eq!(msg.user.as_ref(), "b");
+            let Flow::Tcp(mut stream) = msg.flow else {
+                panic!()
+            };
+            match msg.target.as_str() {
+                "[::1]:443" => {
+                    let mut data = Vec::new();
+                    stream.read_to_end(&mut data).await.unwrap();
+                    assert_eq!(data, b"short");
+                    stream.write_all(b"yes").await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+                "echo.test:80" => slow = Some(stream),
+                _ => panic!(),
+            }
+        }
+        let mut reply = vec![];
+        fast.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"yes");
+        let mut stream = slow.unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), size);
+        assert!(
+            received
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == (i % 251) as u8)
+        );
+        stream.write_all(b"complete").await.unwrap();
+        stream.shutdown().await.unwrap();
+        outgoing.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn datagrams_preserve_flow_boundaries_and_mode() {
+    timeout(Duration::from_secs(10), async {
+        for mode in [Datagrams::Inline, Datagrams::Packet] {
+            let mut listener = server();
+            let config = ClientConfig {
+                link: Link {
+                    datagrams: mode,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let client = Client::connect(listener.local_addr(), user("", 1).key, config)
+                .await
+                .unwrap();
+            let mut a = client.open_udp("echo.test:53").unwrap();
+            a.send(b"hello").unwrap();
+            let msg = listener.accept().await.unwrap();
+            assert_eq!(msg.user.as_ref(), "a");
+            assert_eq!(msg.target, "echo.test:53");
+            let Flow::Udp(mut b) = msg.flow else { panic!() };
+            assert_eq!(b.recv().await.unwrap(), b"hello");
+            for n in [0, 1, 256, 1024] {
+                b.send(&vec![7; n]).unwrap();
+                assert_eq!(a.recv().await.unwrap(), vec![7; n]);
+            }
+            b.reset();
+            assert!(a.recv().await.is_err());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reject_and_shutdown_wake_readers() {
+    timeout(Duration::from_secs(10), async {
+        let mut listener = server();
+        let cfg = ClientConfig {
+            link: Link {
+                datagrams: Datagrams::Disabled,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let client = Client::connect(listener.local_addr(), user("", 1).key, cfg)
+            .await
+            .unwrap();
+        assert!(client.open_udp("test:9").is_err());
+        for invalid in [
+            "last/echo:7",
+            "udp:echo:80",
+            ":7",
+            "[bad]:443",
+            "host:0",
+            "host:65536",
+            "test\0host:7",
+            "host:80/path",
+        ] {
+            assert!(client.open_tcp(invalid).is_err());
+        }
+        let mut a = client.open_tcp("rejected:9").unwrap();
+        let Flow::Tcp(b) = listener.accept().await.unwrap().flow else {
+            panic!()
+        };
+        b.reset();
+        assert_eq!(
+            a.read_u8().await.unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+        let _c = client.open_tcp("wait:80").unwrap();
+        let Flow::Tcp(mut d) = listener.accept().await.unwrap().flow else {
+            panic!()
+        };
+        drop(listener);
+        assert!(d.read_u8().await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn config_rejects_duplicate_users_and_invalid_paths() {
+    for users in [
+        vec![],
+        vec![user("a", 1), user("a", 2)],
+        vec![user("a", 1), user("b", 1)],
+    ] {
+        assert!(Listener::bind(local(), users, ServerConfig::default()).is_err());
+    }
+    let server = server();
+    for paths in [0, 17] {
+        assert!(
+            Client::connect(
+                server.local_addr(),
+                user("", 1).key,
+                ClientConfig {
+                    paths,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_key_never_exposes_a_target_and_listener_remains_usable() {
+    let mut listener = server();
+    let addr = listener.local_addr();
+    let wrong = tokio::spawn(Client::connect(
+        addr,
+        user("", 8).key,
+        ClientConfig::default(),
+    ));
+    assert!(
+        timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err()
+    );
+    let good = Client::connect(addr, user("", 2).key, ClientConfig::default())
+        .await
+        .unwrap();
+    let _stream = good.open_tcp("echo.test:7").unwrap();
+    let msg = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.user.as_ref(), "b");
+    assert!(wrong.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_closed_flow_releases_its_stream_slot() {
+    timeout(Duration::from_secs(30), async {
+        let mut listener = server();
+        let client = Client::connect(listener.local_addr(), user("", 1).key, Default::default())
+            .await
+            .unwrap();
+        for i in 0..272 {
+            let mut a = client.open_tcp("echo.test:7").unwrap();
+            a.write_u16(i).await.unwrap();
+            a.shutdown().await.unwrap();
+            let Flow::Tcp(mut b) = listener.accept().await.unwrap().flow else {
+                panic!()
+            };
+            assert_eq!(b.read_u16().await.unwrap(), i);
+            let mut buf = [0; 1];
+            assert_eq!(b.read(&mut buf).await.unwrap(), 0);
+            b.shutdown().await.unwrap();
+            assert_eq!(a.read(&mut buf).await.unwrap(), 0);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn listener_releases_port_even_with_application_handles() {
+    timeout(Duration::from_secs(3), async {
+        let mut listener = server();
+        let addr = listener.local_addr();
+        let c = Client::connect(addr, user("", 2).key, ClientConfig::default())
+            .await
+            .unwrap();
+        let _a = c.open_tcp("echo.test:7").unwrap();
+        let Flow::Tcp(mut stream) = listener.accept().await.unwrap().flow else {
+            panic!()
+        };
+        drop(listener);
+        assert!(stream.read_u8().await.is_err());
+        let _replacement = std::net::UdpSocket::bind(addr).unwrap();
+        drop(stream);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closing_a_client_notifies_the_peer_without_waiting_for_idle() {
+    timeout(Duration::from_secs(3), async {
+        let mut listener = server();
+        let client = Client::connect(listener.local_addr(), user("", 1).key, Default::default())
+            .await
+            .unwrap();
+        let _stream = client.open_tcp("echo.test:7").unwrap();
+        let Flow::Tcp(mut stream) = listener.accept().await.unwrap().flow else {
+            panic!()
+        };
+        client.close();
+        assert!(stream.read_u8().await.is_err());
+        assert!(client.open_tcp("other:80").is_err());
+    })
+    .await
+    .unwrap();
+}

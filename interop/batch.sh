@@ -18,11 +18,16 @@ git -C "$ref" archive "$(<interop/upstream.rev)" | tar -xf - -C "$work"
 (cd "$work" && go build -mod=readonly -o "$OLDPWD/target/" ./cmd/tsubasa-client ./cmd/tsubasa-server)
 ./interop/build-streams.sh
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-features --all-targets -- -D warnings
 cargo test --locked
+cargo test --release --locked --features transport --test transport
+cargo test --locked --features transport --doc
+cargo build --release --locked --features transport --example async_streams
 cargo build --release --locked --bins --example streams --example migrate
 python3 interop/streams.py "$out/streams.csv"
 python3 interop/streams.py "$out/datagrams.csv" udp
+TSUBASA_TEST_TOKIO=1 python3 interop/streams.py "$out/tokio.csv"
+TSUBASA_TEST_TOKIO=1 python3 interop/streams.py "$out/tokio-udp.csv" udp
 python3 interop/migrate.py "$out/migration.csv"
 if [[ "$suite" == full ]]; then
     python3 interop/streams.py "$out/brief.csv" brief

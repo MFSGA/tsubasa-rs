@@ -120,6 +120,10 @@ impl<K: Eq> StreamPeer<K> {
     pub fn connection(&mut self) -> &mut Connection {
         &mut self.connection
     }
+    #[cfg(feature = "transport")]
+    pub(crate) fn session_mut(&mut self) -> &mut Session {
+        &mut self.live
+    }
     pub fn session(&self) -> &Session {
         &self.live
     }

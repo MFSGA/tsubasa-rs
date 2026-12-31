@@ -9,6 +9,7 @@ routing and dialing.
 | Interface | Use it for |
 |---|---|
 | `tsubasa-client` and `tsubasa-server` | Forward datagrams to a fixed UDP endpoint |
+| [Tokio adapter](docs/tokio.md) | Open `AsyncRead` / `AsyncWrite` streams and UDP flows, or accept them with a user identity |
 | `session::StreamPeer` | Manage a peer, stream token, path changes and session replacement |
 | `streams::Connection` | Drive a socket loop with explicit queue, pacing and flow control |
 | [Interoperability suite](interop/README.md) | Compare both Rust endpoints against a pinned Go build |
@@ -38,7 +39,8 @@ target/release/tsubasa-client -listen 127.0.0.1:15301 -server 127.0.0.1:15300 -h
 
 ## Embed the transport
 
-The Cargo package is `tsubasa-wire-research`. Read the
+The Cargo package is `tsubasa-wire-research`. Enable the optional
+`transport` feature for [Tokio](docs/tokio.md). Read the
 [transport guide](docs/transport.md) and the examples for
 [streams](examples/streams.rs), [migration](examples/migrate.rs) and
 [packet limits](examples/limits.rs). The examples use fixed test keys

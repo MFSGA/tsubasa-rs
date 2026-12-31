@@ -1,0 +1,86 @@
+# Tokio Streams
+
+Enable the optional `transport` Cargo feature. The low-level Wire v2
+and Streams modules also work without Tokio. The adapter uses a shared
+UDP I/O task per listener or client. A connection has one authenticated
+peer and one stream token. The adapter accepts ordinary native framing
+with the hybrid handshake. TUN, outer look modes and obfuscation are
+outside this adapter.
+
+## Client
+
+Derive a key at configuration time. The password constructor runs the
+memory-hard derivation on a blocking worker. A client can open many
+TCP streams and UDP flows. The TCP methods return when OPEN is queued.
+A target rejected at the server is reported by subsequent I/O.
+
+```rust,no_run
+use std::{io, net::SocketAddr};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tsubasa_wire_research::transport::{Client, ClientConfig, User};
+use zeroize::Zeroizing;
+
+async fn exchange(addr: SocketAddr, password: Zeroizing<String>) -> io::Result<()> {
+    let user = User::from_password("example".into(), password).await?;
+    let client = Client::connect(addr, user.key, ClientConfig::default()).await?;
+    let mut flow = client.open_tcp("echo.test:7")?;
+    flow.write_all(b"ping").await?;
+    flow.shutdown().await?;
+    let mut response = [0; 4];
+    flow.read_exact(&mut response).await?;
+    let mut udp = client.open_udp("echo.test:7")?;
+    udp.send(b"ping")?;
+    let _response = udp.recv().await?;
+    Ok(())
+}
+```
+
+Pass a vector of dedicated sockets to `Client::connect_on` for host
+routing marks or interface selection. It takes ownership. The vector
+length must equal `ClientConfig::paths` (1–16). Use `open_background`
+for low priority traffic. A client represents one session. When
+`is_closed()` returns true, create a new client for future opens.
+Interrupted application requests are never replayed by this API.
+
+## Server
+
+Use `Listener::bind` or supply an already bound socket to
+`Listener::from_socket`. Each user has a unique name and derived key.
+Authorize the authenticated user, network and destination at the point
+of use. Resolve domains under the same rules as other inbound requests
+and validate the resulting IP before dialing. The adapter never opens
+a destination socket. An application can reject a flow with `reset()`.
+
+```rust,no_run
+use std::{io, net::SocketAddr};
+use tsubasa_wire_research::transport::{Flow, Listener, ServerConfig, User};
+
+async fn accept_local_test(addr: SocketAddr, user: User) -> io::Result<()> {
+    let mut listener = Listener::bind(addr, vec![user], ServerConfig::default())?;
+    loop {
+        let next = listener.accept().await?;
+        match next.flow {
+            Flow::Tcp(mut stream) if next.target == "echo.test:7" => {
+                tokio::spawn(async move {
+                    let (mut input, mut output) = tokio::io::split(&mut stream);
+                    tokio::io::copy(&mut input, &mut output).await
+                });
+            }
+            Flow::Tcp(stream) => stream.reset(),
+            Flow::Udp(flow) => flow.reset(),
+        }
+    }
+}
+```
+
+Keep the listener alive while servicing flows. Set application deadlines
+on reads, writes and outbound dials. A listener defaults to 128 session
+slots and a 120-second idle timeout. Each stream can receive 8 MiB
+before the application returns credit, up to 32 MiB across a connection.
+The adapter bounds incoming UDP queues at 64 messages per flow. The
+oldest message is discarded on overflow. UDP delivery and ordering
+remain best effort. Use a single reader for each flow.
+
+See [the complete fixture](../examples/async_streams.rs) and
+[adapter tests](../tests/transport.rs) for independent half-close, wrong
+credentials, rejection, backpressure, and client-selected paths.

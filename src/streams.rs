@@ -410,6 +410,10 @@ impl Connection {
     pub fn open_last(&mut self, target: &str) -> R<u64> {
         self.open_stream(target, true)
     }
+    #[cfg(feature = "transport")]
+    pub(crate) fn has_pending(&self, id: u64) -> bool {
+        self.pending.contains_key(&id)
+    }
     /// Whether outgoing data on this stream yields to ordinary streams.
     pub fn is_last(&self, id: u64) -> bool {
         self.streams.get(&id).is_some_and(|s| s.last)
@@ -627,28 +631,42 @@ impl Connection {
         Ok(())
     }
     pub fn poll_event(&mut self) -> Option<Event> {
+        let event = self.take_event()?;
+        if let Event::Data { id, bytes } = &event {
+            self.consumed_by_app(*id, bytes.len());
+        }
+        Some(event)
+    }
+    // An async adapter may have to hold these bytes until a reader
+    // actually consumes them. Never grant credit just for queueing them.
+    pub(crate) fn take_event(&mut self) -> Option<Event> {
         let event = self.events.pop_front()?;
         if let Event::Datagram { bytes, .. } = &event {
             self.buffered -= bytes.len();
         }
-        if let Event::Data { id, bytes } = &event {
-            self.buffered -= bytes.len();
-            let n = bytes.len() as u64;
-            let s = self.streams.get_mut(id)?;
-            let mut f = vec![];
-            s.consumed += n;
-            self.consumed += n;
-            for (key, at, step) in [(*id, s.consumed, WINDOW), (0, self.consumed, CONNECTION)] {
-                if at / (step / 8) != (at - n) / (step / 8) {
-                    f.push(3);
-                    numbers(&mut f, &[key, at + step]);
-                }
-            }
-            if !f.is_empty() {
-                self.enqueue(0, f);
+        Some(event)
+    }
+    pub(crate) fn consumed_by_app(&mut self, id: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.buffered -= count;
+        let n = count as u64;
+        let Some(s) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let mut f = vec![];
+        s.consumed += n;
+        self.consumed += n;
+        for (key, at, step) in [(id, s.consumed, WINDOW), (0, self.consumed, CONNECTION)] {
+            if at / (step / 8) != (at - n) / (step / 8) {
+                f.push(3);
+                numbers(&mut f, &[key, at + step]);
             }
         }
-        Some(event)
+        if !f.is_empty() {
+            self.enqueue(0, f);
+        }
     }
     fn remote(&mut self, id: u64) -> R<&mut Stream> {
         if id == 0 {
@@ -1113,6 +1131,22 @@ impl Connection {
             || self.encoder.has_brief()
             || self.clock.in_flight() && !self.pending.is_empty()
     }
+    fn write_frequency(&self, packet: &mut Vec<u8>) {
+        numbers(
+            packet,
+            &[
+                9,
+                self.request_seq + 1,
+                self.desired_every,
+                self.desired_delay,
+            ],
+        );
+    }
+    fn record_frequency(&mut self) {
+        self.request_seq += 1;
+        self.requested_delay = self.desired_delay;
+        self.requested_every = self.desired_every;
+    }
     fn poll_numbered(
         &mut self,
         now: Instant,
@@ -1163,6 +1197,21 @@ impl Connection {
                     return Some(sent.packet.clone());
                 }
             }
+        }
+        // The first ACK frequency request must reach an uploading peer
+        // before our application has a response. Otherwise the first
+        // download window can wait for its full default ACK timeout.
+        if self.request_seq == 0
+            && self.desired_delay != 0
+            && self.high != 0
+            && self.pending.is_empty()
+            && self.clock.budget.is_some()
+            && helper.is_none()
+        {
+            let mut request = vec![];
+            self.write_frequency(&mut request);
+            self.record_frequency();
+            self.enqueue(0, request);
         }
         // Limit new source data separately from the wire's far larger
         // retention span. Repairs must still be able to close the gap.
@@ -1247,21 +1296,11 @@ impl Connection {
             && (self.desired_every != self.requested_every
                 || self.desired_delay.abs_diff(self.requested_delay) * 4 >= self.requested_delay);
         if request {
-            numbers(
-                &mut p,
-                &[
-                    9,
-                    self.request_seq + 1,
-                    self.desired_every,
-                    self.desired_delay,
-                ],
-            );
+            self.write_frequency(&mut p);
         }
         let packed = self.take_frames(&mut p, room.saturating_sub(reserve), helper.is_some())?;
         if request {
-            self.request_seq += 1;
-            self.requested_delay = self.desired_delay;
-            self.requested_every = self.desired_every;
+            self.record_frequency();
         }
         self.pn = pn;
         let boundary = self

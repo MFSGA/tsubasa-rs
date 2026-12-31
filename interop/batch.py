@@ -36,10 +36,13 @@ def summarize(root):
 
         rows.append([client, server, 3456, med("ping", "median_ms"), med("ping", "p95_ms"),
                      med("ping", "p99_ms"), med("bulk", "mbps")])
-    for filename, axis, size, modes in [
+    workloads = [
         ("streams", "loss", "262144", ("0", "1")),
         ("datagrams", "mode", "32768", ("inline", "packet")),
-    ]:
+    ]
+    if (root / "tokio.csv").exists() or (root / "tokio-udp.csv").exists():
+        workloads.extend([("tokio", *workloads[0][1:]), ("tokio-udp", *workloads[1][1:])])
+    for filename, axis, size, modes in workloads:
         with (root / (filename + ".csv")).open() as f:
             data = list(csv.DictReader(f))
         check(len(data) == 24, "partial trial set")
@@ -233,6 +236,8 @@ def summarize(root):
     with (root / "summary.csv").open("w") as f:
         w = csv.writer(f, lineterminator="\n")
         columns = "client server udp_echoes p50_ms p95_ms p99_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps"
+        if (root / "tokio.csv").exists():
+            columns += " tokio_clean_mbps tokio_loss_mbps tokio_inline_mbps tokio_packet_mbps"
         if (root / "brief.csv").exists():
             columns += " brief_echoes_of_192 serial_mbps"
         if (root / "mixed.csv").exists():

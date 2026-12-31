@@ -78,7 +78,7 @@ pub fn tune_buffers(sock: &UdpSocket) {
         }
     }
 }
-fn prepare_wire(sock: &UdpSocket) -> R<()> {
+pub(crate) fn prepare_wire(sock: &UdpSocket) -> R<()> {
     tune_buffers(sock);
     #[cfg(target_os = "linux")]
     {
@@ -180,7 +180,7 @@ impl Client {
     }
 }
 
-mod heartbeat;
+pub(crate) mod heartbeat;
 
 fn exchange(
     app: &UdpSocket,

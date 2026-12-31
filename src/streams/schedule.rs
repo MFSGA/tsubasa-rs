@@ -743,6 +743,29 @@ mod tests {
     }
 
     #[test]
+    fn first_report_requests_ack_frequency_before_the_app_replies() {
+        let mut a = Connection::new(1, true);
+        let mut b = Connection::new(1, false);
+        b.set_send_budget(example()).unwrap();
+        let now = Instant::now();
+        assert!(b.poll_transmit(now).is_none());
+        a.open("test:7").unwrap();
+        b.receive_at(&a.poll_transmit(now).unwrap(), now).unwrap();
+        let reply = b.poll_transmit(now).unwrap();
+        let packet = wire::parse(&reply).unwrap();
+        assert!(packet.ack.is_some());
+        assert!(
+            packet
+                .items
+                .iter()
+                .any(|f| matches!(f, Item::Frequency(1, 1, 5000)))
+        );
+        assert_eq!(b.request_seq, 1);
+        a.receive_at(&reply, now).unwrap();
+        assert_eq!(a.feedback.every, Some(1));
+    }
+
+    #[test]
     fn compact_members_share_space_with_reports_but_code_only_numbered_data() {
         for mtu in [320, 384, 508, 948, 1100, 1426, 2048] {
             let mut c = Connection::new(1, true);

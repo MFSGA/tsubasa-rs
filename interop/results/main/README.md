@@ -127,3 +127,34 @@ default features. All four pairs delivered every UDP payload, including
 a concurrent client and a server restart. The 16-stream clean migration
 medians were 264.406, 296.013, 343.170 and 354.174 Mbit/s. These are
 developer-machine measurements. Hosted CI is a correctness check.
+
+## Optional Tokio client and listener
+
+The [core matrix](tokio/summary.csv) now includes
+[async TCP](tokio/tokio.csv) and [async UDP](tokio/tokio-udp.csv).
+Each workload uses the same checked payloads and impairment profile as
+the explicit socket loop. All 48 async trials passed. The server accepts
+the authenticated identity and a fixed symbolic echo target. It has no
+outbound network dialer. Median goodput in Mbit/s follows.
+
+| Client → server | TCP | TCP with loss | Inline UDP | Separate UDP |
+|---|---:|---:|---:|---:|
+| Go → Go | 219.989 | 209.694 | 56.988 | 91.212 |
+| Rust → Go | 209.527 | 159.734 | 67.598 | 77.033 |
+| Go → Rust | 238.015 | 75.877 | 87.440 | 94.364 |
+| Rust → Rust | 223.505 | 206.820 | 139.661 | 93.124 |
+
+A [separate comparison](tokio/first-request.csv) alternated the order of
+the two builds for nine rounds per pair. The change sends the first ACK
+frequency request while the application is still reading the upload.
+The four 64 KiB flows ran over the same Python relay. Go → Rust median
+elapsed time fell from 26.464 to 9.205 ms and Rust → Rust from 12.880 to
+9.388 ms. Rust → Go rose from 10.168 to 10.437 ms and the unchanged Go
+control from 10.458 to 11.423 ms. One subsequent three-trial run on Go
+→ Rust reached only 67.935 Mbit/s clean. The first request removes a
+source of delay but the short workload remains sensitive to scheduling.
+
+The [adapter tests](../../../tests/transport.rs) include a 9 MiB plus
+17-byte transfer across two paths, independent half-close, 272 sequential
+opens on one session, wrong credentials, a rejected target and rebinding
+the listening port while an application still holds a closed stream.

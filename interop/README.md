@@ -458,6 +458,19 @@ requested interval and received bytes. An additional integration test
 checks coalescing with an existing field and a profile that makes a
 combined datagram too large or an unusable length.
 
+## Tokio adapter
+
+The core batch also runs the same four binary combinations through the
+Tokio API with clean and lossy TCP streams, inline UDP and separate UDP.
+Its CSV files are `tokio.csv` and `tokio-udp.csv`. To repeat those two
+workloads after building the fixtures, run these commands.
+
+```sh
+cargo build --locked --release --features transport --example async_streams
+TSUBASA_TEST_TOKIO=1 python3 -B interop/streams.py tcp.csv
+TSUBASA_TEST_TOKIO=1 python3 -B interop/streams.py udp.csv udp
+```
+
 ## Updating the Go reference
 
 Run `./interop/check-upstream.sh --strict` to compare the current pin
