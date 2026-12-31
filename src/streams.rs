@@ -668,7 +668,7 @@ impl Connection {
                 }
                 if self.encoder.reported(tally, &mut self.sent, self.mtu) {
                     self.clock
-                        .progress(tally.settled.max(tally.next), &self.encoder.ways, now);
+                        .progress(tally.settled.max(tally.next), &self.encoder.ways);
                     // An untracked repair or datagram can leave a hole.
                     // Even a reported prefix is needed to decode the rest
                     // of its stripe. Never release just that prefix.
@@ -949,7 +949,8 @@ impl Connection {
         data
     }
     fn needs_probe(&self) -> bool {
-        !self.sent.is_empty()
+        self.clock.unsettled() > 0
+            || !self.sent.is_empty()
             || self.encoder.has_brief()
             || self.clock.in_flight() && !self.pending.is_empty()
     }
@@ -964,23 +965,20 @@ impl Connection {
             numbers(&mut ping, &[self.pn, self.pn - first, 6]);
             return Some(ping);
         }
-        let probe = self.clock.budget.is_some()
-            && self.needs_probe()
-            && self.clock.repeat.is_some_and(|at| now >= at);
-        if probe {
-            let b = self.clock.budget.unwrap();
-            self.clock.probes = (self.clock.probes + 1).min(6);
-            self.clock.repeat = Some(now + b.probe_timeout() * (1 << self.clock.probes));
+        if self.needs_probe() && self.clock.fire(now) {
             if self.clock.probes >= 2 {
                 self.encoder.halve_first();
             }
-            self.encoder.probe(self.mtu);
             if !self.encoder.owed() {
-                self.pn += 1;
-                let mut p = vec![];
-                numbers(&mut p, &[self.pn, 0, 6]);
-                return Some(p);
+                self.encoder.probe(self.mtu);
             }
+        }
+        let probe = self.clock.forced > 0;
+        if probe && !self.encoder.owed() && (self.pending.is_empty() || self.clock.forced == 2) {
+            self.pn += 1;
+            let mut p = vec![];
+            numbers(&mut p, &[self.pn, 0, 6]);
+            return Some(p);
         }
         if self.clock.budget.is_none() {
             for sent in self.sent.values_mut() {
@@ -1019,6 +1017,9 @@ impl Connection {
         }
         let datagram = self.datagram_waits() && !self.encoder.owes_brief();
         if !probe && !self.clock.open(now, self.mtu, self.service(datagram)) {
+            if self.clock.wake.is_none() {
+                self.clock.eliciting.get_or_insert(now);
+            }
             return None;
         }
         let pn = self.pn + 1;
@@ -1120,7 +1121,7 @@ impl Connection {
             return None;
         }
         let retry = if self.clock.budget.is_some() {
-            self.clock.repeat.filter(|_| self.needs_probe())
+            self.clock.deadline().filter(|_| self.needs_probe())
         } else {
             self.sent
                 .values()

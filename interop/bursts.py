@@ -17,7 +17,7 @@ COLUMNS = ("client server run case echo_bytes p50_ms max_ms up_packets down_pack
 
 
 def trial(client, server, case, run, paired=False):
-    if HOST != "127.0.0.1" or case not in ("clean", "loss"):
+    if HOST != "127.0.0.1" or case not in ("clean", "loss", "pause"):
         raise ValueError("local fixture")
     with ExitStack() as stack:
         def launch(lang, role, addr):
@@ -40,6 +40,7 @@ def trial(client, server, case, run, paired=False):
         queue = []
         counts, lost, big = [0, 0], [0, 0], [0, 0]
         free = [0., 0.]
+        resume = None
         begin = time.monotonic()
         while c.poll() is None:
             now = time.monotonic()
@@ -88,11 +89,20 @@ def trial(client, server, case, run, paired=False):
                 if case == "loss" and big[down] in drops:
                     lost[down] += 1
                     continue
+                if case == "pause" and down and big[down] == 4:
+                    resume = time.monotonic() + .120
+            if resume is not None and time.monotonic() < resume:
+                lost[down] += 1
+                continue
             free[down] = max(free[down], time.monotonic()) + len(data) / 10_000_000
             heapq.heappush(queue, (free[down] + .004, sum(counts), tx, data, dst))
         line = c.stdout.read().split()
+        if case == "pause":
+            losses_ok = resume is not None and time.monotonic() >= resume and lost[1] > 0
+        else:
+            losses_ok = lost == [3 if case == "loss" else 0] * 2
         if (s.poll() is not None or c.returncode or line[:2] != ["bursts", str(size)]
-                or not sid or lost != [3 if case == "loss" else 0] * 2):
+                or not sid or not losses_ok):
             raise RuntimeError((client, server, case, counts, lost, line, c.returncode, s.poll()))
         times = [int(v) / 1000 for v in line[2:18]]
         stats = line[18:] if client == "Rust" else [""] * 3
@@ -110,12 +120,13 @@ def trial(client, server, case, run, paired=False):
 
 
 if __name__ == "__main__":
-    paired = len(sys.argv) > 3 and sys.argv[3] == "quick"
+    mode = sys.argv[3] if len(sys.argv) > 3 else None
+    paired = mode in ("quick", "pause")
     with open(sys.argv[1], "w") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(COLUMNS + ("up0 up1 down0 down1 rust_copies".split() if paired else []))
         for i in range(int(sys.argv[2]) if len(sys.argv) > 2 else 3):
-            for kind in ("clean", "loss"):
+            for kind in (("pause",) if mode == "pause" else ("clean", "loss")):
                 for pair in PAIRS:
                     w.writerow(trial(*pair, kind, i + 1, paired))
                     f.flush()

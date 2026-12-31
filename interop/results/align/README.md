@@ -248,6 +248,16 @@ finding stalls and regressions. They do not characterize a physical link.
   arrived. After reserving end-of-transfer work, [the full set](flight/migration.csv)
   passed the original threshold. Every final session carried at least
   572 large uploads and 1,570 large replies.
+- [Timed repair probes](probes/summary.csv) matched 512 multi-path timers
+  and 44 loss-dependent repair counts. Delivery progress now resets
+  backoff without deferring a pending probe. Compared with the
+  [preceding regular batch](flight/quick.csv) the median maximum with
+  losses dropped from 38.552 to 24.136 ms for Go → Rust and from 41.914
+  to 25.651 ms for Rust → Rust. [Ten extra runs](probes/quick-repeat.csv)
+  measured 29.495, 29.701, 24.096 and 25.635 ms with loss. With
+  [120 ms of silence](probes/pause-repeat.csv) all 640 requests completed.
+  Median maxima were 191.107, 189.934, 129.612 and 132.253 ms.
+  Go → Rust varied between 129.350 and 250.315 ms, including the pause.
 
 ## Migration fixture
 
@@ -312,6 +322,13 @@ uses two paths in one session and 16 requests of 1 KiB. It drops the
 4th, 7th and 13th packets of at least 800 bytes per direction in the
 loss case. The four path counters count large packets before loss.
 `rust_copies` comes from the Rust client and is empty for Go clients.
+
+From the probes batch, `python3 interop/bursts.py out.csv 3 pause`
+uses the same two paths. At the fourth large reply the relay stops
+accepting packets on both paths in both directions for 120 ms, including
+control traffic. Already queued packets can arrive. Both ports, all 16
+correct responses and EOF are required. The maximum request time
+includes the part of the outage experienced by the application.
 
 ## Inline datagrams
 

@@ -166,6 +166,12 @@ including outstanding repairs. The sender gives this traffic its own
 single window even during a large byte transfer. It can send early if
 the next scheduled send is less than 8 ms away.
 
+Probe timers run from the last numbered transmission. Active paths with
+outstanding data can extend the timeout using their smoothed RTT and
+variation. Forward progress resets the backoff without restarting that
+clock. Two packets can bypass a full window at timeout. Additional repair
+symbols depend on the observed loss and whether the packet was split.
+
 The default `fast-fec` feature uses safe vector operations from `pulp`
 on x86-64-v3 and AArch64 NEON. All other CPUs use scalar arithmetic.
 Embedders can set `default-features = false` to omit this dependency.

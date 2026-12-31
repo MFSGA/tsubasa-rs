@@ -3,6 +3,8 @@
 //! even when every byte of that window is in flight.
 use super::*;
 mod flight;
+#[cfg(test)]
+mod probes;
 pub(super) use flight::Service;
 const QUANTUM: Duration = Duration::from_millis(1);
 const MAX_ACK: Duration = Duration::from_millis(5);
@@ -71,7 +73,9 @@ pub(super) struct Clock {
     pub ticks: [Tick; crate::auth::PATHS],
     pub wake: Option<Instant>,
     pub halve: Option<Instant>,
-    pub repeat: Option<Instant>,
+    pub eliciting: Option<Instant>,
+    pub slow: Option<SendBudget>,
+    pub forced: u8,
     pub probes: u32,
     pub long: bool,
     pub last_rate: f64,
@@ -86,10 +90,31 @@ pub(super) enum Kind {
 }
 
 impl Clock {
+    // The timer is anchored to a send. A later tunnel delivery can
+    // lower the backoff, but cannot move the anchor forward.
+    pub fn deadline(&self) -> Option<Instant> {
+        let mut b = self.budget?;
+        if let Some(other) = self.slow
+            && other.variation * 4 + other.srtt > b.variation * 4 + b.srtt
+        {
+            b = other;
+        }
+        self.eliciting?
+            .checked_add(b.probe_timeout() * (1 << self.probes))
+    }
+    pub fn fire(&mut self, now: Instant) -> bool {
+        if self.forced != 0 || self.deadline().is_none_or(|at| now < at) {
+            return false;
+        }
+        self.probes = (self.probes + 1).min(10);
+        self.forced = 2;
+        self.eliciting = Some(now);
+        true
+    }
     pub fn in_flight(&self) -> bool {
         self.ticks.iter().any(|t| t.bytes != 0)
     }
-    pub fn progress(&mut self, reported: u64, ways: &[u64; crate::auth::PATHS], now: Instant) {
+    pub fn progress(&mut self, reported: u64, ways: &[u64; crate::auth::PATHS]) {
         self.listed.settle(reported, ways);
         let mut progress = false;
         for (t, way) in self.ticks.iter_mut().zip(ways) {
@@ -101,7 +126,6 @@ impl Clock {
         }
         if progress {
             self.probes = 0;
-            self.repeat = self.budget.map(|b| now + b.probe_timeout());
         }
     }
     pub fn unsettled(&self) -> usize {
@@ -161,9 +185,8 @@ impl Clock {
             t.flight.push_back((pn, wire, now));
         }
         t.bytes += wire;
-        if self.probes == 0 {
-            self.repeat = Some(now + b.probe_timeout());
-        }
+        self.eliciting = Some(now);
+        self.forced = self.forced.saturating_sub(1);
     }
     pub fn trips(&mut self, now: Instant) -> u32 {
         let Some(b) = self.budget else {
@@ -229,12 +252,10 @@ impl Connection {
         confirmed: u64,
         bytes: usize,
         since: Option<Instant>,
-        now: Instant,
     ) {
         let t = &mut self.clock.ticks[id];
         if t.tunnel.is_some_and(|(n, _)| confirmed > n) {
             self.clock.probes = 0;
-            self.clock.repeat = self.clock.budget.map(|b| now + b.probe_timeout());
         }
         t.tunnel = Some((confirmed, since));
         t.flight.clear();
@@ -248,6 +269,7 @@ impl Connection {
         // deliver further tunnel counters. Return to packet acknowledgements.
         if self.clock.ticks[self.clock.lane].tunnel.is_some() {
             self.clock.ticks = Default::default();
+            self.clock.slow = None;
             self.clock.lane = 0;
             self.encoder.lane = 0;
             self.picker = Default::default();
@@ -267,7 +289,7 @@ impl Connection {
         if self.clock.budget.is_none()
             && let Some(sent) = self.sent.values().next()
         {
-            self.clock.repeat = Some(sent.at + b.probe_timeout());
+            self.clock.eliciting = Some(sent.at);
         }
         self.clock.budget = Some(b);
         self.set_rtt(b.srtt);
@@ -736,7 +758,9 @@ mod tests {
             }
             assert!(c.coding_stats().datagram_repairs > sent);
             let at = t + Duration::from_millis(1100);
-            assert!(c.poll_transmit(at).is_none());
+            while let Some(p) = c.poll_transmit(at) {
+                assert!(wire::parse(&p).unwrap().items.is_empty());
+            }
             assert_eq!(c.coding_stats().abandoned_datagrams, 1);
             assert!(c.encoder.earliest().is_none());
         }
@@ -792,7 +816,7 @@ mod tests {
         assert!(clock.open(now + MAX_ACK, 1100, Service::Prompt));
         clock.budget.as_mut().unwrap().probing_rtt = true;
         assert!(!clock.open(now + MAX_ACK, 1100, Service::Prompt));
-        clock.progress(2, &Default::default(), now + MAX_ACK);
+        clock.progress(2, &Default::default());
         assert!(clock.open(now + MAX_ACK, 1100, Service::Ordinary));
         let mut f = Feedback::default();
         f.request(2, 3, 1500);

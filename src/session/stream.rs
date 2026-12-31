@@ -117,7 +117,7 @@ impl Session {
             let path = &self.routes.entries[id].path;
             let pacer = path.pacer.as_ref().ok_or("unconfigured path")?;
             let (confirmed, bytes) = pacer.flight();
-            conn.tunnel_flight(id, confirmed, bytes, path.unconfirmed_since(confirmed), now);
+            conn.tunnel_flight(id, confirmed, bytes, path.unconfirmed_since(confirmed));
             views.push(pacer.stream_view(id, path, policy, overhead));
         }
         let offers = conn.prepare_paths(&views, limit, now);

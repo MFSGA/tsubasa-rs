@@ -297,7 +297,8 @@ impl Encoder {
             self.close(lane, mtu, false, false);
         }
         if let Some(b) = self.blocks.values_mut().next() {
-            b.due = b.due.max(2 * b.cut);
+            let critical = b.brief.as_ref().map_or(b.size <= 512, |d| !d.crowded);
+            b.due = b.due.max(b.policy.probes(b.cut, critical));
         }
     }
     pub fn expire(&mut self, pn: u64, now: Instant, mtu: usize) {

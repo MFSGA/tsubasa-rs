@@ -435,6 +435,11 @@ impl Connection {
         let demand = self.demand();
         let view = self.picker.first(views, &self.clock, demand, now, true);
         self.clock.lane = view.id;
+        self.clock.slow = views
+            .iter()
+            .filter(|v| self.clock.ticks[v.id].bytes > 0)
+            .map(|v| v.budget)
+            .max_by_key(|v| v.srtt + 4 * v.variation);
         self.encoder.lane = view.id;
         self.install_budget(view.budget)?;
         self.set_policy(view.policy);
@@ -570,10 +575,10 @@ fn a_full_lane_does_not_charge_another_lanes_window() {
     c.charge(2, 1000, 0, now, schedule::Kind::Other);
     let mut ways = [0; crate::auth::PATHS];
     ways[1] = 3;
-    c.progress(1, &ways, now);
+    c.progress(1, &ways);
     assert_eq!(c.ticks[1].bytes, 0);
     assert_eq!(c.ticks[0].bytes, FIRST);
-    c.progress(3, &ways, now);
+    c.progress(3, &ways);
     assert!(!c.in_flight());
 }
 
@@ -583,18 +588,18 @@ fn reports_do_not_free_another_tunnels_window() {
     let mut conn = Connection::new(1, true);
     let b = example(0).budget;
     conn.set_send_budget(b).unwrap();
-    conn.tunnel_flight(0, 0, b.window, Some(now), now);
-    conn.tunnel_flight(1, 0, 500, Some(now), now);
-    conn.clock.progress(42, &[42; crate::auth::PATHS], now);
-    conn.tunnel_flight(1, 500, 0, None, now);
+    conn.tunnel_flight(0, 0, b.window, Some(now));
+    conn.tunnel_flight(1, 0, 500, Some(now));
+    conn.clock.progress(42, &[42; crate::auth::PATHS]);
+    conn.tunnel_flight(1, 500, 0, None);
     assert!(!conn.clock.open(now, 1100, schedule::Service::Ordinary));
     assert_eq!(conn.clock.ticks[0].since(), Some(now));
     assert_eq!(conn.clock.ticks[1].since(), None);
-    conn.tunnel_flight(0, b.window as u64, 0, None, now);
+    conn.tunnel_flight(0, b.window as u64, 0, None);
     assert!(conn.clock.open(now, 1100, schedule::Service::Ordinary));
     conn.set_send_budget(b).unwrap();
     conn.clock.charge(42, 900, 0, now, schedule::Kind::Other);
-    conn.clock.progress(43, &Default::default(), now);
+    conn.clock.progress(43, &Default::default());
     assert!(!conn.clock.in_flight());
 }
 
@@ -610,7 +615,7 @@ fn idle_backup_is_not_offered_primary_backlog() {
     let offers = conn.prepare_paths(&views, 1, now);
     assert_eq!(offers[0], Some(conn.backlog()));
     assert_eq!(offers[1], None);
-    conn.tunnel_flight(1, 0, 1400, Some(now), now);
+    conn.tunnel_flight(1, 0, 1400, Some(now));
     let offers = conn.prepare_paths(&views, 1, now);
     assert_eq!(offers[1], Some(0));
 }

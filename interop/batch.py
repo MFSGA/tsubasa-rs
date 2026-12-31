@@ -169,6 +169,17 @@ def summarize(root):
                         check(0 < int(item["rust_samples"]) <= 16 and float(item["rust_rate_Bps"]) > 0, item)
                 row.append(median(float(item["p50_ms"]) for item in subset))
                 row.append(median(float(item["max_ms"]) for item in subset))
+    if (root / "pause.csv").exists():
+        with (root / "pause.csv").open() as f:
+            data = list(csv.DictReader(f))
+        check(len(data) == 12, "incomplete pause trials")
+        for row in rows:
+            group = [r for r in data if [r["client"], r["server"]] == row[:2]]
+            check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
+            for r in group:
+                check(r["echo_bytes"] == "16384" and r["case"] == "pause"
+                      and int(r["lost_down"]) > 0 and float(r["max_ms"]) >= 120, r)
+            row.append(median(float(r["max_ms"]) for r in group))
     if (root / "discovery.csv").exists():
         with (root / "discovery.csv").open() as f:
             discovery = list(csv.DictReader(f))
@@ -220,6 +231,8 @@ def summarize(root):
             columns += " burst_p50_ms burst_max_ms burst_loss_p50_ms burst_loss_max_ms"
         if (root / "quick.csv").exists():
             columns += " quick_p50_ms quick_max_ms quick_loss_p50_ms quick_loss_max_ms"
+        if (root / "pause.csv").exists():
+            columns += " pause_max_ms"
         if (root / "discovery.csv").exists():
             columns += " band_s combined_s"
         if (root / "dense.csv").exists():

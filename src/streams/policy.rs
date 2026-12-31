@@ -114,6 +114,13 @@ impl Policy {
             && self.passed >= mtu * 15 / 16
             && (self.drops == 0 || mtu < self.drops)
     }
+    pub(super) fn probes(&self, cut: usize, critical: bool) -> usize {
+        let p = self.loss.estimate(true, critical);
+        let confidence = if critical { 0.999 } else { 0.97 };
+        (cut * 2..16)
+            .find(|&n| at_least(n, cut, 1. - p) >= confidence)
+            .unwrap_or(16)
+    }
     pub(super) fn budget(&self, job: &Demand) -> usize {
         self.grant(job, None, false)
     }
