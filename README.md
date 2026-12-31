@@ -156,7 +156,9 @@ review `.envrc` and run `direnv allow` once for automatic shell loading.
 The optional Go loopback test stays ignored by default. It requires a
 separately built Go 1.27.5 reference executable as described in
 [interop/README.md](interop/README.md). Run `nix develop .#interop` for the same Rust toolchain plus Go 1.27.5.
-Update Rust independently with `nix flake update rust-overlay`.
+Outside Nix, rustup uses the same release via `rust-toolchain.toml`.
+When updating Rust, run `nix flake update rust-overlay` and set the
+channel in that file to the version reported by `nix develop -c rustc -V`.
 
 ## Driving Streams from a socket loop
 
