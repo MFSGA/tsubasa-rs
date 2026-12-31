@@ -104,6 +104,8 @@ fn server(addr: SocketAddr, expected: usize, mode: Option<&str>) -> R<()> {
     let mut buf = [0; 4096];
     let mut flows = BTreeMap::new();
     let mut seen_stale = 0_u16;
+    let mut quiet = None;
+    let mut checkpoints = [600, 2200].into_iter().peekable();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(60) {
         let mut work = false;
@@ -178,6 +180,20 @@ fn server(addr: SocketAddr, expected: usize, mode: Option<&str>) -> R<()> {
                 continue;
             }
             work |= a.flush(&s, dest)? != 0;
+            if mode == Some("retain") && flows.values().any(|flow| flow.size == expected / 2) {
+                let elapsed = quiet.get_or_insert_with(Instant::now).elapsed();
+                if let Some(&ms) = checkpoints.peek()
+                    && elapsed >= Duration::from_millis(ms)
+                {
+                    let held = a.connection().retained_fec();
+                    println!(
+                        "held {ms} {} {} {} {}",
+                        held.bytes, held.stripes, held.sources, held.repairs
+                    );
+                    std::io::Write::flush(&mut std::io::stdout())?;
+                    checkpoints.next();
+                }
+            }
             if mode == Some("rest") {
                 for p in a.session().paths() {
                     if p.stale && seen_stale & (1 << p.id) == 0 {
@@ -410,7 +426,7 @@ fn client(addr: SocketAddr, mode: Option<&str>) -> R<()> {
 }
 // Sixteen request/reply bursts share the same stream. Continue servicing
 // reports and timers while the application pauses between requests.
-fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool, rest: bool) -> R<()> {
+fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool, rest: bool, retain: bool) -> R<()> {
     let size = STEP * 16;
     let (socket, mut link) = dial(addr)?;
     let mut sockets = vec![socket];
@@ -467,7 +483,9 @@ fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool, rest: bool) -> R<()
                                 .as_micros(),
                         );
                         next = now
-                            + if rest && times.len() == 8 {
+                            + if retain && times.len() == 8 {
+                                Duration::from_millis(2500)
+                            } else if rest && times.len() == 8 {
                                 Duration::from_secs(23)
                             } else {
                                 Duration::from_millis(6)
@@ -481,6 +499,9 @@ fn bursts<const STEP: usize>(addr: SocketAddr, paired: bool, rest: bool) -> R<()
                         print!(" {us}");
                     }
                     print!(" {} {:.3} {}", state.samples, state.rate, state.held);
+                    if retain {
+                        print!(" {}", connection.coding_stats().watermark_pings);
+                    }
                     if paired {
                         print!(" {}", connection.coding_stats().copies);
                     }
@@ -524,9 +545,10 @@ fn main() -> R<()> {
     let case = args.next();
     match mode.as_str() {
         "client" => match case.as_deref() {
-            Some("bursts") => bursts::<32768>(addr, false, false),
-            Some("quick") => bursts::<1024>(addr, true, false),
-            Some("rest") => bursts::<1024>(addr, true, true),
+            Some("bursts") => bursts::<32768>(addr, false, false, false),
+            Some("retain") => bursts::<{ 72 << 10 }>(addr, false, false, true),
+            Some("quick") => bursts::<1024>(addr, true, false, false),
+            Some("rest") => bursts::<1024>(addr, true, true, false),
             mode => client(addr, mode),
         },
         "server" => server(
@@ -534,6 +556,7 @@ fn main() -> R<()> {
             match case.as_deref() {
                 Some("quick" | "rest") => 16 * 1024,
                 Some("rpc") => 0,
+                Some("retain") => 16 * (72 << 10),
                 _ => SIZE,
             },
             case.as_deref(),

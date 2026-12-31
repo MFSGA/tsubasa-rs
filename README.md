@@ -178,6 +178,15 @@ arrival cancels ordinary repeats. A repeated TALLY can include the last
 set of path delivery counters even when no new packets arrived. Use
 `CodingStats::repeated_reports` to count reports with no fresh arrivals.
 
+Every numbered packet, including a timeout PING, identifies the earliest
+stripe that may still need repairs. Once all stripes settle, an initiator
+waits 1–2 seconds and sends a final PING if its last member is at least
+32 packet numbers past the last confirmed watermark. This also runs
+with periodic keepalives disabled. Check `CodingStats::watermark_pings`
+and `Connection::retained_fec()` for the effect on the receiver. The
+latter walks the live stripes and sums stored source and repair bytes.
+It excludes allocation overhead and application queues.
+
 A pacing delay keeps the current FEC group open. A full congestion
 window starts a separate timer for the affected path, normally 2 ms.
 If the application runs out of work, the sender protects all unconfirmed

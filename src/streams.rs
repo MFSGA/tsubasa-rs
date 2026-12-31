@@ -13,6 +13,8 @@ pub(crate) mod policy;
 mod schedule;
 pub use schedule::SendBudget;
 mod stripe;
+mod watermark;
+pub use watermark::Retained;
 mod wire;
 use crate::session::R;
 use std::{
@@ -100,6 +102,8 @@ pub struct CodingStats {
     pub repeated_reports: u64,
     /// Numbered PINGs sent during a lull with an open stream.
     pub idle_pings: u64,
+    /// PINGs used to release a peer's final FEC group after an upload.
+    pub watermark_pings: u64,
     pub sources: u64,
     pub groups: u64,
     pub largest_group: usize,
@@ -195,6 +199,7 @@ pub struct Connection {
     arrivals: arrival::Arrivals,
     clock: schedule::Clock,
     lull: lull::Lull,
+    marks: watermark::Marks,
     picker: lane::Picker,
     active_bdp: usize,
     requested_every: u64,
@@ -240,6 +245,7 @@ impl Connection {
             arrivals: Default::default(),
             clock: Default::default(),
             lull: lull::Lull::new(initiator),
+            marks: watermark::Marks::new(initiator),
             active_bdp: 0,
             picker: Default::default(),
             requested_every: 0,
@@ -691,6 +697,7 @@ impl Connection {
             self.lull.heard = Some(now);
             if packet.gone {
                 self.closed = true;
+                self.release_coding();
                 self.events.push_back(Event::Closed);
                 return Ok(());
             }
@@ -700,6 +707,8 @@ impl Connection {
                     return Err("ack beyond sent packets".into());
                 }
                 if self.encoder.reported(tally, &mut self.sent, self.mtu) {
+                    self.marks.heard(high);
+                    self.marks.settled(now, self.encoder.active());
                     self.clock
                         .progress(tally.settled.max(tally.next), &self.encoder.ways);
                     // An untracked repair or datagram can leave a hole.
@@ -977,6 +986,18 @@ impl Connection {
         if !self.encoder.owed() && self.pending.is_empty() {
             self.encoder.certainty();
         }
+        // All numbered packets, including PINGs under a full congestion
+        // window, protect the same oldest repairable prefix.
+        let first = self
+            .sent
+            .keys()
+            .next()
+            .copied()
+            .into_iter()
+            .chain(self.encoder.earliest())
+            .min()
+            .unwrap_or(self.pn + 1);
+        let sources = self.encoder.stats.sources;
         let mut data = if report.as_ref().is_some_and(|(_, _, due)| *due)
             && (reserve > self.mtu / 2
                 || self.encoder.owed()
@@ -986,11 +1007,16 @@ impl Connection {
         {
             None
         } else {
-            self.poll_numbered(now, reserve + room + link, helper)
+            self.poll_numbered(now, reserve + room + link, helper, first)
         };
         if self.pending.is_empty() && !self.encoder.owed() {
             self.encoder.stop(now, false, self.mtu);
         }
+        if self.pn != before {
+            self.marks
+                .sent(self.pn, first, self.encoder.stats.sources != sources);
+        }
+        self.marks.settled(now, self.encoder.active());
         if let Some((mut ack, expanded, due)) = report {
             if let Some(ref packet) = data {
                 if ack.len() + packet.len() + room <= self.mtu {
@@ -1040,12 +1066,13 @@ impl Connection {
         now: Instant,
         reserve: usize,
         helper: Option<u16>,
+        first: u64,
     ) -> Option<Vec<u8>> {
         self.encoder.burst_repair = false;
+        self.marks.tick(now);
         self.check_lull(now);
         if std::mem::take(&mut self.moved) | std::mem::take(&mut self.announce) {
             self.pn += 1;
-            let first = self.encoder.earliest().unwrap_or(self.pn);
             self.announced = first;
             let mut ping = Vec::new();
             numbers(&mut ping, &[self.pn, self.pn - first, 6]);
@@ -1063,7 +1090,7 @@ impl Connection {
         if probe && !self.encoder.owed() && (self.pending.is_empty() || self.clock.forced == 2) {
             self.pn += 1;
             let mut p = vec![];
-            numbers(&mut p, &[self.pn, 0, 6]);
+            numbers(&mut p, &[self.pn, self.pn - first, 6]);
             return Some(p);
         }
         if self.clock.budget.is_none() {
@@ -1097,7 +1124,7 @@ impl Connection {
             self.clock.wake = None;
             return None;
         }
-        if !self.encoder.owed() && self.pending.is_empty() && !self.lull.due {
+        if !self.encoder.owed() && self.pending.is_empty() && !self.lull.due && !self.marks.ping {
             self.clock.wake = None;
             return None;
         }
@@ -1116,19 +1143,15 @@ impl Connection {
             return None;
         }
         let pn = self.pn + 1;
-        let oldest = self
-            .sent
-            .keys()
-            .next()
-            .copied()
-            .into_iter()
-            .chain(self.encoder.earliest())
-            .min()
-            .unwrap_or(pn);
         let mut p = Vec::with_capacity(self.mtu);
-        numbers(&mut p, &[pn, pn - oldest]);
-        if self.lull.due && self.pending.is_empty() && !self.encoder.owed() && helper.is_none() {
-            self.encoder.stats.idle_pings += 1;
+        numbers(&mut p, &[pn, pn - first]);
+        if (self.marks.ping || self.lull.due)
+            && self.pending.is_empty()
+            && !self.encoder.owed()
+            && helper.is_none()
+        {
+            self.encoder.stats.watermark_pings += u64::from(self.marks.ping);
+            self.encoder.stats.idle_pings += u64::from(self.lull.due);
             p.push(6);
             self.pn = pn;
             return Some(p);
@@ -1212,11 +1235,10 @@ impl Connection {
     /// Return the final GONE report to send on this token.
     pub fn close(&mut self) -> Vec<u8> {
         self.closed = true;
-        self.sent.clear();
+        self.release_coding();
         self.pending.clear();
         self.scheduled.clear();
         self.datagram_order.clear();
-        self.stripes.clear();
         self.streams.clear();
         self.events.clear();
         vec![0, 1, 15]
@@ -1236,6 +1258,7 @@ impl Connection {
         [
             retry,
             self.ping_at(),
+            self.marks.due,
             self.encoder.quiet(),
             self.clock.wake,
             self.feedback.due,

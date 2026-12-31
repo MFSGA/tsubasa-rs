@@ -452,6 +452,19 @@ finding stalls and regressions. They do not characterize a physical link.
   182.543, 176.258 and 173.970 ms. Blocking only 58–599 byte uploads
   for 100 ms still caused median maximum read gaps of 115.541 and
   131.188 ms on the two Rust server combinations.
+- [Idle upload watermark](mark/summary.csv) matched 4,096 timer decisions.
+  [Sixteen initial trials](mark/credit-boundary.csv) hit the credit
+  boundary at 1 MiB, obscuring the final stripe. With 72 KiB per write,
+  the [control](mark/control.csv) disables only the Rust initiator's
+  watermark tracker. Its Rust→Rust median stayed at 74,314 retained bytes
+  after 2.2 seconds in the clean case. With tracking enabled,
+  [24 transfers](mark/retain.csv) verified 27 MiB with 72 induced losses.
+  In the clean case both clients released 53 sources and 74,314 bytes
+  on the Rust server. Median first upload during the gap was at
+  1,440.279, 1,226.029, 1,473.545 and 1,478.049 ms. Median request nine
+  took 9.774, 9.549, 9.805 and 9.374 ms. Rust sent one watermark PING
+  per clean run. Other traffic had already cleared the large stripe
+  by the early sample in the loss case.
 
 ## Migration fixture
 
@@ -537,6 +550,22 @@ for 160 ms. The proxy classifies by size and direction only. Each
 `resumeN_ms` measures from the first discard on port N to its first
 forwarded reply of 600 bytes or more. Intervals include propagation
 delay after the first large upload and may overlap old-session traffic.
+
+## Idle stripe retention
+
+Run `python3 -B interop/retain.py out.csv 3`. Each trial sends sixteen
+72 KiB requests on one stream and verifies the inverted replies and EOF.
+The proxy delays both directions by 4 ms. It checks a stable session and
+endpoint from the first large packet, allowing independent Go preflight
+traffic. Loss discards packets 37, 109 and 403 of at least 800 bytes
+each way. After eight replies the client pauses for 2.5 seconds.
+`next_request_ms` times request nine. The longest gap between large
+replies identifies the quiet interval. `during_up` and `during_down`
+count session packets from 550 ms into the gap until 250 ms before
+its end. `first_up_ms` is relative to the last large reply before the gap.
+These wire observations include other control traffic. Only the Rust
+client reports a decoded PING count. Only the Rust server samples
+retained symbols, at 600 and 2,200 ms from the half-transfer point.
 
 ## A long pause with one path disconnected
 

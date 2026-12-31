@@ -43,7 +43,7 @@ func duplex(c net.Conn, expected int) {
 }
 
 func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net.UDPAddr, cfg relay.Config, mode string) {
-	bursts := mode == "rest" || mode == "quick" || mode == "bursts"
+	bursts := mode == "rest" || mode == "quick" || mode == "bursts" || mode == "retain"
 	concurrent := mode == "rpc"
 	if server {
 		local, e := net.Listen("tcp4", "127.0.0.1:0")
@@ -56,6 +56,9 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 					return
 				}
 				expected := perFlow
+				if mode == "retain" {
+					expected = 16 * (72 << 10)
+				}
 				if concurrent {
 					expected = 0
 				}
@@ -100,6 +103,9 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 		defer st.Close()
 		check(st.SetDeadline(time.Now().Add(40 * time.Second)))
 		length := 32768
+		if mode == "retain" {
+			length = 72 << 10
+		}
 		if cfg.Paths == 2 {
 			length = 1024
 		}
@@ -127,7 +133,9 @@ func runMigration(ctx context.Context, server bool, sock *net.UDPConn, addr *net
 					panic("wrong reply")
 				}
 			}
-			if mode == "rest" && off+length == size/2 {
+			if mode == "retain" && off+length == size/2 {
+				time.Sleep(2500 * time.Millisecond)
+			} else if mode == "rest" && off+length == size/2 {
 				time.Sleep(23 * time.Second)
 			} else if off+length != size {
 				time.Sleep(6 * time.Millisecond)
