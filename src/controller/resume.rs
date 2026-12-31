@@ -134,6 +134,27 @@ impl Controller {
             self.evaluate();
         }
     }
+    pub fn interrupt_resume(&mut self) {
+        if self.holding() {
+            self.retreat(self.bandwidth() * 0.5);
+        }
+    }
+    fn restart(&mut self) {
+        self.mode = Mode::Startup;
+        self.flat = 0;
+        self.growth = 0.;
+        self.inflated = 0;
+    }
+    fn retreat(&mut self, rate: f64) {
+        self.restart();
+        self.rates.clear();
+        if rate > 0. {
+            self.record_rate(rate);
+        }
+        self.filled = false;
+        self.resume.filled_at = None;
+        self.resume.status = ResumeStatus::Retreated;
+    }
     fn evaluate(&mut self) {
         let r = &self.resume;
         if r.status != ResumeStatus::Validating
@@ -145,20 +166,11 @@ impl Controller {
         let normal = r.hint.loss.max(r.hint.observed);
         let overloaded = r.worst > self.min_rtt + self.min_rtt / 2 + Duration::from_millis(10)
             || r.lost / (r.delivered + r.lost) > normal + 0.05f64.max(normal * 0.5);
-        self.mode = Mode::Startup;
-        self.flat = 0;
-        self.growth = 0.;
-        self.inflated = 0;
         if overloaded {
-            let rate = r.delivered * 0.5 / r.interval.max(self.min_rtt).as_secs_f64();
-            self.rates.clear();
-            if rate > 0. {
-                self.record_rate(rate);
-            }
-            self.filled = false;
-            self.resume.status = ResumeStatus::Retreated;
+            self.retreat(r.delivered * 0.5 / r.interval.max(self.min_rtt).as_secs_f64());
         } else {
             self.resume.filled_at = (!r.hint.lower_bound).then_some(r.hint.rate * 0.9);
+            self.restart();
             self.resume.status = ResumeStatus::Validated;
         }
     }
@@ -230,6 +242,36 @@ mod tests {
             }
         }
         assert_eq!(case, 140);
+    }
+
+    #[test]
+    fn a_silent_path_cannot_validate_a_handover() {
+        for waiting in [false, true] {
+            let at = Instant::now();
+            let mut c = Controller {
+                min_rtt: Duration::from_millis(37),
+                ..Default::default()
+            };
+            c.remember(Estimate {
+                rate: 12e6,
+                rtt: c.min_rtt,
+                ..Default::default()
+            });
+            c.offer(at, 128000);
+            assert!(c.trial_packet(80000));
+            if waiting {
+                c.offer(at + c.min_rtt, 128000);
+                assert_eq!(c.resume_status(), ResumeStatus::Validating);
+            }
+            let trial = c.bandwidth();
+            c.interrupt_resume();
+            c.settle(80000, 0.);
+            assert_eq!(c.resume_status(), ResumeStatus::Retreated);
+            assert_eq!(c.bandwidth(), trial * 0.5);
+            c.interrupt_resume();
+            assert_eq!(c.bandwidth(), trial * 0.5);
+            assert!(!c.holding());
+        }
     }
 
     #[test]

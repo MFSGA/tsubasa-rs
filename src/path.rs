@@ -149,7 +149,17 @@ impl Path {
         let share = missing as f64 / counted as f64;
         (signal, share)
     }
-    pub fn report(&mut self, v: &[u8], now: Instant, epoch: Instant) -> Signal {
+    #[cfg(test)]
+    fn report(&mut self, v: &[u8], now: Instant, epoch: Instant) -> Signal {
+        self.report_after(v, now, epoch, false)
+    }
+    pub fn report_after(
+        &mut self,
+        v: &[u8],
+        now: Instant,
+        epoch: Instant,
+        returned: bool,
+    ) -> Signal {
         self.forward_delay = Duration::ZERO;
         if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
             return Signal::default();
@@ -162,9 +172,18 @@ impl Path {
             // Repeating the high counter cannot yield a second RTT sample.
             // More received bytes may nevertheless fill an earlier hole.
             if field(9) > last.packets && field(17) >= last.bytes {
-                let late = field(9) - last.packets;
-                self.late = self.late.saturating_add(late);
-                self.rates.late(late);
+                if returned {
+                    // A late arrival can be the first sign of recovery.
+                    // It starts a new count without releasing any flight.
+                    self.rates.update(now, 0, 0, 0);
+                    if let Some(pacer) = &mut self.pacer {
+                        pacer.resume_late(field(9), field(17));
+                    }
+                } else {
+                    let late = field(9) - last.packets;
+                    self.late = self.late.saturating_add(late);
+                    self.rates.late(late);
+                }
                 last.packets = field(9);
                 last.bytes = field(17);
                 self.last_answer = Some(now);
@@ -222,9 +241,18 @@ impl Path {
             told: epoch,
         });
         if counter > last.counter && mark.packets >= last.packets && mark.bytes >= last.bytes {
-            let (s, fraction) = self.interval(last, mark, index, now);
-            signal = s;
-            share = Some(fraction);
+            if returned && self.previous.is_some() {
+                // The first fresh counter after silence releases the old
+                // flight. It starts the next loss and length interval.
+                self.rates.update(now, 0, 0, 0);
+                if let Some(pacer) = &mut self.pacer {
+                    pacer.resume_reports(tag);
+                }
+            } else {
+                let (s, fraction) = self.interval(last, mark, index, now);
+                signal = s;
+                share = Some(fraction);
+            }
             self.previous = Some(mark);
         } else if self.previous.is_none() {
             self.previous = Some(mark);

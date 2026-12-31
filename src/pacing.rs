@@ -314,6 +314,22 @@ impl Pacer {
     pub fn start_at(&mut self, epoch: Instant) {
         self.epoch.get_or_insert(epoch);
     }
+    pub fn resume_late(&mut self, packets: u64, bytes: u64) {
+        self.model.interrupt_resume();
+        self.baseline.packets = packets;
+        self.baseline.bytes = bytes;
+    }
+    // A silent interval has no usable breakdown by rate or path
+    // condition. Preserve later unconfirmed bytes, including any suffix
+    // of a phase that extends past the returning report.
+    pub fn resume_reports(&mut self, tag: Tag) {
+        self.model.interrupt_resume();
+        self.baseline.sum = tag.sum;
+        self.baseline.trial_bytes = tag.trial_bytes;
+        while self.phases.front().is_some_and(|(end, _)| *end <= tag.sum) {
+            self.phases.pop_front();
+        }
+    }
     // The report gives a count for the entire interval, not individual
     // outcomes. Split its loss share over the phases in which the bytes left.
     fn settle(&mut self, ack: Report, interval_loss: Option<f64>) {

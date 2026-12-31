@@ -11,6 +11,12 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   the [recorded loopback conditions](interop/README.md).
 - The [incremental report](interop/results/wire.md) records delivery,
   path outages, link sizing and Streams with Go→Go as a control.
+- The [Streams and transport comparisons](interop/results/align/README.md)
+  include sustained flow handovers, independently paced paths, selective
+  repairs, changing packet limits and shared or independent bottlenecks.
+  The [full matrix](interop/results/align/rejoin/summary.csv) and the
+  [final recheck](interop/results/align/rejoin/core.csv) list results
+  by client and server implementation.
 
 ## Remaining compatibility and release work
 
@@ -28,14 +34,21 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   Congestion control with `-cc` implements delivery estimation and pacing.
   StreamPeer also tests a retained bandwidth estimate on a new connection.
   The recovery state machine has a synthetic comparison against the Go code.
-  Some loss heuristics and path selection still differ. The receiver's
-  size survey uses control probes, confirmation based on observed losses,
+  The delivery and path selection comparisons cover deterministic
+  histories. Under load, the two implementations still differ in
+  [path shares](interop/results/align/rounds/flip.csv) and
+  [outage recovery times](interop/results/align/rejoin/swap.csv).
+  The receiver's size survey uses control probes to confirm losses,
   distinct band and MTU searches and retries after silence. It matched 60
   synthetic reference surveys. Packet sizing matched 45,090 plans. The
   sender matched 6,144 length classifications and 1,280 bitmap updates
   against Go. A missing band can remain undetected if report intervals
   do not distinguish it from ordinary losses. Automatic triggering depends
-  on the traffic and report schedule. The Rust sender also has a timeout
+  on the traffic and report schedule. Rust has an extra survey
+  trigger for repeated, unambiguous gaps in the middle of the length
+  distribution. See the [repeat trials](interop/results/align/hint/repeat.csv)
+  and the [earlier timeout](interop/results/align/line/dense.csv).
+  The Rust sender also has a timeout
   for a path on which long requests receive no reply.
 - Hybrid Streams support byte delivery, half-close, reset, credit updates,
   stripe repairs, gap feedback and retry timers. UDP flows support in-band
@@ -48,8 +61,9 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   for up to eight previous sessions. A smaller replacement can carry
   queued data and half-size repairs. It still needs room for a repair of
   each outstanding stripe. If a live path shrinks below that size, large
-  losses may remain unrecoverable. Multipath Streams have independent repair groups,
-  pacing and reorder feedback. Short-write pacing matched 768
+  losses may remain unrecoverable. Multipath Streams have
+  independent repair groups, pacing and reorder feedback.
+  Short-write pacing matched 768
   reference decisions. Long-running tests on physically distinct networks
   are still outstanding.
   The embedding application must implement target policy and connections.

@@ -109,3 +109,34 @@ fn changing_class_before_feedback_and_restarting_after_feedback() {
     assert!(next.clocked);
     assert_eq!(next.receive_origin, 8_000_000);
 }
+
+#[test]
+fn return_releases_only_the_reported_prefix_of_a_send_phase() {
+    let start = Instant::now();
+    let trip = Duration::from_millis(10);
+    let mut p = Pacer::default();
+    p.start_at(start);
+    let mut t = Vec::new();
+    for n in 1..=6 {
+        t.push(p.tag(1200, Duration::ZERO, start + Duration::from_millis(n)));
+    }
+    assert_eq!(p.phases.len(), 1);
+    for n in [4usize, 6] {
+        let mut v = [0; 37];
+        let count = n as u64 - 3;
+        for (i, x) in [n as u64, count, count * 1200, n as u64 * 1000 + 5000]
+            .into_iter()
+            .enumerate()
+        {
+            v[1 + i * 8..9 + i * 8].copy_from_slice(&x.to_be_bytes());
+        }
+        let tag = t[n - 1];
+        if n == 4 {
+            p.resume_reports(tag);
+        }
+        let sent = start + Duration::from_millis(n as u64);
+        p.report(tag, &v, sent, sent + trip, trip, None);
+        assert_eq!(p.flight(), (1200 * n as u64, 1200 * (6 - n)));
+        assert_eq!(p.phases.len(), usize::from(n < 6));
+    }
+}

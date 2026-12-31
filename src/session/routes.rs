@@ -3,6 +3,8 @@ mod alarm;
 mod idle;
 mod keep;
 mod limits;
+#[cfg(test)]
+mod rejoin;
 pub use keep::KeepOpen;
 mod select;
 mod watch;
@@ -30,18 +32,10 @@ pub(super) struct Route {
 impl Route {
     fn report(&mut self, value: &[u8], now: Instant, epoch: Instant) -> crate::path::Signal {
         let last = self.path.last_answer;
-        let prior = self
-            .silent(now)
-            .then(|| (self.path.rates.clone(), self.path.stream_loss));
+        let returned = self.silent(now);
         self.path.ceiling = self.reach.measured().map(usize::from);
-        let signal = self.path.report(value, now, epoch);
+        let signal = self.path.report_after(value, now, epoch, returned);
         if self.path.last_answer != last {
-            // Start a fresh interval on recovery. The missing counters span
-            // an outage, not the loss rate of the path now answering again.
-            if let Some((prior_loss, prior_stream)) = prior {
-                self.path.rates = prior_loss;
-                self.path.stream_loss = prior_stream;
-            }
             self.alarm = alarm::Feedback::default();
             self.watch.answered();
         }

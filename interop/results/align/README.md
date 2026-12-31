@@ -33,6 +33,11 @@ p95 columns are medians of per-run values in ms. The proxy, echo services
 and scheduling contribute to short-run variation. Measurements are useful for
 finding stalls and regressions. They do not characterize a physical link.
 
+The size trigger, send classification and initial repair budget batches
+use the common four-pair UDP, Streams, datagram and migration checks,
+followed by their own focused tests. The returning-path batch reruns
+the full suite. Each summary lists only the workloads actually run.
+
 ## Batches
 
 - [Baseline](baseline/summary.csv) measured before the following changes.
@@ -586,6 +591,27 @@ finding stalls and regressions. They do not characterize a physical link.
   all 288 MiB survived 180 session changes and 8,638 opening drops.
   No Rust server reported a stream queue drop. Median goodput for
   shrinking paths was 68.684 / 114.120 / 75.342 / 123.801 Mbit/s.
+- [Returning paths](rejoin/summary.csv) now exclude the outage from
+  the loss interval. Before this change, 2,039 cumulative packet counts
+  and 306 loss weights differed in the first 2,048 samples.
+  `./interop/compare-rejoin.sh` matched all 4,096 samples, including
+  154 returns where the highest counter stayed fixed and the received
+  count rose. These late replies interrupt a pending rate trial without
+  taking another RTT sample. The [recovery check](rejoin/recovery.csv)
+  matched 1,315,310 coded bytes over ten patterns.
+  The full matrix ran before the late-reply adjustment. The
+  [four-pair recheck](rejoin/core.csv) and the
+  [alternating outages](rejoin/swap.csv) used the final build.
+  In the three [survey](rejoin/discovery.csv) and [dense](rejoin/dense.csv)
+  scenarios, all 612 fresh messages came back after calibration.
+  All 16 alternating-outage trials delivered 8 MiB each through 10,971
+  induced drops in total. Each retained a single session on two ports.
+  Median longest gaps between application reads were 116.495 / 253.752 /
+  207.302 / 462.702 ms in pair order. The [previous build](rejoin/before.csv)
+  recorded 114.604 / 461.421 / 332.694 / 610.646 ms with the same
+  four trials per pair and extra timing logs in the fixture. The spread
+  between runs limits conclusions about changes in performance.
+  Reproduce with `python3 -B interop/lanes.py out.csv 4 swap`.
 
 ## Migration fixture
 

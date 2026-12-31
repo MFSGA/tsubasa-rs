@@ -316,6 +316,14 @@ successor, it schedules replacement symbols for outstanding work on
 the failed paths. Normal handovers allow the old packets time to arrive.
 Within a session the scheduler handles departed paths automatically.
 
+When a previously measured path returns from an outage, the first
+fresh report starts a new interval. Delivery counters release the
+acknowledged flight and leave later sends outstanding. The controller
+ages its loss samples across the gap and skips the missing interval
+when classifying lengths or pricing repairs. If the outage interrupted
+a rate trial on a replacement session, the sender retreats to half
+of its current bandwidth estimate.
+
 A replacement takes the largest delivery estimate from the previous
 session. It waits for a new RTT and more than 32 packets of queued data
 before trying half the remembered bandwidth. This is 46,464 bytes at
