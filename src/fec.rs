@@ -107,7 +107,25 @@ pub(crate) fn combine(sources: &[Vec<u8>], cs: &[u8]) -> Result<Vec<u8>, FecErro
 /// Recover all sources from independent equations. Extra rows are checked for
 /// consistency. Bounded to a single generation; caller controls authentication.
 pub fn recover(k: usize, equations: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<Vec<u8>>, FecError> {
-    if !(1..=MAX_SOURCES).contains(&k) || equations.len() < k || equations.len() > 2 * MAX_SOURCES {
+    solve(k, equations, MAX_SOURCES)
+}
+
+/// The stream layer codes up to 256 packets as two halves apiece.
+pub(crate) fn recover_stripe(
+    k: usize,
+    equations: &[(Vec<u8>, Vec<u8>)],
+) -> Result<Vec<Vec<u8>>, FecError> {
+    if equations.first().is_some_and(|(_, body)| body.len() > 2048) {
+        return Err(FecError::SymbolLength);
+    }
+    solve(k, equations, 512)
+}
+fn solve(
+    k: usize,
+    equations: &[(Vec<u8>, Vec<u8>)],
+    limit: usize,
+) -> Result<Vec<Vec<u8>>, FecError> {
+    if !(1..=limit).contains(&k) || equations.len() < k || equations.len() > 2 * limit {
         return Err(FecError::Bounds);
     }
     let w = equations[0].1.len();

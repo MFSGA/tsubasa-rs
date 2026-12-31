@@ -6,7 +6,7 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Path {
-    sent: VecDeque<(u64, Instant, crate::pacing::Tag)>,
+    sent: VecDeque<(u64, Instant, crate::pacing::Tag, usize)>,
     asked: Option<Instant>,
     long: VecDeque<u64>,
     pub srtt: Duration,
@@ -15,6 +15,8 @@ pub(crate) struct Path {
     pub minimum: Duration,
     pub loss: f64,
     pub samples: f64,
+    pub stream_loss: crate::streams::policy::Loss,
+    pub passed: usize,
     previous: Option<(u64, u64)>,
     pub last_answer: Option<Instant>,
 }
@@ -57,7 +59,7 @@ impl Path {
             .as_mut()
             .map(|p| p.tag(wire.len(), self.srtt, now))
             .unwrap_or_default();
-        self.sent.push_back((counter, now, tag));
+        self.sent.push_back((counter, now, tag, wire.len()));
     }
     pub fn report(&mut self, v: &[u8], now: Instant) {
         if !matches!(v.len(), 37 | 53) || v[0] != v[1] & 127 {
@@ -71,7 +73,8 @@ impl Path {
         let Some(index) = self.sent.iter().position(|(id, ..)| *id == counter) else {
             return;
         };
-        let (_, at, tag) = self.sent.remove(index).unwrap();
+        let (_, at, tag, size) = self.sent.remove(index).unwrap();
+        self.passed = self.passed.max(size);
         self.last_answer = Some(now);
         let packets = u64::from_be_bytes(v[9..17].try_into().unwrap());
         if let Some((prior, got)) = self.previous
@@ -80,6 +83,7 @@ impl Path {
         {
             let span = counter - prior;
             let missing = span.saturating_sub(packets - got);
+            self.stream_loss.sample(span as usize, missing as usize);
             self.samples = (self.samples + span as f64).min(512.);
             let weight = 1. - (-((span as f64) / 128.)).exp();
             self.loss += (missing as f64 / span as f64 - self.loss) * weight;
@@ -112,11 +116,11 @@ fn held_time_and_duplicate_reports() {
     let at = Instant::now();
     let mut v = [0; 37];
     v[33..].copy_from_slice(&2000u32.to_be_bytes());
-    p.sent.push_back((0, at, Default::default()));
+    p.sent.push_back((0, at, Default::default(), 1200));
     p.report(&v, at + Duration::from_millis(22));
     p.report(&v, at + Duration::from_secs(1));
     assert_eq!(p.srtt, Duration::from_millis(20));
-    p.sent.push_back((1, at, Default::default()));
+    p.sent.push_back((1, at, Default::default(), 1200));
     v[8] = 1;
     p.report(&v, at + Duration::from_millis(38));
     assert_eq!(p.srtt, Duration::from_millis(22));

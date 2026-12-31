@@ -59,8 +59,22 @@ pub(super) struct Repair<'a> {
     pub seed: u32,
     pub data: &'a [u8],
 }
+#[derive(Default)]
+pub(super) struct Tally {
+    pub high: u64,
+    pub settled: u64,
+    pub next: u64,
+    pub more: bool,
+    pub stripes: BTreeMap<u64, Held>,
+}
+
+pub(super) enum Held {
+    Whole,
+    Partial { packets: usize, repairs: usize },
+}
+
 pub(super) struct Packet<'a> {
-    pub ack: Option<(u64, u64)>,
+    pub ack: Option<Tally>,
     pub gone: bool,
     pub pn: u64,
     pub watermark: u64,
@@ -83,19 +97,44 @@ pub(super) fn parse(p: &[u8]) -> R<Packet<'_>> {
             match a.byte()? {
                 13 => {
                     let top = a.number()? + 1;
-                    if a.number()? > top {
-                        return Err("bad settled value".into());
+                    let settled = top.checked_sub(a.number()?).ok_or("bad settled value")?;
+                    let next = top.checked_sub(a.number()?).ok_or("invalid tally")?;
+                    let n = a.number()?;
+                    if n >> 1 > 400 {
+                        return Err("too many reported stripes".into());
                     }
-                    ack = Some((
-                        top - 1,
-                        top.checked_sub(a.number()?).ok_or("invalid tally")?,
-                    ));
-                    for _ in 0..a.number()? >> 1 {
-                        a.number()?;
-                        if a.number()? != 0 {
-                            a.number()?;
+                    let mut stripes = BTreeMap::new();
+                    let mut first = top - 1;
+                    for i in 0..n >> 1 {
+                        let gap = a.number()?;
+                        first = if i == 0 {
+                            first.checked_sub(gap)
+                        } else {
+                            first.checked_add(gap).filter(|&v| gap > 0 && v < top)
                         }
+                        .ok_or("invalid reported stripe")?;
+                        let count = a.number()?;
+                        let held = if count == 0 {
+                            Held::Whole
+                        } else {
+                            let repairs = a.number()?;
+                            if count > 257 || repairs > 1024 {
+                                return Err("invalid reported stripe counts".into());
+                            }
+                            Held::Partial {
+                                packets: count as usize - 1,
+                                repairs: repairs as usize,
+                            }
+                        };
+                        stripes.insert(first, held);
                     }
+                    ack = Some(Tally {
+                        high: top - 1,
+                        settled,
+                        next,
+                        stripes,
+                        more: n & 1 != 0,
+                    });
                 }
                 15 => gone = true,
                 18 => {

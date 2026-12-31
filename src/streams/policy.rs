@@ -1,0 +1,225 @@
+//! Sizing a stripe uses packet counts from the path. A missing source
+//! costs one whole symbol or two half symbols, a missing repair always one.
+use crate::chance::{at_least, binomial, unusual};
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Loss {
+    pub share: f64,
+    seen: usize,
+    mask: u64,
+    filled: usize,
+    reset: usize,
+    runs: usize,
+    run: usize,
+    dropped: f64,
+    mean: f64,
+    variance: f64,
+}
+
+impl Loss {
+    pub fn remember(&mut self, p: f64) {
+        if p > 0. && self.seen == 0 {
+            self.seen = 64;
+            self.share = p;
+        }
+    }
+
+    pub fn sample(&mut self, total: usize, missing: usize) {
+        if total == 0 || missing > total {
+            return;
+        }
+        // The path has a bounded history. Never expand an untrusted counter
+        // jump to an unbounded loop.
+        if total > 4096 {
+            return;
+        }
+        for i in 0..total {
+            let lost = (i + 1) * missing / total > i * missing / total;
+            self.seen = (self.seen + 1).min(512);
+            self.share += (f64::from(lost) - self.share) / self.seen as f64;
+            self.mask = self.mask << 1 | u64::from(lost);
+            self.filled = (self.filled + 1).min(64);
+            if self.filled == 64 {
+                let k = self.mask.count_ones() as usize;
+                let p = self.share.clamp(1. / 512., 511. / 512.);
+                if self.reset > 0 {
+                    self.reset -= 1;
+                    if self.reset == 0 {
+                        self.share = k as f64 / 64.;
+                        self.seen = 64;
+                    }
+                } else if self.seen > 64 && unusual(64, k, p) {
+                    self.reset = 64;
+                    self.seen = 64;
+                    self.share = k as f64 / 64.;
+                }
+            }
+        }
+        let mut left = total;
+        while left != 0 {
+            let count = (64 - self.run).min(left);
+            self.dropped += missing as f64 * count as f64 / total as f64;
+            left -= count;
+            self.run += count;
+            if self.run == 64 {
+                self.runs = (self.runs + 1).min(64);
+                let step = 1. / self.runs as f64;
+                let diff = self.dropped / 64. - self.mean;
+                self.mean += step * diff;
+                self.variance = (1. - step) * (self.variance + step * diff * diff);
+                self.dropped = 0.;
+                self.run = 0;
+            }
+        }
+    }
+
+    pub fn estimate(&self, margin: bool, critical: bool) -> f64 {
+        let mut p = self.share;
+        if margin && self.seen > 0 {
+            p += (p * (1. - p) / self.seen as f64).max(0.).sqrt();
+        }
+        if critical && self.runs >= 4 {
+            let noise = self.mean * (1. - self.mean) / 64.;
+            p += 2. * (self.variance - noise).max(0.).sqrt();
+        }
+        p.clamp(0., 0.8)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Policy {
+    pub loss: Loss,
+    pub bdp: usize,
+    pub mss: usize,
+    pub passed: usize,
+    pub compact: bool,
+    pub limited: bool,
+    pub drops: usize,
+    pub background: Option<f64>,
+}
+
+impl Policy {
+    pub fn group(&self) -> usize {
+        (self.bdp / self.mss.max(1)).clamp(64, 256)
+    }
+    pub fn whole(&self, longest: usize, mtu: usize) -> bool {
+        self.compact
+            && self.loss.share > 0.005
+            && self.passed >= mtu * 15 / 16
+            && (self.drops == 0 || mtu < self.drops)
+            && longest > mtu / 2
+            && longest + 42 <= mtu
+    }
+    pub(super) fn budget(&self, job: &Demand) -> usize {
+        let conf = if job.critical {
+            0.999
+        } else if self.limited || job.tail || job.need > 0 {
+            0.97
+        } else {
+            0.5
+        };
+        let mut p = self.loss.estimate(job.tail || job.small, job.critical);
+        if conf < 0.97 {
+            p = p.min(self.background.unwrap_or(1.));
+        }
+        let cap = 2 * job.cut * job.k + 8;
+        if p == 0. {
+            return job.need.min(cap);
+        }
+        let sources = binomial(if job.cut == 1 { 0 } else { job.flying }, p);
+        let enough = |count: usize| {
+            if count < job.need {
+                return false;
+            }
+            if job.cut == 1 || job.flying == 0 {
+                return at_least(count + job.flying, job.need + job.flying, 1. - p) >= conf;
+            }
+            let mut received = binomial(count, 1. - p);
+            for i in (0..count).rev() {
+                received[i] += received[i + 1];
+            }
+            let prob = sources
+                .iter()
+                .enumerate()
+                .take_while(|(lost, _)| job.need + lost * job.cut <= count)
+                .map(|(lost, chance)| chance * received[job.need + lost * job.cut])
+                .sum::<f64>();
+            prob >= conf
+        };
+        if enough(0) {
+            return 0;
+        }
+        let (mut lo, mut hi) = (1, cap);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if enough(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        lo
+    }
+}
+
+pub(super) struct Demand {
+    pub k: usize,
+    pub cut: usize,
+    pub flying: usize,
+    pub need: usize,
+    pub tail: bool,
+    pub small: bool,
+    pub critical: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_trace() {
+        for n in [1, 32, 63, 64, 65, 100, 128, 255, 256, 257, 400] {
+            let p = Policy {
+                bdp: n * 1400 + 12,
+                mss: 1400,
+                ..Default::default()
+            };
+            println!("group {n} {}", p.group());
+        }
+        let mut loss = Loss::default();
+        for i in 0..128 {
+            let n = 17 + i % 37;
+            let lost = if (i / 19) % 2 == 1 { 1 + i % 15 } else { i % 3 };
+            loss.sample(n, lost);
+            println!(
+                "share {i} {:.9} {:.9}",
+                loss.share,
+                loss.estimate(true, true)
+            );
+        }
+        for k in [1, 4, 8, 16, 64, 128, 192, 256] {
+            for cut in [1, 2] {
+                for rate in [0, 1, 5, 10, 50, 150, 330, 500, 750] {
+                    for (case, (tail, critical, need)) in [
+                        (false, false, 0),
+                        (true, false, 0),
+                        (true, true, 0),
+                        (false, false, cut),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut p = Policy::default();
+                        p.loss.remember(rate as f64 / 1000.);
+                        let due = p.budget(&Demand {
+                            k,
+                            cut,
+                            tail,
+                            critical,
+                            small: critical,
+                            need,
+                            flying: if need > 0 { 0 } else { k },
+                        });
+                        println!("budget {k} {cut} {rate} {case} {due}");
+                    }
+                }
+            }
+        }
+    }
+}

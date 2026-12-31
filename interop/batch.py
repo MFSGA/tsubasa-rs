@@ -1,0 +1,68 @@
+"""Validate an entire batch and keep an auditable set of per-round data."""
+import csv
+import json
+import sys
+from pathlib import Path
+from statistics import median
+
+from measure import PAIRS, REF
+
+
+def check(ok, detail):
+    if not ok:
+        raise ValueError(detail)
+
+
+def summarize(root):
+    rows = []
+    udp_samples = []
+    udp = json.loads((root / "udp.json").read_text())
+    check(udp["upstream"] == REF and len(udp["runs"]) == 4, "unexpected reference or pairs")
+    for run, (client, server) in zip(udp["runs"], PAIRS):
+        check((run["client"], run["server"]) == (client, server), "wrong peer")
+        samples = run["samples"]
+        check(len(samples) == 3, "missing round")
+        for i, sample in enumerate(samples):
+            for key, count in (("ping", 128), ("bulk", 1024)):
+                data = sample[key]
+                check(data["sent"] == data["received"] == data["echoed"] == count
+                      and data["duplicates"] == 0, (client, server, i, key, data))
+            ping, bulk = sample["ping"], sample["bulk"]
+            udp_samples.append([client, server, i+1, ping["echoed"], bulk["echoed"],
+                                ping["median_ms"], ping["p95_ms"], bulk["mbps"]])
+
+        def med(key, field):
+            return median(s[key][field] for s in samples)
+
+        rows.append([client, server, 3456, med("ping", "median_ms"), med("ping", "p95_ms"),
+                     med("bulk", "mbps")])
+    for filename, axis, size, modes in [
+        ("streams", "loss", "262144", ("0", "1")),
+        ("datagrams", "mode", "32768", ("inline", "packet")),
+    ]:
+        with (root / (filename + ".csv")).open() as f:
+            data = list(csv.DictReader(f))
+        check(len(data) == 24, "partial trial set")
+        for r in data:
+            check(r["sent_bytes"] == r["echoed_bytes"] == size and r["streams"] == "4"
+                  and r["up_drops"] == r["down_drops"] == ("2" if r.get("loss") == "1" else "0"),
+                  r)
+        for row in rows:
+            for mode in modes:
+                group = [r for r in data if [r["client"], r["server"]] == row[:2] and r[axis] == mode]
+                check(sorted(r["run"] for r in group) == ["1", "2", "3"], group)
+                row.append(median(float(r["echo_mbps"]) for r in group))
+    with (root / "udp.csv").open("w") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow("client server run ping_echoes bulk_echoes p50_ms p95_ms bulk_mbps".split())
+        w.writerows(udp_samples)
+    with (root / "summary.csv").open("w") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow("client server udp_echoes p50_ms p95_ms udp_mbps clean_mbps loss_mbps inline_mbps separate_mbps".split())
+        w.writerows(rows)
+    for row in rows:
+        print(*row)
+
+
+if __name__ == "__main__":
+    summarize(Path(sys.argv[1]))

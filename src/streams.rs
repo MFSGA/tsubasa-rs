@@ -4,6 +4,7 @@
 //! Deliver packets from Session::take_stream_packet to receive, drain events,
 //! then send poll_transmit output with Session::send_stream_packet. The
 //! application decides which targets to accept and owns its sockets.
+pub(crate) mod policy;
 mod stripe;
 mod wire;
 use crate::session::R;
@@ -74,6 +75,16 @@ impl Stream {
     }
 }
 
+/// Cumulative sender-side coding counters for the current stream token.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodingStats {
+    pub sources: u64,
+    pub groups: u64,
+    pub largest_group: usize,
+    pub repairs: u64,
+    pub whole_repairs: u64,
+}
+
 struct Sent {
     at: Instant,
     packet: Vec<u8>,
@@ -109,6 +120,9 @@ pub struct Connection {
     closed: bool,
     mtu: usize,
     rto: Duration,
+    request_seq: u64,
+    requested_delay: u64,
+    desired_delay: u64,
     repaired: u64,
 }
 impl Connection {
@@ -140,11 +154,33 @@ impl Connection {
             closed: false,
             mtu: 1100,
             rto: Duration::from_millis(60),
+            request_seq: 0,
+            requested_delay: 0,
+            desired_delay: 0,
             repaired: 0,
         }
     }
     pub fn token(&self) -> u32 {
         self.token
+    }
+    pub fn coding_stats(&self) -> CodingStats {
+        self.encoder.stats
+    }
+
+    pub(crate) fn set_policy(&mut self, policy: policy::Policy) {
+        self.encoder.policy = policy;
+    }
+
+    /// Seed the estimate before the first path reports arrive. Loss is a
+    /// fraction, not a percentage. The path may have no prior history.
+    pub fn set_initial_path(&mut self, bdp_bytes: usize, mss: usize, loss: f64) -> R<()> {
+        if mss == 0 || !(0.0..=1.0).contains(&loss) {
+            return Err("invalid path estimate".into());
+        }
+        self.encoder.policy.bdp = bdp_bytes;
+        self.encoder.policy.mss = mss;
+        self.encoder.policy.loss.remember(loss);
+        Ok(())
     }
     pub fn rebuilt_packets(&self) -> u64 {
         self.repaired
@@ -162,6 +198,9 @@ impl Connection {
         Ok(())
     }
     pub fn set_rtt(&mut self, rtt: Duration) {
+        if !rtt.is_zero() {
+            self.desired_delay = (rtt.as_micros() / 4).clamp(1000, 5000) as u64;
+        }
         self.rto = (rtt.saturating_mul(3)).clamp(Duration::from_millis(40), Duration::from_secs(3));
     }
     pub fn open(&mut self, target: &str) -> R<u64> {
@@ -414,28 +453,31 @@ impl Connection {
                 self.events.push_back(Event::Closed);
                 return Ok(());
             }
-            if let Some((high, next)) = packet.ack {
+            if let Some(ref tally) = packet.ack {
+                let (high, next) = (tally.high, tally.next);
                 if high > self.pn || next > self.pn + 1 {
                     return Err("ack beyond sent packets".into());
                 }
-                self.sent.retain(|&pn, _| pn >= next);
-                // An untracked DATAGRAM or repair can leave a hole before
-                // reliable packets. Tell the peer how far it can now skip.
-                if high > next
-                    && self
-                        .sent
-                        .first_key_value()
-                        .is_some_and(|(&pn, _)| next < pn && pn <= high && pn > self.announced)
-                {
-                    self.announce = true;
-                }
-                // Three later packets are evidence for an early retry. A
-                // reordered report must never initiate a second fast retry.
-                if high >= next + 3
-                    && let Some(missing) = self.sent.get_mut(&next)
-                    && missing.tries == 0
-                {
-                    missing.fast = true;
+                if self.encoder.reported(tally, &mut self.sent, self.mtu) {
+                    // An untracked DATAGRAM or repair can leave a hole before
+                    // reliable packets. Tell the peer how far it can now skip.
+                    if high > next
+                        && self
+                            .sent
+                            .first_key_value()
+                            .is_some_and(|(&pn, _)| next < pn && pn <= high && pn > self.announced)
+                    {
+                        self.announce = true;
+                    }
+                    // Three later packets are evidence for an early retry. A
+                    // reordered report must never initiate a second fast retry.
+                    if high >= next + 3
+                        && !self.encoder.repairing(next)
+                        && let Some(missing) = self.sent.get_mut(&next)
+                        && missing.tries == 0
+                    {
+                        missing.fast = true;
+                    }
                 }
             }
         }
@@ -616,18 +658,20 @@ impl Connection {
                 return Some(sent.packet.clone());
             }
         }
-        if self.sent.len() >= 32
-            || self
-                .sent
-                .first_key_value()
-                .is_some_and(|(&pn, _)| self.pn - pn >= MAX_PACKETS as u64 - 2)
+        if self
+            .encoder
+            .earliest()
+            .is_some_and(|pn| self.pn - pn >= MAX_PACKETS as u64 - 2)
         {
             return None;
         }
         let first = self.encoder.earliest();
-        let (f, parity) = if let Some(f) = self.encoder.parity() {
+        let (f, parity) = if let Some(f) = self.encoder.parity(self.pn + 1, now, self.mtu) {
             (f, true)
         } else {
+            if self.sent.len() >= 32 {
+                return None;
+            }
             let id = self.scheduled.pop_front()?;
             let queue = self.pending.get_mut(&id)?;
             let f = queue.pop_front()?;
@@ -653,6 +697,15 @@ impl Connection {
         let mut p = vec![];
         numbers(&mut p, &[self.pn, self.pn - oldest]);
         let datagram = f[0] == 10;
+        if !parity
+            && !datagram
+            && self.desired_delay != 0
+            && self.desired_delay.abs_diff(self.requested_delay) * 4 >= self.requested_delay
+        {
+            self.request_seq += 1;
+            self.requested_delay = self.desired_delay;
+            numbers(&mut p, &[9, self.request_seq, 8, self.requested_delay]);
+        }
         p.extend(f);
         if datagram || parity {
             return Some(p);
@@ -662,8 +715,9 @@ impl Connection {
             .scheduled
             .front()
             .and_then(|id| self.pending.get(id)?.front())
-            .is_none_or(|next| next[0] == 10);
-        self.encoder.member(self.pn, &mut p, boundary);
+            .is_some_and(|next| next[0] == 10);
+        self.encoder
+            .member(self.pn, &mut p, now, self.mtu, boundary);
         self.sent.insert(
             self.pn,
             Sent {
@@ -690,6 +744,7 @@ impl Connection {
         self.sent
             .values()
             .map(|s| s.at + self.rto * (1 << s.tries.min(4)))
+            .chain(self.encoder.quiet)
             .min()
     }
 }

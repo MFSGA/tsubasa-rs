@@ -8,13 +8,16 @@ fn collect(c: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
 fn rebuild_open_after_reorder_and_fin() {
     let mut c = Connection::new(1, true);
     let mut s = Connection::new(1, false);
+    c.set_initial_path(0, 1200, 0.03).unwrap();
     let id = c.open("test:80").unwrap();
     c.write(id, b"request").unwrap();
     c.finish(id).unwrap();
     let now = Instant::now();
-    let p = collect(&mut c, now);
-    assert_eq!(p.len(), 4);
-    for n in [2, 1, 1, 3, 0] {
+    let mut p = collect(&mut c, now);
+    assert_eq!(p.len(), 3);
+    p.extend(collect(&mut c, now + Duration::from_millis(2)));
+    assert!(p.len() >= 5);
+    for n in [2, 1, 1, 3, 4, 0] {
         s.receive(&p[n]).unwrap();
     }
     assert_eq!(s.rebuilt_packets(), 1);
@@ -129,11 +132,11 @@ fn datagram_queued_before_open_and_delivered_once() {
     c.send_datagram(id, b"hello").unwrap();
     let t = Instant::now();
     let packets = collect(&mut c, t);
-    assert_eq!(packets.len(), 3); // OPEN, repair, datagram
-    s.receive(&packets[2]).unwrap();
+    assert_eq!(packets.len(), 2); // no proactive repairs on a clean path
+    s.receive(&packets[1]).unwrap();
     assert!(s.poll_event().is_none());
     s.receive(&packets[0]).unwrap();
-    s.receive(&packets[2]).unwrap();
+    s.receive(&packets[1]).unwrap();
     assert_eq!(
         s.poll_event(),
         Some(Event::Opened {
@@ -173,22 +176,23 @@ fn datagram_queued_before_open_and_delivered_once() {
 #[test]
 fn lost_datagram_and_parity_do_not_block_fin() {
     let mut c = Connection::new(7, true);
+    c.set_initial_path(0, 1200, 0.03).unwrap();
     let mut s = Connection::new(7, false);
     let id = c.open_udp("echo:7").unwrap();
     c.send_datagram(id, b"lost").unwrap();
     c.finish(id).unwrap();
     let now = Instant::now();
     let p = collect(&mut c, now);
-    assert_eq!(p.len(), 5); // OPEN, repair, datagram, FIN, repair
+    assert!(p.len() >= 5); // OPEN, repairs, datagram, FIN
     s.receive(&p[0]).unwrap();
-    s.receive(&p[3]).unwrap();
+    s.receive(p.last().unwrap()).unwrap();
     assert!(matches!(s.poll_event(), Some(Event::Opened { .. })));
     assert_eq!(s.poll_event(), Some(Event::Finished { id }));
     assert_eq!(s.poll_event(), None);
     let report = s.poll_transmit(now).unwrap();
     c.receive(&report).unwrap();
     let ping = c.poll_transmit(now).unwrap();
-    assert_eq!(ping, vec![6, 2, 6]);
+    assert_eq!(ping, vec![p.len() as u8 + 1, 1, 6]);
     c.receive(&report).unwrap();
     assert!(c.poll_transmit(now).is_none());
     s.receive(&ping).unwrap();
@@ -204,12 +208,19 @@ fn gap_feedback_retries_before_timer() {
     a.write(id, &[7; 8192]).unwrap();
     let t = Instant::now();
     let p = collect(&mut a, t);
-    for pkt in &p[1..5] {
+    for pkt in &p[1..] {
         b.receive(pkt).unwrap();
     }
     let report = b.poll_transmit(t).unwrap();
     a.receive(&report).unwrap();
-    assert_eq!(a.poll_transmit(t).as_ref(), Some(&p[0]));
+    let repairs = collect(&mut a, t);
+    assert_eq!(repairs.len(), 2);
+    for pkt in repairs {
+        assert_ne!(&pkt, &p[0]);
+        b.receive(&pkt).unwrap();
+    }
+    assert_eq!(b.rebuilt_packets(), 1);
+    assert!(matches!(b.poll_event(), Some(Event::Opened { .. })));
     a.receive(&report).unwrap();
     assert_eq!(a.poll_transmit(t), None);
 }

@@ -54,6 +54,9 @@ fn main() -> R<()> {
     } else {
         accept(&sock, mode)?
     };
+    if mode != Some(true) {
+        session.enable_cc();
+    }
     let peer = sock.peer_addr()?;
     sock.set_read_timeout(Some(Duration::from_millis(1)))?;
     let mut b = [0; 4096];
@@ -83,7 +86,7 @@ fn main() -> R<()> {
         }
         conn = Some(c);
     }
-    while start.elapsed() < Duration::from_secs(30) {
+    'serve: while start.elapsed() < Duration::from_secs(30) {
         session.flush(&sock, peer)?;
         if let Some(c) = &mut conn {
             while let Some(e) = c.poll_event() {
@@ -131,6 +134,14 @@ fn main() -> R<()> {
                         }
                         done += 1;
                     }
+                    Event::Closed if !client => {
+                        // The peer has sent GONE. Keep the authenticated session
+                        // available for a fresh token, dropping this token's work.
+                        conn = None;
+                        contents.clear();
+                        outgoing.clear();
+                        continue 'serve;
+                    }
                     e => return Err(format!("unexpected stream event {e:?}").into()),
                 }
             }
@@ -139,7 +150,7 @@ fn main() -> R<()> {
                     c.send_datagram(id, &payload)?;
                 }
             }
-            c.set_rtt(session.smoothed_rtt());
+            session.update_stream(c);
             while let Some(p) = c.poll_transmit(Instant::now()) {
                 session.send_stream_packet(&sock, peer, c.token(), &p)?;
             }

@@ -34,6 +34,9 @@ pub(crate) struct Pacer {
     queue: VecDeque<(Instant, u32, Vec<u8>)>,
 }
 impl Pacer {
+    pub fn bdp(&self) -> usize {
+        self.model.bdp() as usize
+    }
     pub fn tag(&mut self, bytes: usize, srtt: Duration, now: Instant) -> Tag {
         self.sent += bytes as u64;
         let limited = !srtt.is_zero()

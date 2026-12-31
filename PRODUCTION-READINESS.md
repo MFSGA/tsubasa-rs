@@ -30,8 +30,8 @@ Reference: AFK-in-RL/tsubasa v314.03, 9d262116bb47a0c2b657286ba4baf90e4cadc79c.
   band. The Go calibrator uses a different statistical confidence test.
 - Hybrid Streams support byte delivery, half-close, reset, credit updates,
   stripe repairs, gap feedback and retry timers. UDP flows support in-band
-  and separate packets. The Rust sender uses bounded groups of
-  eight and up to 32 unacknowledged packets. Adaptive stripe selection,
+  and separate packets. The Rust sender uses groups of 64 to 256
+  packets, shorter tails and a 32-packet flight limit. Stream pacing,
   session migration under load and the Go stream scheduler still need work.
   The embedding application must implement target policy and connections.
   Chimera Client and Server have not been linked or deployed.

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Run inside nix develop .#interop. Keep the measurements sequential.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+name=${1:?pass a batch name}
+[[ "$name" =~ ^[a-z0-9-]+$ ]]
+out="target/align/$name"
+mkdir -p "$out"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=interop GOMODCACHE="$PWD/target/go-mod"
+ref=${TSUBASA_REF:-../tsubasa}
+work=$(mktemp -d "$PWD/target/pair.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+git -C "$ref" archive 9d262116bb47a0c2b657286ba4baf90e4cadc79c | tar -xf - -C "$work"
+(cd "$work" && go build -mod=readonly -o "$OLDPWD/target/" ./cmd/tsubasa-client ./cmd/tsubasa-server)
+./interop/build-streams.sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked --bins --example streams
+python3 interop/streams.py "$out/streams.csv"
+python3 interop/streams.py "$out/datagrams.csv" udp
+python3 interop/measure.py --handshake hybrid --cc --fec --paths 2 --output "$out/udp.json"
+python3 -c 'import measure,matrix
+for c,s in measure.PAIRS:
+    matrix.run(c,s,cc=True,hybrid=True,fec=True,paths=2)'
+python3 interop/batch.py "$out"

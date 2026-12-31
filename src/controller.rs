@@ -107,7 +107,7 @@ impl Controller {
     pub fn bandwidth(&self) -> f64 {
         self.rates.iter().map(|&(_, rate)| rate).fold(0., f64::max)
     }
-    fn bdp(&self) -> f64 {
+    pub fn bdp(&self) -> f64 {
         let bw = self.bandwidth();
         if bw == 0. || self.min_rtt.is_zero() {
             FIRST

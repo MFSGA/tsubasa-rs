@@ -342,6 +342,7 @@ pub mod keys;
 
 mod adapt;
 mod along;
+mod chance;
 mod controller;
 mod generation;
 mod pacing;

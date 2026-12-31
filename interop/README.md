@@ -342,3 +342,10 @@ case uses DATAGRAM frames (Go CC enabled), the packet case uses separate
 DATA (Go CC disabled). The Rust peers assert the negotiated mode. These
 [measurements](results/datagrams.csv) include opening the flows and receiving
 all 64 replies. They exclude the hybrid handshake and do not wait for FIN.
+
+## Incremental transport alignment
+
+The [batch results](results/align/README.md) include independent reference
+checks of stripe sizing, along with per-run UDP and Streams measurements.
+Run `./interop/batch.sh name` inside the interop shell. It builds the
+pinned Go clients and servers, runs Rust tests and validates all pairings.
