@@ -1,0 +1,239 @@
+//! Ordinary Wire v2, one authenticated peer per session. No optional capabilities.
+use crate::{
+    Frame, Packet,
+    auth::{Receiver, Sender},
+    decode, encode,
+    negotiation::{negotiate, parse_offer, validate_timestamp},
+    reassembly::Reassembler,
+};
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
+use hkdf::Hkdf;
+use rand_core::{OsRng, RngCore};
+use sha2::Sha256;
+use std::{
+    net::{SocketAddr, UdpSocket},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+pub type R<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn expand(prk: &[u8], label: &[u8], suffix: &[u8]) -> R<Zeroizing<[u8; 32]>> {
+    let hk = Hkdf::<Sha256>::from_prk(prk).map_err(|_| "invalid PRK")?;
+    let mut info = label.to_vec();
+    info.extend_from_slice(suffix);
+    let mut key = Zeroizing::new([0; 32]);
+    hk.expand(&info, &mut *key).map_err(|_| "expand failed")?;
+    Ok(key)
+}
+fn now() -> R<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+pub fn accept(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
+    let mut buf = vec![0u8; 4096];
+    let (n, peer) = sock.recv_from(&mut buf)?;
+    if !peer.ip().is_loopback() {
+        return Err("local peer required".into());
+    }
+    let (reply, session) = respond(&buf[..n], psk)?;
+    sock.connect(peer)?;
+    sock.send(&reply)?;
+    Ok(session)
+}
+
+pub fn respond(buf: &[u8], psk: &[u8; 32]) -> R<(Vec<u8>, Session)> {
+    let n = buf.len();
+    if !(128..=280).contains(&n) || buf[..4] != [0, 0, 0, 0] {
+        return Err("invalid greeting".into());
+    }
+    let client_public: [u8; 32] = buf[4..36].try_into()?;
+    let key = expand(psk, b"tsubasa-handshake-v1|", &client_public)?;
+    let aead = Aes256Gcm::new_from_slice(&*key).map_err(|_| "key")?;
+    let plaintext = aead
+        .decrypt(
+            Nonce::from_slice(&buf[36..48]),
+            Payload {
+                msg: &buf[48..n],
+                aad: &client_public,
+            },
+        )
+        .map_err(|_| "greeting authentication failed")?;
+    if plaintext.len() < 64 {
+        return Err("short greeting".into());
+    }
+    let timestamp = u64::from_be_bytes(plaintext[..8].try_into()?);
+    validate_timestamp(timestamp, now()?).map_err(|_| "greeting time")?;
+    let offer = parse_offer(&plaintext[8..]).map_err(|_| "greeting fields")?;
+    negotiate(offer, 0).map_err(|_| "unsupported version")?;
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let srv_public = PublicKey::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&PublicKey::from(client_public));
+    if !shared.was_contributory() {
+        return Err("invalid public key".into());
+    }
+    let mut random = OsRng;
+    let sid = loop {
+        let v = random.next_u32();
+        if v != 0 {
+            break v;
+        }
+    };
+    let mut transcript = Vec::with_capacity(65);
+    transcript.extend_from_slice(&client_public);
+    transcript.extend_from_slice(&srv_public);
+    let response_key = expand(psk, b"tsubasa-handshake-v1|", &transcript)?;
+    let cipher = Aes256Gcm::new_from_slice(&*response_key).map_err(|_| "key")?;
+    let mut response_plain = vec![0; 68];
+    response_plain[..8].copy_from_slice(&now()?.to_be_bytes());
+    response_plain[8..12].copy_from_slice(&sid.to_be_bytes());
+    response_plain[12..15].copy_from_slice(&[1, 1, 2]);
+    response_plain[15..17].copy_from_slice(&[2, 8]);
+    let mut nonce = [0; 12];
+    random.fill_bytes(&mut nonce);
+    let sealed = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &response_plain,
+                aad: &srv_public,
+            },
+        )
+        .map_err(|_| "response encryption")?;
+    let mut response = srv_public.to_vec();
+    response.extend_from_slice(&nonce);
+    response.extend_from_slice(&sealed);
+    Ok((response, session(psk, shared, transcript, sid, false)?))
+}
+
+fn session(
+    psk: &[u8; 32],
+    shared: x25519_dalek::SharedSecret,
+    mut transcript: Vec<u8>,
+    sid: u32,
+    client: bool,
+) -> R<Session> {
+    transcript.push(2);
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(psk), shared.as_bytes());
+    let c2s = expand(&prk, b"tsubasa key c2s v0|", &transcript)?;
+    let s2c = expand(&prk, b"tsubasa key s2c v0|", &transcript)?;
+
+    let (send, receive) = if client { (c2s, s2c) } else { (s2c, c2s) };
+    Ok(Session {
+        rx: Receiver::new(sid, &receive).map_err(|_| "receive session")?,
+        tx: Sender::new(sid, &send).map_err(|_| "send session")?,
+        fragments: Reassembler::new(64),
+    })
+}
+pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
+    if !sock.peer_addr()?.ip().is_loopback() {
+        return Err("local peer required".into());
+    }
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let public = PublicKey::from(&secret).to_bytes();
+    let key = expand(psk, b"tsubasa-handshake-v1|", &public)?;
+    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| "key")?;
+    let mut nonce = [0; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let mut plain = [0; 64];
+    plain[..8].copy_from_slice(&now()?.to_be_bytes());
+    plain[8..14].copy_from_slice(&[1, 2, 2, 2, 2, 8]);
+    let mut hello = vec![0; 4];
+    hello.extend(public);
+    hello.extend(nonce);
+    hello.extend(
+        cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plain,
+                    aad: &public,
+                },
+            )
+            .map_err(|_| "hello")?,
+    );
+    sock.send(&hello)?;
+    let mut buf = [0; 281];
+    let n = sock.recv(&mut buf)?;
+    if !(128..=280).contains(&n) {
+        return Err("response size".into());
+    }
+    let server: [u8; 32] = buf[..32].try_into()?;
+    let transcript = [public, server].concat();
+    let key = expand(psk, b"tsubasa-handshake-v1|", &transcript)?;
+    let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| "key")?;
+    let reply = cipher
+        .decrypt(
+            Nonce::from_slice(&buf[32..44]),
+            Payload {
+                msg: &buf[44..n],
+                aad: &server,
+            },
+        )
+        .map_err(|_| "response authentication")?;
+    validate_timestamp(u64::from_be_bytes(reply[..8].try_into()?), now()?)
+        .map_err(|_| "response time")?;
+    let sid = u32::from_be_bytes(reply[8..12].try_into()?);
+    if reply[12..15] != [1, 1, 2] {
+        return Err("expected version 2".into());
+    }
+    // Convert the selected version into a singleton range for TLV validation.
+    let mut fields = vec![1, 2, 2, 2];
+    fields.extend_from_slice(&reply[15..]);
+    parse_offer(&fields).map_err(|_| "response fields")?;
+    let shared = secret.diffie_hellman(&PublicKey::from(server));
+    if !shared.was_contributory() {
+        return Err("invalid public key".into());
+    }
+    session(psk, shared, transcript, sid, true)
+}
+pub struct Session {
+    tx: Sender,
+    rx: Receiver,
+    fragments: Reassembler,
+}
+impl Session {
+    pub fn send(&mut self, sock: &UdpSocket, seq: u32, data: &[u8]) -> R<()> {
+        self.send_to(sock, sock.peer_addr()?, seq, data)
+    }
+    pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
+        const CHUNK: usize = 1200;
+        let total = u16::try_from(data.len())?;
+        for offset in (0..data.len().max(1)).step_by(CHUNK) {
+            let frame = if data.len() <= CHUNK {
+                Frame::Data { seq, payload: data }
+            } else {
+                Frame::Fragment {
+                    message: seq as u16,
+                    seq,
+                    offset: offset as u16,
+                    total,
+                    payload: &data[offset..(offset + CHUNK).min(data.len())],
+                }
+            };
+            let bytes = encode(&Packet {
+                frame,
+                report_requested: false,
+                fields: vec![],
+            })?;
+            sock.send_to(&self.tx.seal(&bytes).map_err(|_| "seal")?, peer)?;
+        }
+        Ok(())
+    }
+    pub fn open(&mut self, wire: &[u8]) -> R<Option<Vec<u8>>> {
+        Ok(self.open_sequenced(wire)?.map(|(_, bytes)| bytes))
+    }
+    pub fn open_sequenced(&mut self, wire: &[u8]) -> R<Option<(u32, Vec<u8>)>> {
+        let bytes = self.rx.open(wire).map_err(|_| "open")?;
+        let packet = decode(&bytes)?;
+        match packet.frame {
+            Frame::Data { payload, seq } => Ok(Some((seq, payload.to_vec()))),
+            Frame::Fragment { seq, .. } => {
+                Ok(self.fragments.push(&packet.frame)?.map(|data| (seq, data)))
+            }
+            _ => Ok(None),
+        }
+    }
+}
