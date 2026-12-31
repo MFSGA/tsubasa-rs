@@ -211,6 +211,13 @@ covering the most recent 8,128 counters.
 
 The default `fast-fec` feature uses safe vector operations from `pulp`
 on x86-64-v3 and AArch64 NEON. All other CPUs use scalar arithmetic.
+On x86-64-v3, a closed Streams group can combine 48 or more symbols
+for at least 16 pending repairs at a time. It caches at most 64 repair
+bodies across sends. Each send still selects the path and packet number
+and writes a fresh header. Switching to halves invalidates the cache.
+For 64 or more missing symbols the receiver factors the coefficient
+matrix separately, applies the rows in blocks and checks extra repairs
+for consistency. Smaller gaps use the existing direct solver.
 Embedders can set `default-features = false` and enable either accelerator
 independently, alongside `transport` or `profiles` as needed.
 Run `./interop/compare-recovery.sh` in the interop shell to check coded

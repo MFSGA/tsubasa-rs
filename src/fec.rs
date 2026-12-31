@@ -31,6 +31,7 @@ static PRODUCTS: [[u8; 256]; 256] = {
 fn mul(a: u8, b: u8) -> u8 {
     PRODUCTS[a as usize][b as usize]
 }
+pub(crate) mod batch;
 #[cfg(all(
     feature = "fast-fec",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -143,7 +144,11 @@ pub(crate) fn recover_stripe(
         return Err(FecError::SymbolLength);
     }
     validate(k, &equations, 512)?;
-    solve(k, equations)
+    if k >= batch::TILE {
+        batch::recover(k, equations)
+    } else {
+        solve(k, equations)
+    }
 }
 fn validate(k: usize, equations: &[(Vec<u8>, Vec<u8>)], limit: usize) -> Result<(), FecError> {
     if !(1..=limit).contains(&k) || equations.len() < k || equations.len() > 2 * limit {

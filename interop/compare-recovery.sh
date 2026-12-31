@@ -48,7 +48,9 @@ func TestRecoveryComparison(t *testing.T) {
 }
 GO
 (cd "$work"; SYMBOLS="$work/go.bin" go test -v -count=1 -run '^TestRecoveryComparison$' ./internal/fec) >"$work/go.log" || { tail "$work/go.log"; exit 1; }
-SYMBOLS="$work/rust.bin" cargo test --release --locked --lib "$@" streams::stripe::recovery_trace -- --ignored --nocapture >"$work/rust.log"
+# The single-threaded libtest formatter prefixes the first measured line
+# with the test name. Only one test matches, even on a single pinned core.
+SYMBOLS="$work/rust.bin" cargo test --release --locked --lib "$@" streams::stripe::recovery_trace -- --ignored --nocapture --test-threads=2 >"$work/rust.log"
 cmp "$work/go.bin" "$work/rust.bin"
 echo "Matched $(wc -c <"$work/go.bin") coded bytes for 10 patterns" >&2
 echo "implementation,run,parts,lost,repairs,encode_ns,decode_ns"

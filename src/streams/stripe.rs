@@ -1,13 +1,14 @@
 //! Go stripe members are coded as whole packets or two length-prefixed halves.
 //! Solve only for unknown symbols so long stripes with a few gaps are cheap.
 pub(super) mod brief;
+mod coding;
 mod depart;
 #[cfg(test)]
 mod interactive;
 mod quiet;
 mod review;
 use super::*;
-use crate::fec::{add_scaled, mixed_seed, recover_stripe, symbol, unpack_symbol};
+use crate::fec::unpack_symbol;
 
 #[derive(Default)]
 pub(super) struct Stripe {
@@ -57,33 +58,7 @@ impl Stripe {
         }
         let mut packets = vec![];
         if need > 0 {
-            let mut known = vec![];
-            for (&i, bytes) in &self.members {
-                if i >= k {
-                    return Err("invalid member".into());
-                }
-                let n = bytes.len().div_ceil(cut);
-                for (j, part) in bytes.chunks(n).enumerate() {
-                    known.push((
-                        i * cut + j,
-                        symbol(part, width).map_err(|_| "short repair")?,
-                    ));
-                }
-            }
-            let mut rows = vec![];
-            for (&seed, coded) in &self.repairs {
-                let cs = mixed_seed(seed, k * cut);
-                let mut target = coded.clone();
-                for (pos, data) in &known {
-                    add_scaled(&mut target, data, cs[*pos]);
-                }
-                let mut row = Vec::with_capacity(need);
-                for &i in &missing {
-                    row.extend(&cs[i * cut..(i + 1) * cut]);
-                }
-                rows.push((row, target));
-            }
-            let Ok(solved) = recover_stripe(need, rows) else {
+            let Some(solved) = self.recover_missing(k, cut, width, &missing)? else {
                 return Ok(vec![]);
             };
             for parts in solved.chunks(cut) {
@@ -199,11 +174,16 @@ impl Block {
         }
     }
 
-    fn repair(&mut self, pn: u64, lane: usize, compact: bool) -> Vec<u8> {
+    fn repair(
+        &mut self,
+        pn: u64,
+        lane: usize,
+        compact: bool,
+        cache: &mut coding::Repairs,
+    ) -> Vec<u8> {
         let k = self.members.len();
         let first = self.members[0].0;
         let last = self.members[k - 1].0;
-        let seed = crate::fec::seed(0, self.sent);
         let width = self.longest.div_ceil(self.cut) + 2;
         let mut f = wire::SymbolHeader {
             brief: self.brief.is_some() || self.interactive,
@@ -214,17 +194,12 @@ impl Block {
             whole: self.cut == 1,
         }
         .encode(pn, compact, width);
-        let start = f.len();
-        f.resize(start + width, 0);
-        let cs = mixed_seed(seed, k * self.cut);
-        for (i, (_, packet)) in self.members.iter().enumerate() {
-            let n = packet.len().div_ceil(self.cut);
-            for (j, part) in packet.chunks(n).enumerate() {
-                let c = cs[i * self.cut + j];
-                let len = (part.len() as u16).to_be_bytes();
-                add_scaled(&mut f[start..start + 2], &len, c);
-                add_scaled(&mut f[start + 2..start + 2 + part.len()], part, c);
-            }
+        if let Some(body) = cache.take(self, width) {
+            f.extend_from_slice(&body);
+        } else {
+            let start = f.len();
+            f.resize(start + width, 0);
+            self.single(&mut f[start..]);
         }
         self.due -= 1;
         self.sent += 1;
@@ -262,6 +237,7 @@ impl Estimates {
 pub(super) struct Encoder {
     pub estimates: Estimates,
     schedule: brief::Schedule,
+    cache: coding::Repairs,
     // Reliable replies have an early FEC deadline and no abandonment timer.
     interactive: Option<(u64, Instant, Instant)>,
     briefs: usize,
@@ -424,7 +400,7 @@ impl Encoder {
             self.stats.whole_repairs += 1;
         }
         self.burst_repair = b.policy.burst_loss.is_some();
-        let f = b.repair(pn, self.lane, self.policy.compact);
+        let f = b.repair(pn, self.lane, self.policy.compact, &mut self.cache);
         if f[0] >= 28 {
             self.stats.compact_repairs += 1;
         }
@@ -830,8 +806,9 @@ fn recovery_trace() {
                     ..Default::default()
                 };
                 let start = Instant::now();
+                let mut cache = coding::Repairs::default();
                 let repairs: Vec<_> = (0..count)
-                    .map(|i| b.repair(257 + i as u64, 0, true))
+                    .map(|i| b.repair(257 + i as u64, 0, true, &mut cache))
                     .collect();
                 let encode = start.elapsed();
                 let mut s = Stripe {

@@ -2,6 +2,9 @@
 //! bytes. Each product is the XOR of two four-bit table lookups.
 use pulp::bytemuck::cast;
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod many;
+
 static NIBBLES: [[[u8; 16]; 2]; 256] = {
     let mut table = [[[0; 16]; 2]; 256];
     let mut i = 0;
