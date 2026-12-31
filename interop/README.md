@@ -598,5 +598,5 @@ for ip in 127.0.0.1 ::1; do
 done
 ```
 
-Read the [sample results](results/main/chimera/README.md) for the
+Read the [sample results](results/main/chimera-linux/README.md) for the
 measured revisions and coverage.

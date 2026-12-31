@@ -24,7 +24,8 @@ Loopback scheduling, setup costs and brief bursts affect results.
 ## Linux Streams batching
 
 We compared [the previous gateway](https://github.com/MFSGA/tsubasa-rs/tree/b2fba7090c1313d24c236da2e510c7886d5b01e6)
-with a single-path Linux sender that groups ready datagrams into one
+with [the new gateway](https://github.com/MFSGA/tsubasa-rs/tree/6037231bf60d500acd0edd702965bd8e25e5a9fc).
+On a single Linux path, the sender groups ready datagrams into one
 `sendmmsg` call. The new build also measures arrival before decoding,
 records departure before sending and matches the Go `reportsQueue`
 decision. The Go binary was unchanged. Each cell shows the median
@@ -42,6 +43,7 @@ first response, p50 and p99 RTT, CPU and memory.
 The Rust pair used 160 ms of CPU per process after the initial exchange,
 down from 205 ms. Its TCP throughput rose 81.1% while UDP throughput
 fell 5.3%. The highest increase in TCP p95 was 0.0486 ms for Rust → Go.
+UDP p99 for that pair also rose from 0.1946 to 0.3031 ms.
 Even the control varied. These samples measure the combined change and
 include host scheduling effects.
 
@@ -64,9 +66,17 @@ burst whose second packet exceeded the local UDP limit. The first and
 third packets arrived once, in order. Only those two counted toward
 emitted wire bytes.
 
+The [hosted run](https://github.com/MFSGA/tsubasa-rs/actions/runs/53036019081)
+passed all four Go and Rust pairings, including loss and migration.
+Cargo reported 257 passes and two ignored tests. We ran those two
+locally with the pinned Go sources. The Go client core completed a
+round trip with the Rust responder. The [FEC comparison](../../compare-recovery.sh)
+verified reconstruction under ten loss patterns and matched all
+1,315,310 bytes of repair data.
+
 ## Chimera integration
 
-The [full application matrix](chimera/README.md) covers both directions
+The [full application matrix](chimera-linux/README.md) covers both directions
 with Go, Rust, Mihomo and Chimera. All 48 rounds passed on Linux loopback.
 The table lists selected medians for native Streams. See the linked
 report for individual rounds, first-exchange timing, build revisions and
@@ -74,13 +84,16 @@ separate UDP flow recovery checks.
 
 | Client → server | TCP Mbit/s | TCP p95 ms | UDP Mbit/s | UDP p95 ms |
 |---|---:|---:|---:|---:|
-| Go → Go | 693.083 | 0.2304 | 469.959 | 0.1299 |
-| Rust → Go | 450.351 | 0.1964 | 438.556 | 0.1333 |
-| Go → Rust | 323.531 | 0.1908 | 452.710 | 0.1165 |
-| Rust → Rust | 404.162 | 0.1710 | 480.555 | 0.1200 |
-| Chimera → Go | 394.183 | 0.2250 | 345.460 | 0.1728 |
-| Go → Chimera | 351.402 | 0.2046 | 387.767 | 0.1161 |
-| Chimera → Chimera | 156.436 | 0.1744 | 329.916 | 0.1355 |
+| Go → Go | 916.589 | 0.1893 | 516.750 | 0.1302 |
+| Rust → Go | 639.346 | 0.1684 | 531.115 | 0.1016 |
+| Go → Rust | 670.948 | 0.1713 | 506.549 | 0.0952 |
+| Rust → Rust | 664.576 | 0.1365 | 569.554 | 0.0974 |
+| Chimera → Go | 604.811 | 0.1808 | 379.583 | 0.1544 |
+| Go → Chimera | 608.690 | 0.1747 | 398.194 | 0.1151 |
+| Chimera → Chimera | 606.433 | 0.1723 | 351.055 | 0.1287 |
+
+The [initial Chimera run](chimera/README.md) used the same workload
+before the Linux sender change. Neither run used CPU affinity.
 
 ## First sync after v314.67
 

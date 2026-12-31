@@ -15,7 +15,7 @@ Wire and incremental reports below used v314.03 (9d26211).
   passed native relay checks on Linux x86-64 and ARM64, Windows x86-64
   and macOS ARM64. Each runner checked seven packet sizes.
 - The [Chimera integration](docs/chimera.md) is an optional feature in
-  the linked client and server revisions. The [application tests](interop/results/main/chimera/README.md)
+  the linked client and server revisions. The [application tests](interop/results/main/chimera-linux/README.md)
   exercised TCP and UDP with Go, Rust, Mihomo and both Chimera binaries
   on Linux. The examples also passed on isolated IPv4 and IPv6 loopback.
 - The [incremental report](interop/results/wire.md) records delivery,

@@ -1,0 +1,4 @@
+client,server,round,first_ms,tcp_p50_ms,tcp_p95_ms,tcp_p99_ms,tcp_bytes,tcp_mbps,udp_p50_ms,udp_p95_ms,udp_p99_ms,udp_echoes,udp_mbps,client_cpu_ms,client_peak_mib,server_cpu_ms,server_peak_mib
+Rust,Go,1,0.777,0.1364,0.1684,0.2004,8388608,614.327,0.0825,0.1016,0.143,1152,493.529,110,67.3,190,76.7
+Rust,Go,2,0.725,0.1307,0.1673,0.1952,8388608,639.346,0.0816,0.0995,0.1171,1152,531.115,100,67.3,170,76.5
+Rust,Go,3,0.742,0.1371,0.1745,0.2073,8388608,764.616,0.0883,0.1169,0.1452,1152,563.186,100,67.4,190,76.6
