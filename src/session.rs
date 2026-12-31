@@ -19,7 +19,7 @@ const COMMON: u64 = SHORT | BRIEF | calibration::PROBED;
 const THIRDS: u64 = 1 << 24;
 mod routes;
 pub use crate::controller::ResumeStatus;
-pub use routes::PathMetrics;
+pub use routes::{KeepOpen, PathMetrics};
 mod upgrade;
 use crate::{
     Frame, Packet,
@@ -754,7 +754,7 @@ impl Session {
         {
             let active = self.streams.receive(id, kind, body)?;
             if active {
-                self.routes.activity(now, true);
+                self.routes.received_on(id, now);
             }
             return Ok(vec![]);
         }
@@ -763,11 +763,11 @@ impl Session {
             Frame::Data { .. }
                 | Frame::Fragment { .. }
                 | Frame::Other {
-                    kind: 7 | 8 | 20..=24,
+                    kind: 7 | 8 | 13 | 20..=24,
                     ..
                 }
         ) {
-            self.routes.activity(now, true);
+            self.routes.received_on(id, now);
         }
         let mut ready = Vec::new();
         if let Some(along) = &mut self.along

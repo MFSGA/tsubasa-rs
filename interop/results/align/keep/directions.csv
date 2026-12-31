@@ -1,0 +1,9 @@
+client,server,stage,sent,received,echoed,last_100,up0,up1,down0,down1,drop_up,drop_down,slow_up,slow_down,last_up0,last_up1,last_down0,last_down1
+Go,Go,opposite,400,400,400,100,400,0,156,244,0,0,1,0,100,0,0,100
+Go,Go,reversed,400,400,400,100,91,309,320,80,0,0,0,1,0,100,100,0
+Rust,Go,opposite,400,400,400,100,409,0,168,232,0,0,1,0,100,0,0,100
+Rust,Go,reversed,400,400,400,100,76,336,310,90,0,0,0,1,0,108,100,0
+Go,Rust,opposite,400,400,400,100,400,0,158,254,0,0,1,0,100,0,0,104
+Go,Rust,reversed,400,400,400,100,82,318,300,105,0,0,0,1,0,100,100,0
+Rust,Rust,opposite,400,400,400,100,410,0,162,252,0,0,1,0,100,0,0,105
+Rust,Rust,reversed,400,400,400,100,95,319,313,92,0,0,0,1,0,105,100,0

@@ -396,6 +396,19 @@ finding stalls and regressions. They do not characterize a physical link.
   replies were 477.633, 499.747, 8.661 and 8.606 ms. Rust → Rust [bulk
   cuts](watch/lanes.csv) were slower than the preceding batch, falling
   from 329.694 to 106.560 Mbit/s in this three-trial sample.
+- [UDP keepalive selection](keep/summary.csv) matched 2,048 Go timer
+  and path choices. In [24 one-way trials](keep/beat.csv), 3,072 messages
+  and all final echoes passed on stable ports. With downloads, the total
+  small upstream counts over three trials were 44, 44, 56 and 63, with
+  maximum gaps of 322.222, 326.524, 326.256 and 326.121 ms. The two Rust
+  clients had sent zero such packets on the [baseline](keep/before.csv).
+  During uploads the counts were 0, 0, 0 and 2, compared with all zero
+  on the [repeat](keep/repeat.csv). [Asymmetric paths](keep/directions.csv)
+  echoed 800/800 per pair. [Path zero outages](keep/failover.csv) echoed
+  354, 364, 354 and 361 of 400, then 600/600 per pair on recovery.
+  The [first quick test](keep/quick-incomplete.csv) stopped after 12 trials.
+  In Go → Go the reply for path one arrived through port zero during
+  the second loss trial. All 24 trials passed on an unchanged rerun.
 
 ## Migration fixture
 
@@ -647,3 +660,19 @@ is the idle batch. The keep variant schedules UDP keepalives from outgoing
 traffic with jitter. The held variant also allows up to 20 ms for a KEEP
 report. These isolate timer changes. The normal matrix uses release
 binaries without classifier logging.
+
+## Periodic traffic during one-way UDP transfers
+
+`python3 -B interop/heartbeat.py out.csv 3` uses a hybrid session with
+CC, one port and a nominal 250 ms keepalive. After one small echo the
+sender delivers 128 unique 1,200-byte messages at 32 ms intervals. The
+client then asks for another echo. Each trial checks payloads, sequence
+numbers, the session ID, client port and upstream socket. The four pairs
+run concurrently. Upload and download trials use separate sessions.
+
+The `small_up` and `small_down` columns count packets up to 32 bytes
+during the one-way phase. These are wire lengths. A delivery report can
+make a keepalive larger. `gap_up_ms` includes the start and end of the
+phase, so a row with zero small packets reports the full duration. The
+baseline recorded this count without requiring a short packet. Downloads
+in the keep batch and later must have at least one.

@@ -180,6 +180,8 @@ impl Client {
     }
 }
 
+mod heartbeat;
+
 fn exchange(
     app: &UdpSocket,
     wires: &[UdpSocket],
@@ -190,27 +192,12 @@ fn exchange(
 ) -> R<()> {
     let wire = &wires[0];
     let addr = wire.peer_addr()?;
-    let mut last = Instant::now();
-    let mut missed = 0;
+    let mut beat = heartbeat::Beat::new(interval, Instant::now());
     let mut seq = 0u32;
     let mut buf = [0; 65536];
     while !stop.load(Ordering::Relaxed) {
         let mut idle = true;
-        if !interval.is_zero()
-            && last.elapsed()
-                >= if missed == 0 {
-                    interval
-                } else {
-                    interval.min(Duration::from_secs(1))
-                }
-        {
-            if missed >= 3 {
-                return Err("unanswered probes".into());
-            }
-            session.probe(wire)?;
-            missed += 1;
-            last = Instant::now();
-        }
+        beat.tick(session, wire)?;
         session.flush(wire, addr)?;
         // Leave further writes in the socket while one datagram is
         // waiting for credit. Keep polling feedback and other routes.
@@ -236,8 +223,7 @@ fn exchange(
                         if session.closed() {
                             return Ok(());
                         }
-                        missed = 0;
-                        last = Instant::now();
+                        beat.heard(Instant::now());
                         session.answer(wire, wire.peer_addr()?)?;
                         if *connected {
                             for (_, message) in data {

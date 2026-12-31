@@ -1,0 +1,9 @@
+client,server,case,detect_s,verify_s,search_sent,search_replies,initial_drops,verified,verify_bytes,padded_up,padded_down,max_down,verify_drops
+Go,Go,band,17.067,17.177,1589,1143,527,51,65745,18,18,1452,0
+Rust,Go,band,15.272,15.381,1407,1013,463,51,65745,18,18,1452,0
+Go,Rust,band,15.833,15.942,1470,1056,492,51,65745,18,18,1452,0
+Rust,Rust,band,15.827,15.936,1463,1053,482,51,65745,18,18,1452,0
+Go,Go,combined,27.911,28.023,2653,1903,969,51,65745,21,21,1273,0
+Rust,Go,combined,27.861,27.973,2639,1893,957,51,65745,21,21,1273,0
+Go,Rust,combined,29.678,29.786,2828,2027,1029,51,65745,21,21,1273,0
+Rust,Rust,combined,26.668,26.776,2526,1813,914,51,65745,21,21,1273,0

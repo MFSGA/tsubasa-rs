@@ -73,6 +73,17 @@ impl Path {
             .partition_point(|(_, _, tag, _)| tag.sent_total() <= confirmed);
         self.sent.get(i).map(|s| s.1)
     }
+    // An idle keepalive starts a new history of packet timing. Preserve
+    // the delivery totals, RTT, and bandwidth for the next burst.
+    pub fn rest(&mut self, now: Instant) {
+        if self
+            .sent
+            .back()
+            .is_some_and(|p| now.duration_since(p.1) > Duration::from_secs(5))
+        {
+            self.sent = VecDeque::new();
+        }
+    }
     pub fn was_long(&self, ctr: u64) -> bool {
         self.long.contains(&ctr)
     }
@@ -364,4 +375,20 @@ fn rtt_trace() {
             );
         }
     }
+}
+
+#[test]
+fn idle_keepalive_releases_only_the_old_packet_history() {
+    let mut path = Path {
+        minimum: Duration::from_millis(23),
+        ..Default::default()
+    };
+    path.record(1, &[0; 46], false);
+    let at = path.sent.back().unwrap().1;
+    let threshold = at + Duration::from_secs(5);
+    path.rest(threshold);
+    assert_eq!(path.sent.len(), 1);
+    path.rest(threshold + Duration::from_nanos(1));
+    assert_eq!(path.sent.capacity(), 0);
+    assert_eq!(path.minimum, Duration::from_millis(23));
 }

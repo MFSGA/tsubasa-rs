@@ -307,6 +307,20 @@ the appropriate connection's `receive_on`. With `StreamPeer` the
 corresponding calls are `flush` and `receive`. Single-path applications
 can keep using `update_stream` and `poll_transmit`.
 
+For a connected UDP initiator, schedule `Session::keep_open` after the
+first keepalive interval and follow `KeepOpen::again` thereafter.
+`sent_on` records the path used, if any. The call checks the last outgoing
+traffic on paths that recently carried incoming data. With compact
+headers, the most recently used path wins unless another measured route
+has a minimum RTT more than 5 ms lower. A continuous download can
+therefore still trigger keepalives. `Session::probe` sends immediately.
+
+The blocking UDP client handles this automatically. An interval of zero
+disables periodic checks. For other settings the client varies the
+interval by up to 30 percent. An incoming packet cancels missed-probe
+retries. If uploads continue without any answers, the client probes the
+peer before reconnecting.
+
 After two seconds of rest a responder rechecks which paths still have
 recent arrivals. A path is stale if its highest counter has not advanced
 for more than 20 seconds and another path advanced more than two seconds

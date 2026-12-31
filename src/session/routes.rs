@@ -1,6 +1,8 @@
 //! Per-path routing for a single authenticated session. Wire v2 §4.1 and §5.3.
 mod alarm;
 mod idle;
+mod keep;
+pub use keep::KeepOpen;
 mod select;
 mod watch;
 use super::*;
@@ -13,6 +15,7 @@ pub(super) struct Route {
     pub(super) active: bool,
     pub(super) stale: bool,
     high_at: Option<Instant>,
+    data_at: Option<Instant>,
     socket: Option<UdpSocket>,
     peer: Option<SocketAddr>,
     pub(super) path: Path,
