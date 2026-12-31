@@ -126,6 +126,7 @@ fn session(
         tx: Sender::new(sid, &send).map_err(|_| "send session")?,
         fragments: Reassembler::new(64),
         stats: Stats::default(),
+        fec: None,
     })
 }
 pub fn initiate(sock: &UdpSocket, psk: &[u8; 32]) -> R<Session> {
@@ -206,8 +207,20 @@ pub struct Session {
     rx: Receiver,
     fragments: Reassembler,
     stats: Stats,
+    fec: Option<crate::generation::Codec>,
 }
 impl Session {
+    pub fn enable_fec(&mut self) {
+        self.fec.get_or_insert_with(Default::default);
+    }
+    pub fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
+        if let Some(codec) = &mut self.fec {
+            for frame in codec.due()? {
+                sock.send_to(&self.tx.seal(&frame).map_err(|_| "seal")?, peer)?;
+            }
+        }
+        Ok(())
+    }
     pub fn closed(&self) -> bool {
         self.stats.closed
     }
@@ -261,7 +274,14 @@ impl Session {
                 report_requested: false,
                 fields: vec![],
             })?;
-            sock.send_to(&self.tx.seal(&bytes).map_err(|_| "seal")?, peer)?;
+            let frames = if let Some(codec) = &mut self.fec {
+                codec.push(bytes)?
+            } else {
+                vec![bytes]
+            };
+            for frame in frames {
+                sock.send_to(&self.tx.seal(&frame).map_err(|_| "seal")?, peer)?;
+            }
         }
         Ok(())
     }
@@ -269,6 +289,12 @@ impl Session {
         Ok(self.open_sequenced(wire)?.map(|(_, bytes)| bytes))
     }
     pub fn open_sequenced(&mut self, wire: &[u8]) -> R<Option<(u32, Vec<u8>)>> {
+        if self.fec.is_some() {
+            return Err("use receive for FEC batches".into());
+        }
+        Ok(self.receive(wire)?.pop())
+    }
+    pub fn receive(&mut self, wire: &[u8]) -> R<Vec<(u32, Vec<u8>)>> {
         let bytes = self.rx.open(wire).map_err(|_| "open")?;
         let packet = decode(&bytes)?;
         let s = &mut self.stats;
@@ -291,11 +317,33 @@ impl Session {
                 body: [2, _, ..]
             }
         );
-        match packet.frame {
-            Frame::Data { payload, seq } => Ok(Some((seq, payload.to_vec()))),
-            Frame::Fragment { seq, .. } => {
-                Ok(self.fragments.push(&packet.frame)?.map(|data| (seq, data)))
+        let mut ready = Vec::new();
+        if let Frame::Other {
+            kind: kind @ (7 | 8),
+            body,
+        } = packet.frame
+        {
+            if let Some(codec) = &mut self.fec {
+                for inner in codec.receive(kind, body)? {
+                    if let Some(item) = self.deliver(decode(&inner)?.frame)? {
+                        ready.push(item)
+                    }
+                }
+            } else if kind == 7
+                && body.len() >= 6
+                && let Some(item) = self.deliver(decode(&body[6..])?.frame)?
+            {
+                ready.push(item);
             }
+        } else if let Some(item) = self.deliver(packet.frame)? {
+            ready.push(item)
+        }
+        Ok(ready)
+    }
+    fn deliver(&mut self, frame: Frame<'_>) -> R<Option<(u32, Vec<u8>)>> {
+        match frame {
+            Frame::Data { payload, seq } => Ok(Some((seq, payload.to_vec()))),
+            Frame::Fragment { seq, .. } => Ok(self.fragments.push(&frame)?.map(|data| (seq, data))),
             _ => Ok(None),
         }
     }

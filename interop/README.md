@@ -88,3 +88,17 @@ It uses a fixed three unanswered probes for silence detection instead of
 the upstream adaptive path estimate. Authenticated session-end notices
 also trigger reconnect. The client accepts `-keepalive 15s` (0 disables
 probing) and the server accepts `-idle 120s`. Both also accept milliseconds.
+
+## Generation FEC and loss
+
+Append `-fec` to both commands. The full-header Wire v2 codec sends each
+DATA or FRAG immediately and closes a generation at 16 sources or 25 ms.
+It emits one initial repair, with a fresh seed. The receiver retains a
+16-generation window and accepts up to 128 sources and 2048-byte symbols.
+These local limits and the fixed repair policy differ from upstream.
+
+`interop/loss.py` pumps the handshake through a loopback UDP relay, warms
+up the session, then drops the first packet over 900 bytes in each direction
+during an 8192-byte exchange. The test expects exactly one byte-identical
+request and one reversed response. With FEC off, the Rust control must
+lose the fragmented request. The relay never decrypts packets.

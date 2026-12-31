@@ -22,9 +22,14 @@ pub fn run(role: &str) -> R<()> {
     if !listen.ip().is_loopback() || !dest.ip().is_loopback() || dest.port() == 0 {
         return Err("loopback addresses required".into());
     }
+    let mut fec = false;
     let mut interval = Duration::from_secs(if client { 15 } else { 120 });
     let mut options = args[4..].iter();
     while let Some(flag) = options.next() {
+        if flag == "-fec" {
+            fec = true;
+            continue;
+        }
         if flag != if client { "-keepalive" } else { "-idle" } {
             return Err("unsupported option".into());
         }
@@ -46,7 +51,7 @@ pub fn run(role: &str) -> R<()> {
         if interval.is_zero() {
             interval = Duration::from_secs(120);
         }
-        return serve(local, dest, &psk, interval);
+        return serve(local, dest, &psk, interval, fec);
     }
     local.set_nonblocking(true)?;
     let mut connected = false;
@@ -63,7 +68,10 @@ pub fn run(role: &str) -> R<()> {
             }
             wire.set_read_timeout(Some(wait))?;
             let sent = Instant::now();
-            if let Ok(session) = initiate(&wire, &psk) {
+            if let Ok(mut session) = initiate(&wire, &psk) {
+                if fec {
+                    session.enable_fec()
+                }
                 wire.set_nonblocking(true)?;
                 if let Err(e) = exchange(&local, &wire, session, interval, &mut connected) {
                     eprintln!("session ended: {e}");
@@ -83,6 +91,7 @@ fn exchange(
     interval: Duration,
     connected: &mut bool,
 ) -> R<()> {
+    let addr = wire.peer_addr()?;
     let mut last = Instant::now();
     let mut missed = 0;
     let mut seq = 0u32;
@@ -104,6 +113,7 @@ fn exchange(
             missed += 1;
             last = Instant::now();
         }
+        session.flush(wire, addr)?;
         match app.recv_from(&mut buf) {
             Ok((n, peer)) => {
                 if !*connected {
@@ -122,17 +132,17 @@ fn exchange(
         }
         match wire.recv(&mut buf) {
             Ok(n) => {
-                if let Ok(data) = session.open(&buf[..n]) {
+                if let Ok(data) = session.receive(&buf[..n]) {
                     if session.closed() {
                         return Ok(());
                     }
                     missed = 0;
                     last = Instant::now();
                     session.answer(wire, wire.peer_addr()?)?;
-                    if let Some(data) = data
-                        && *connected
-                    {
-                        app.send(&data)?;
+                    if *connected {
+                        for (_, message) in data {
+                            app.send(&message)?;
+                        }
                     }
                 }
                 idle = false;
@@ -155,7 +165,13 @@ struct Peer {
     reply: Vec<u8>,
 }
 
-fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32], timeout: Duration) -> R<()> {
+fn serve(
+    wire: UdpSocket,
+    dest: SocketAddrV4,
+    psk: &[u8; 32],
+    timeout: Duration,
+    fec: bool,
+) -> R<()> {
     use std::{collections::HashMap, net::SocketAddr, time::Instant};
     let mut peers = HashMap::<SocketAddr, Peer>::new();
     let mut seen = HashMap::<[u8; 32], Instant>::new();
@@ -183,7 +199,10 @@ fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32], timeout: Duration)
                     {
                         continue;
                     }
-                    if let Ok((reply, session)) = respond(packet, psk) {
+                    if let Ok((reply, mut session)) = respond(packet, psk) {
+                        if fec {
+                            session.enable_fec()
+                        }
                         let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
                         upstream.connect(dest)?;
                         upstream.set_nonblocking(true)?;
@@ -202,7 +221,7 @@ fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32], timeout: Duration)
                         );
                     }
                 } else if let Some(peer) = peers.get_mut(&addr)
-                    && let Ok(data) = peer.session.open(packet)
+                    && let Ok(data) = peer.session.receive(packet)
                 {
                     peer.last = Instant::now();
                     if peer.session.closed() {
@@ -210,7 +229,7 @@ fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32], timeout: Duration)
                         continue;
                     }
                     peer.session.answer(&wire, addr)?;
-                    if let Some(data) = data {
+                    for (_, data) in data {
                         let _ = peer.upstream.send(&data);
                     }
                 }
@@ -220,6 +239,7 @@ fn serve(wire: UdpSocket, dest: SocketAddrV4, psk: &[u8; 32], timeout: Duration)
             Err(e) => return Err(e.into()),
         }
         for (&addr, peer) in &mut peers {
+            peer.session.flush(&wire, addr)?;
             if let Ok(n) = peer.upstream.recv(&mut buf) {
                 peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;
                 peer.last = Instant::now();

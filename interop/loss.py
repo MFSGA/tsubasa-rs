@@ -1,0 +1,82 @@
+"""Drop one large encrypted packet in each direction without reading its contents."""
+import os
+import secrets
+import select
+import subprocess
+import time
+from contextlib import ExitStack
+
+from matrix import address, stop, udp
+
+
+def run(client, server, fec=True):
+    print(f"loss {client} -> {server} fec={fec}", flush=True)
+    env = dict(os.environ, TSUBASA_PASSWORD=secrets.token_hex(24))
+    with ExitStack() as stack:
+        app, echo, front, back, relay = [stack.enter_context(udp()) for _ in range(5)]
+        dest, remote = front.getsockname(), back.getsockname()
+        for lang, role, sock, args, flags in [
+            (server, "server", back, ["-upstream", address(echo)], ["-firewall=false"]),
+            (client, "client", front, ["-server", address(relay)], ["-calibrate=false"]),
+        ]:
+            root = "target/" if lang == "Go" else "target/release/"
+            cmd = [root + "tsubasa-" + role, "-listen", address(sock), *args]
+            if lang == "Go":
+                cmd.extend(flags)
+            if fec:
+                cmd.append("-fec")
+            sock.close()
+            proc = subprocess.Popen(cmd, env=env)
+            stack.callback(stop, proc)
+            if role == "server":
+                time.sleep(0.45)
+        app.connect(dest)
+        peer = None
+        # Pump handshakes while the binaries initialize their application sockets.
+        start = time.monotonic()
+        while time.monotonic() - start < 0.65:
+            if select.select([relay], [], [], 0.01)[0]:
+                data, addr = relay.recvfrom(65536)
+                if addr != remote:
+                    peer = addr
+                relay.sendto(data, peer if addr == remote else remote)
+        dropped = set()
+        for request in [b"warmup", bytes(range(256)) * 32]:
+            large = len(request) > 900
+            count = replies = 0
+            app.send(request)
+            deadline = time.monotonic() + (2 if fec or not large else 0.6)
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([relay, echo, app], [], [], 0.01)
+                for sock in ready:
+                    data, addr = sock.recvfrom(65536)
+                    if sock is relay:
+                        reverse = addr == remote
+                        if not reverse:
+                            peer = addr
+                        if large and len(data) > 900 and reverse not in dropped:
+                            dropped.add(reverse)
+                            continue
+                        relay.sendto(data, peer if reverse else remote)
+                    elif sock is echo:
+                        count += 1
+                        if data != request or count > 1:
+                            raise ValueError("duplicate or corrupted request")
+                        echo.sendto(request[::-1], addr)
+                    else:
+                        replies += 1
+                        if data != request[::-1] or replies > 1:
+                            raise ValueError("duplicate or corrupted reply")
+                        deadline = time.monotonic() + 0.12
+            if large and not fec:
+                if count or replies or dropped != {False}:
+                    raise ValueError("loss control did not lose request")
+            elif (count, replies) != (1, 1) or (large and len(dropped) != 2):
+                raise ValueError((len(request), count, replies, dropped))
+        print("loss check OK", flush=True)
+
+
+if __name__ == "__main__":
+    run("Rust", "Rust", False)
+    for c, s in [("Go", "Go"), ("Rust", "Go"), ("Go", "Rust"), ("Rust", "Rust")]:
+        run(c, s)
