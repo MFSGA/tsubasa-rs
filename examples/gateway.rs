@@ -25,7 +25,7 @@ async fn udp(socket: UdpSocket, mut flow: Datagram) -> io::Result<()> {
     let mut buf = vec![0; 65536];
     loop {
         tokio::select! {
-            n = socket.recv(&mut buf) => flow.send(&buf[..n?])?,
+            n = socket.recv(&mut buf) => { flow.send_if_fits(&buf[..n?])?; }
             bytes = flow.recv() => { socket.send(&bytes?).await?; }
             _ = tokio::time::sleep(Duration::from_secs(60)) => return Ok(()),
         }

@@ -257,7 +257,7 @@ impl Session {
             && data[0] & 64 != 0
             && data.len() + 28 + self.overhead() + 4 > self.wire_limit()
         {
-            return Err("QUIC packet would fragment".into());
+            return Err(crate::streams::DatagramTooLarge.into());
         }
         let packet = crate::streams::datagram_packet(token, id, data)?;
         self.send_to(sock, peer, seq, &packet)

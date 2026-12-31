@@ -35,6 +35,17 @@ const MAX_PACKETS: usize = 4096;
 const MIN_PACKET: usize = 320;
 pub(crate) const RECEIVE_SPAN: u64 = 1 << 18;
 
+/// The current packet or flow size limit rejects this datagram only.
+/// An application can continue with a smaller message on the same flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatagramTooLarge;
+impl std::fmt::Display for DatagramTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("datagram exceeds the current packet size limit")
+    }
+}
+impl std::error::Error for DatagramTooLarge {}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Opened { id: u64, target: String },
@@ -515,13 +526,11 @@ impl Connection {
     /// Queue an in-band datagram using the same clock as poll_transmit.
     pub fn send_datagram_at(&mut self, id: u64, data: &[u8], now: Instant) -> R<()> {
         let s = self.streams.get(&id).ok_or("unknown stream")?;
-        if self.closed
-            || !s.opened
-            || s.finished
-            || data.len() + 64 > self.mtu
-            || self.frames >= MAX_PACKETS
-        {
+        if self.closed || !s.opened || s.finished || self.frames >= MAX_PACKETS {
             return Err("datagram unavailable".into());
+        }
+        if data.len() > self.mtu.saturating_sub(64) {
+            return Err(DatagramTooLarge.into());
         }
         let mut f = vec![10];
         numbers(&mut f, &[id, data.len() as u64]);
@@ -1362,8 +1371,11 @@ impl Connection {
 }
 
 pub(crate) fn datagram_packet(token: u32, id: u64, data: &[u8]) -> R<Vec<u8>> {
-    if id == 0 || id > i64::MAX as u64 || data.len() > 65507 {
+    if id == 0 || id > i64::MAX as u64 {
         return Err("invalid UDP flow".into());
+    }
+    if data.len() > 65507 {
+        return Err(DatagramTooLarge.into());
     }
     let mut p = vec![1];
     p.extend(token.to_be_bytes());

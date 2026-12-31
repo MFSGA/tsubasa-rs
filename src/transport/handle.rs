@@ -174,6 +174,21 @@ impl AsyncWrite for Stream {
     }
 }
 impl Datagram {
+    /// Best-effort forwarding, as in the Go relay. Return false if a
+    /// single oversized message was dropped. Keep terminal errors visible.
+    pub fn send_if_fits(&self, data: &[u8]) -> io::Result<bool> {
+        match self.send(data) {
+            Ok(()) => Ok(true),
+            Err(e)
+                if e.get_ref()
+                    .is_some_and(|cause| cause.is::<crate::streams::DatagramTooLarge>()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Queue one message on the negotiated packet or inline path.
     pub fn send(&self, data: &[u8]) -> io::Result<()> {
         let Handle { peer, id } = &self.0;
@@ -185,20 +200,20 @@ impl Datagram {
         if state.link.session().separate_datagrams() {
             let token = state.link.connection().token();
             let seq = state.seq;
-            state.seq = seq.wrapping_add(1);
             let remote = state.remote;
-            state
-                .link
-                .session_mut()
-                .send_stream_datagram(
-                    peer.socket.upgrade().ok_or_else(closed)?.as_ref(),
-                    remote,
-                    seq,
-                    token,
-                    *id,
-                    data,
-                )
-                .map_err(protocol)?;
+            let result = state.link.session_mut().send_stream_datagram(
+                peer.socket.upgrade().ok_or_else(closed)?.as_ref(),
+                remote,
+                seq,
+                token,
+                *id,
+                data,
+            );
+            // Size rejection happens before emitting or queuing any frame.
+            if !matches!(&result, Err(e) if e.is::<crate::streams::DatagramTooLarge>()) {
+                state.seq = seq.wrapping_add(1);
+            }
+            result.map_err(protocol)?;
         } else {
             state
                 .link

@@ -114,12 +114,17 @@ async fn datagrams_preserve_flow_boundaries_and_mode() {
             assert_eq!(msg.target, "echo.test:53");
             let Flow::Udp(mut b) = msg.flow else { panic!() };
             assert_eq!(b.recv().await.unwrap(), b"hello");
+            assert!(!b.send_if_fits(&vec![0x40; 4096]).unwrap());
+            assert!(!a.send_if_fits(&vec![0; 65508]).unwrap());
+            assert!(a.send_if_fits(b"still open").unwrap());
+            assert_eq!(b.recv().await.unwrap(), b"still open");
             for n in [0, 1, 256, 1024] {
                 b.send(&vec![7; n]).unwrap();
                 assert_eq!(a.recv().await.unwrap(), vec![7; n]);
             }
             b.reset();
             assert!(a.recv().await.is_err());
+            assert!(a.send_if_fits(b"closed").is_err());
         }
     })
     .await
@@ -285,6 +290,43 @@ async fn closing_a_client_notifies_the_peer_without_waiting_for_idle() {
         client.close();
         assert!(stream.read_u8().await.is_err());
         assert!(client.open_tcp("other:80").is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_managed_driver_releases_the_port_when_dropped() {
+    timeout(Duration::from_secs(5), async {
+        let socket = std::net::UdpSocket::bind(local()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (mut incoming, driver) =
+            Listener::prepare(socket, vec![user("a", 1)], Default::default()).unwrap();
+        let client = tokio::spawn(Client::connect(addr, user("", 1).key, Default::default()));
+        let (client, mut stream) = {
+            tokio::pin!(driver);
+            let client = tokio::select! {
+                result = &mut driver => panic!("driver stopped: {result:?}"),
+                client = client => client.unwrap().unwrap(),
+            };
+            let outgoing = client.open_tcp("example.test:7").unwrap();
+            let flow = tokio::select! {
+                result = &mut driver => panic!("driver stopped: {result:?}"),
+                message = incoming.recv() => message.unwrap().flow,
+            };
+            let Flow::Tcp(stream) = flow else { panic!() };
+            ((client, outgoing), stream)
+        };
+        // No intervening await: neither the queue nor app handles own a socket.
+        let socket = std::net::UdpSocket::bind(addr).unwrap();
+        assert!(stream.read_u8().await.is_err());
+        assert!(incoming.recv().await.is_none());
+        drop(client);
+        let (queue, driver) =
+            Listener::prepare(socket, vec![user("a", 1)], Default::default()).unwrap();
+        drop(queue);
+        driver.await.unwrap();
+        std::net::UdpSocket::bind(addr).unwrap();
     })
     .await
     .unwrap();

@@ -10,7 +10,11 @@ outside this adapter.
 ## Client
 
 Derive a key at configuration time. The password constructor runs the
-memory-hard derivation on a blocking worker. A client can open many
+memory-hard derivation on a blocking worker. The adapter shares two
+derivation slots across clients and listeners. Each worker uses 64 MiB of
+Argon2 memory and holds its slot until it finishes, even if the caller
+times out. Applications that call `keys::derive_psk` directly own their
+own concurrency limit. A client can open many
 TCP streams and UDP flows. The TCP methods return when OPEN is queued.
 A target rejected at the server is reported by subsequent I/O.
 
@@ -45,7 +49,17 @@ Interrupted application requests are never replayed by this API.
 ## Server
 
 Use `Listener::bind` or supply an already bound socket to
-`Listener::from_socket`. Each user has a unique name and derived key.
+`Listener::from_socket`. Both start a background driver. Dropping their
+listener requests cancellation. For immediate port reuse, call
+`Listener::prepare` and poll its driver and incoming queue together in the
+task that owns the service. Dropping this driver releases the sockets
+without waiting for another task to run. Closing the queue also stops it.
+
+On a UDP flow, `send_if_fits` returns `Ok(false)` for a single oversized
+message. Drop that message and keep the flow. Account for delivered
+bytes only on successful queueing. Other errors still propagate.
+
+Each user has a unique name and derived key.
 Authorize the authenticated user, network and destination at the point
 of use. Resolve domains under the same rules as other inbound requests
 and validate the resulting IP before dialing. The adapter never opens

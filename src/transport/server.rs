@@ -1,7 +1,7 @@
 use super::*;
 
-/// A listener owns its UDP receive task. Dropping it stops acceptance,
-/// releases the socket and wakes outstanding readers and writers.
+/// A listener owns its UDP receive task. Dropping it aborts the task.
+/// For synchronous socket release on owner shutdown use [Self::prepare].
 pub struct Listener {
     local: SocketAddr,
     rx: mpsc::Receiver<Incoming>,
@@ -16,6 +16,25 @@ impl Listener {
         users: Vec<User>,
         config: ServerConfig,
     ) -> io::Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        let local = socket.local_addr()?;
+        let (rx, driver) = Self::prepare(socket, users, config)?;
+        let task = runtime.spawn(driver);
+        Ok(Self { local, rx, task })
+    }
+
+    /// Prepare a listener without spawning. Poll the returned driver for
+    /// the entire lifetime of the service alongside the incoming queue.
+    /// Dropping the driver releases both socket handles and wakes flows.
+    /// The driver stops when the receiver closes.
+    pub fn prepare(
+        socket: UdpSocket,
+        users: Vec<User>,
+        config: ServerConfig,
+    ) -> io::Result<(
+        mpsc::Receiver<Incoming>,
+        impl Future<Output = io::Result<()>> + Send + 'static,
+    )> {
         config.link.validate()?;
         if config.idle.is_zero()
             || config.idle > Duration::from_secs(86400 * 7)
@@ -34,8 +53,7 @@ impl Listener {
                 return Err(invalid("duplicate Tsubasa user or key"));
             }
         }
-        let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
-        let local = socket.local_addr()?;
+        tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         prepare_wire(&socket).map_err(protocol)?;
         let rx_socket = async_socket(&socket)?;
         let (tx, rx) = mpsc::channel(256);
@@ -63,8 +81,7 @@ impl Listener {
             retired: HashMap::new(),
             signal: Arc::new(Notify::new()),
         };
-        let task = runtime.spawn(endpoint.run(rx_socket));
-        Ok(Self { local, rx, task })
+        Ok((rx, endpoint.run(rx_socket)))
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.local
@@ -294,6 +311,7 @@ impl Endpoint {
                         }
                     }
                 }
+                _ = self.tx.closed() => return Ok(()),
                 _ = self.signal.notified() => {}
                 _ = tokio::time::sleep_until(due.into()) => {}
             }

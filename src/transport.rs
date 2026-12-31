@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UdpSocket as AsyncSocket,
-    sync::{Notify, mpsc},
+    sync::{Notify, Semaphore, mpsc},
 };
 use zeroize::Zeroizing;
 
@@ -113,15 +113,36 @@ pub struct User {
     pub name: String,
     pub key: Zeroizing<[u8; 32]>,
 }
+// Each derivation uses 64 MiB. A group health check can visit hundreds of
+// previously unused proxies at once. Bound the actual work, including work
+// already running on a blocking thread when the awaiting task is cancelled.
+static DERIVATIONS: Semaphore = Semaphore::const_new(2);
+
+async fn derive_limited<T: Send + 'static>(
+    slots: &'static Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let permit = slots.acquire().await.map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(io::Error::other)
+}
+
 impl User {
+    /// At most two async adapter derivations run concurrently per process.
+    /// Waiting for a slot is cancellation-safe.
     pub async fn from_password(name: String, password: Zeroizing<String>) -> io::Result<Self> {
         if password.is_empty() {
             return Err(invalid("empty Tsubasa password"));
         }
-        let key = tokio::task::spawn_blocking(move || crate::keys::derive_psk(password.as_bytes()))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(|_| invalid("password derivation failed"))?;
+        let key = derive_limited(&DERIVATIONS, move || {
+            crate::keys::derive_psk(password.as_bytes())
+        })
+        .await?
+        .map_err(|_| invalid("password derivation failed"))?;
         Ok(Self { name, key })
     }
 }
@@ -155,3 +176,30 @@ fn async_socket(socket: &UdpSocket) -> io::Result<AsyncSocket> {
     AsyncSocket::from_std(socket.try_clone()?)
 }
 const BATCH: usize = 32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_holds_derivation_budget_until_the_worker_exits() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::spawn(derive_limited(&SLOT, move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        started.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert_eq!(SLOT.available_permits(), 0);
+        let waiting = tokio::spawn(derive_limited(&SLOT, || panic!("cancelled work ran")));
+        tokio::task::yield_now().await;
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert_eq!(derive_limited(&SLOT, || 42).await.unwrap(), 42);
+        assert_eq!(SLOT.available_permits(), 1);
+    }
+}
