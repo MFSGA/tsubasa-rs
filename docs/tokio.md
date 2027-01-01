@@ -72,6 +72,11 @@ A burst holds up to sixteen messages of at most 1,200 bytes each. Larger
 messages and inline mode use the normal send path. The flow ID, packet
 sequence and acceptance status are still tracked per datagram.
 
+On a single path, equal-sized reply data frames of 128 to 999 bytes
+on the wire can share one Linux UDP segmentation request, up to eight
+frames at a time. The receiver still gets individual datagrams. A failed
+request falls back to sending the unsent datagrams separately.
+
 The acceptance callback runs once for a locally accepted reply, even if
 the future is dropped after another task sent it. Cancelling a queued
 write before dispatch removes it without calling the callback. Keep the

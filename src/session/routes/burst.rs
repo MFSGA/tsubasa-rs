@@ -138,7 +138,12 @@ impl<'a> Burst<'a> {
             // Measure a common departure time, before the kernel handles
             // the burst. Count only packets accepted by the socket.
             let sent_at = Instant::now();
-            let (done, range) = segments::transmit(session, self.sock, addr, &self.queue, sent_at);
+            #[cfg(feature = "transport")]
+            let replies = self.replies.is_some();
+            #[cfg(not(feature = "transport"))]
+            let replies = false;
+            let (done, range) =
+                segments::transmit(session, self.sock, addr, &self.queue, sent_at, replies);
             trial = range;
             self.completed += done;
             for pkt in self.queue.drain(..done) {

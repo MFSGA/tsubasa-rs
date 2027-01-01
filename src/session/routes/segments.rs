@@ -52,8 +52,18 @@ impl State {
 
 // A UDP_SEGMENT run is a fixed stride with at most one short final
 // datagram. Tiny feedback packets and MTU changes break a run.
-fn run(packets: &[Sealed]) -> usize {
+fn run(packets: &[Sealed], small_replies: bool) -> usize {
     let size = packets[0].wire.len();
+    // Multiple UDP flows can contribute short, equal-sized data frames
+    // to the same server reply burst. Limit this path to eight frames
+    // (under 8 KiB) and never absorb a shorter packet or feedback.
+    if small_replies && (128..1000).contains(&size) && packets[0].carries {
+        return packets
+            .iter()
+            .take(8)
+            .take_while(|p| p.carries && p.wire.len() == size)
+            .count();
+    }
     let mut total = size;
     let mut count = 1;
     if size >= 1000 {
@@ -93,6 +103,7 @@ pub(super) fn transmit(
     peer: SocketAddr,
     packets: &[Sealed],
     now: Instant,
+    replies: bool,
 ) -> (usize, Option<(u64, u64)>) {
     let state = &mut session.routes.entries[0].segments;
     if !state.enabled(
@@ -102,14 +113,15 @@ pub(super) fn transmit(
     ) {
         return (burst::send_many(sock, peer, packets), None);
     }
+    let small_replies = replies && !session.initiator;
     let mut sent = 0;
     let mut trial = None;
     while sent < packets.len() {
         let tail = &packets[sent..];
-        let n = run(tail);
+        let n = run(tail, small_replies);
         if n == 1 {
             let count = (1..tail.len())
-                .find(|&i| run(&tail[i..]) > 1)
+                .find(|&i| run(&tail[i..], small_replies) > 1)
                 .unwrap_or(tail.len());
             let done = burst::send_many(sock, peer, &tail[..count]);
             sent += done;
@@ -176,13 +188,27 @@ mod tests {
 
     #[test]
     fn grouping_keeps_short_tails_and_respects_the_kernel_limit() {
-        assert_eq!(run(&packets(&[999, 999])), 1);
-        assert_eq!(run(&packets(&[1200, 1200, 1000, 1000])), 3);
-        assert_eq!(run(&packets(&[1200, 999, 1000])), 1);
-        assert_eq!(run(&packets(&[1000, 1001])), 1);
-        assert_eq!(run(&packets(&[1000; 65])), 64);
-        assert_eq!(run(&packets(&[1300; 64])), 50);
-        assert_eq!(run(&packets(&[1452; 64])), 44);
+        assert_eq!(run(&packets(&[999, 999]), false), 1);
+        assert_eq!(run(&packets(&[1200, 1200, 1000, 1000]), false), 3);
+        assert_eq!(run(&packets(&[1200, 999, 1000]), false), 1);
+        assert_eq!(run(&packets(&[1000, 1001]), false), 1);
+        assert_eq!(run(&packets(&[1000; 65]), false), 64);
+        assert_eq!(run(&packets(&[1300; 64]), false), 50);
+        assert_eq!(run(&packets(&[1452; 64]), false), 44);
+    }
+
+    #[test]
+    fn small_server_replies_require_equal_data_frames() {
+        assert_eq!(run(&packets(&[127; 2]), true), 1);
+        assert_eq!(run(&packets(&[128; 9]), true), 8);
+        assert_eq!(run(&packets(&[128; 9]), false), 1);
+        assert_eq!(run(&packets(&[999, 999, 998]), true), 2);
+        assert_eq!(run(&packets(&[128, 129, 129]), true), 1);
+        assert_eq!(run(&packets(&[1000, 999, 999]), true), 1);
+        let mut mixed = packets(&[200; 4]);
+        mixed[2].carries = false;
+        assert_eq!(run(&mixed, true), 2);
+        assert_eq!(run(&mixed[2..], true), 1);
     }
 
     fn report(n: u64, map: u128) -> [u8; 53] {
@@ -250,7 +276,7 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = rx.local_addr().unwrap();
         let ps = packets(&[64, 1200, 1200, 1150, 80, 65535, 1100, 1100]);
-        let (n, _) = transmit(&mut s, &tx, addr, &ps, Instant::now());
+        let (n, _) = transmit(&mut s, &tx, addr, &ps, Instant::now(), false);
         assert_eq!(n, 5);
         rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut buf = [0; 2048];
