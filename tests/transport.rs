@@ -134,6 +134,33 @@ async fn datagrams_preserve_flow_boundaries_and_mode() {
             assert_eq!(got, [b"".to_vec(), b"first".to_vec(), b"last".to_vec()]);
             assert_eq!(b.send_batch_if_fits(&[b"one"]).unwrap(), 1);
             assert_eq!(a.recv().await.unwrap(), b"one");
+            assert_eq!(a.send_batch_tracked(&[], &mut []).unwrap(), 0);
+            let mut short = [true; 3];
+            assert_eq!(
+                a.send_batch_tracked(batch, &mut short).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(short, [false; 3]);
+            let mut messages = vec![b"keep".to_vec()];
+            assert_eq!(b.recv_many(&mut messages, 0).await.unwrap(), 0);
+            assert!(
+                timeout(Duration::from_millis(10), b.recv_many(&mut messages, 2))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(messages, [b"keep".to_vec()]);
+            let mut accepted = [true; 4];
+            assert_eq!(a.send_batch_tracked(batch, &mut accepted).unwrap(), 3);
+            assert_eq!(accepted, [true, false, true, true]);
+            while messages.len() < 4 {
+                let before = messages.len();
+                let n = b.recv_many(&mut messages, 2).await.unwrap();
+                assert!((1..=2).contains(&n));
+                assert_eq!(messages.len(), before + n);
+            }
+            assert_eq!(messages.remove(0), b"keep");
+            messages.sort();
+            assert_eq!(messages, got);
             if mode == Datagrams::Packet {
                 // Cross both the 64-packet wire burst and the 64-input
                 // send turn. Keep delivered messages within the receiver's
@@ -142,19 +169,41 @@ async fn datagrams_preserve_flow_boundaries_and_mode() {
                 payloads.insert(58, vec![0; 12000]);
                 let mut parts: Vec<_> = payloads.iter().map(Vec::as_slice).collect();
                 parts.splice(4..4, [oversized.as_slice(); 6]);
-                assert_eq!(b.send_batch_if_fits(&parts).unwrap(), payloads.len());
-                let mut received = Vec::new();
-                for _ in 0..payloads.len() {
-                    received.push(a.recv().await.unwrap());
+                let mut expected = payloads.clone();
+                expected.sort();
+                for tracked in [false, true] {
+                    if tracked {
+                        let mut status = vec![false; parts.len()];
+                        assert_eq!(
+                            b.send_batch_tracked(&parts, &mut status).unwrap(),
+                            payloads.len()
+                        );
+                        for (i, flag) in status.iter().enumerate() {
+                            assert_eq!(*flag, !(4..10).contains(&i));
+                        }
+                    } else {
+                        assert_eq!(b.send_batch_if_fits(&parts).unwrap(), payloads.len());
+                    }
+                    let mut received = Vec::new();
+                    for _ in 0..payloads.len() {
+                        received.push(a.recv().await.unwrap());
+                    }
+                    received.sort();
+
+                    assert_eq!(received, expected);
                 }
-                received.sort();
-                payloads.sort();
-                assert_eq!(received, payloads);
             }
             b.reset();
             assert!(a.recv().await.is_err());
             assert!(a.send_if_fits(b"closed").is_err());
             assert!(a.send_batch_if_fits(&[b"closed", b"again"]).is_err());
+            let mut status = [true; 2];
+            assert!(
+                a.send_batch_tracked(&[b"closed", b"again"], &mut status)
+                    .is_err()
+            );
+            assert_eq!(status, [false, false]);
+            assert!(a.recv_many(&mut messages, 1).await.is_err());
         }
     })
     .await

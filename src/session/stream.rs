@@ -284,23 +284,36 @@ impl Session {
         seq: &mut u32,
         (token, id): (u32, u64),
         data: &[&[u8]],
+        status: Option<&mut [bool]>,
     ) -> R<usize> {
         let mut burst = routes::Burst::new(sock, peer);
         let mut accepted = 0;
-        for packet in data {
+        // Wire frames and application datagrams need not be one-to-one.
+        // Remember the last queue position required by each complete input.
+        // An oversize, failed or unvisited input never gets a position.
+        let mut ends = status.as_ref().map(|_| [usize::MAX; STREAM_BURST]);
+        let mut failure = None;
+        for (index, packet) in data.iter().enumerate() {
             let result = self.write_stream_datagram(&mut burst, *seq, token, id, packet);
             if matches!(&result, Err(e) if e.is::<crate::streams::DatagramTooLarge>()) {
                 continue;
             }
             *seq = seq.wrapping_add(1);
-            if let Err(e) = result {
-                burst.flush(self)?;
-                return Err(e);
+            if let Err(err) = result {
+                failure = Some(err);
+                break;
+            }
+            if let Some(ends) = &mut ends {
+                ends[index] = burst.tail();
             }
             accepted += 1;
         }
-        burst.flush(self)?;
-        Ok(accepted)
+        let flushed = burst.flush(self);
+        if let (Some(status), Some(ends)) = (status, &ends) {
+            burst.report(ends, status);
+        }
+        flushed?;
+        failure.map_or(Ok(accepted), Err)
     }
 
     fn write_stream_datagram(

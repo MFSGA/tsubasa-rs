@@ -7,6 +7,10 @@ pub(in crate::session) struct Burst<'a> {
     pub(in crate::session) peer: SocketAddr,
     batch: bool,
     queue: Vec<Sealed>,
+    // Queue entries completed by the local protocol, including the prefix
+    // of a short write. This follows send_one's MTU handling, not the
+    // physical byte counter in record_write.
+    completed: usize,
 }
 impl<'a> Burst<'a> {
     pub(in crate::session) fn new(sock: &'a UdpSocket, peer: SocketAddr) -> Self {
@@ -15,6 +19,7 @@ impl<'a> Burst<'a> {
             peer,
             batch: true,
             queue: Vec::new(),
+            completed: 0,
         }
     }
 
@@ -92,6 +97,18 @@ impl<'a> Burst<'a> {
         }
     }
 
+    #[cfg(feature = "transport")]
+    pub(in crate::session) fn tail(&self) -> usize {
+        self.completed + self.queue.len()
+    }
+
+    #[cfg(feature = "transport")]
+    pub(in crate::session) fn report(&self, ends: &[usize], status: &mut [bool]) {
+        for (flag, &end) in status.iter_mut().zip(ends) {
+            *flag = end <= self.completed;
+        }
+    }
+
     pub(in crate::session) fn flush(&mut self, session: &mut Session) -> R<()> {
         #[cfg(target_os = "linux")]
         let mut trial = None;
@@ -103,6 +120,7 @@ impl<'a> Burst<'a> {
             let sent_at = Instant::now();
             let (done, range) = segments::transmit(session, self.sock, addr, &self.queue, sent_at);
             trial = range;
+            self.completed += done;
             for pkt in self.queue.drain(..done) {
                 session.record_write(0, pkt, sent_at);
             }
@@ -111,6 +129,7 @@ impl<'a> Burst<'a> {
         // using the original per-datagram MTU and socket error handling.
         for pkt in self.queue.drain(..) {
             session.send_one(0, self.sock, self.peer, pkt)?;
+            self.completed += 1;
         }
         #[cfg(target_os = "linux")]
         if let Some(range) = trial {
@@ -143,6 +162,38 @@ pub(super) fn send_many(sock: &UdpSocket, peer: SocketAddr, packets: &[Sealed]) 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn failed_flush_preserves_only_the_completed_prefix() {
+        let (mut session, _) = migration::streams_pair();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut burst = Burst::new(&tx, rx.local_addr().unwrap());
+        let data = vec![15, 0, 1, 0, 0, 0, 1, 1];
+        session.routes.entries[0].peer = None;
+        burst.write(&mut session, 0, data.clone(), true).unwrap();
+        let first = burst.tail();
+        assert_eq!(first, 1);
+        // One complete message and the first fragment of the next have
+        // already left when the second fragment hits the failing socket.
+        burst.write(&mut session, 0, data.clone(), true).unwrap();
+        burst.flush(&mut session).unwrap();
+        assert_eq!(burst.completed, 2);
+
+        // Sending to port zero produces a terminal error on Linux. Draining
+        // the queue on error must not mark those frames as accepted.
+        session.routes.entries[0].peer = Some("127.0.0.1:0".parse().unwrap());
+        burst.write(&mut session, 0, data.clone(), true).unwrap();
+        let second = burst.tail();
+        burst.write(&mut session, 0, data, true).unwrap();
+        let last = burst.tail();
+        assert!(burst.flush(&mut session).is_err());
+        assert!(burst.queue.is_empty());
+        let mut flags = [true; 4];
+        burst.report(&[first, second, last, usize::MAX], &mut flags);
+        assert_eq!(flags, [true, false, false, false]);
+    }
 
     #[test]
     fn partial_batch_retries_only_the_suffix_and_counts_emitted_bytes() {
@@ -177,6 +228,14 @@ mod tests {
         let emitted = (first.len() + last.len()) as u64;
         assert_eq!(session.outgoing.wire - before.0, emitted);
         assert_eq!(session.routes.traffic - before.1, emitted);
+        #[cfg(feature = "transport")]
+        {
+            // EMSGSIZE is a nonterminal path MTU signal in send_one. The
+            // application accepted all three, but only two reached the wire.
+            let mut flags = [false; 3];
+            burst.report(&[1, 2, 3], &mut flags);
+            assert_eq!(flags, [true; 3]);
+        }
         // Ordinary datagram accounting excludes Streams.
         assert_eq!(session.datagram_stats().wire_bytes, 0);
         let mut buf = [0; 2048];

@@ -66,6 +66,21 @@ One empty slice in the batch sends one empty datagram. An empty batch
 sends nothing. After a socket error some messages may already have
 left the host, so do not retry the entire batch.
 
+Use `Datagram::send_batch_tracked` when each message needs separate
+accounting. Supply a mutable boolean slice with one entry per input.
+The call overwrites the slice, including when it returns an error.
+Count only entries marked true. They indicate local acceptance, including
+inline queueing. As with `send_if_fits`, a protocol size rejection gives
+false, while a kernel `EMSGSIZE` signal updates the path MTU and still
+counts as local acceptance. Only the wire byte counters exclude those
+unsent frames. After a terminal error a false entry can describe a
+partially emitted message. Do not use these flags as delivery receipts.
+
+`Datagram::recv_many` appends up to the requested number of whole
+messages to a reusable vector. It waits only for the first one, leaves
+the rest in order and returns the number appended. A zero limit returns
+immediately. The caller still applies routing and policy per message.
+
 The [gateway](../examples/gateway.rs) awaits the first packet and uses
 `try_recv` to collect the rest without waiting. On Linux, eligible
 single-path packet flows share the Streams sender's UDP segmentation

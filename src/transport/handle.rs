@@ -193,18 +193,42 @@ impl Datagram {
     /// number accepted, including any still queued by the inline mode.
     /// A socket error can follow a partially sent batch. Do not resend it.
     pub fn send_batch_if_fits(&self, data: &[&[u8]]) -> io::Result<usize> {
+        self.send_batch(data, None)
+    }
+
+    /// Like [Self::send_batch_if_fits], recording local acceptance for each
+    /// input, even when a later send fails. The slices must have equal lengths.
+    /// Protocol size rejection, an incomplete write on terminal error or
+    /// an unattempted message gives false. Do not retry a partial message.
+    /// As for [Self::send_if_fits], local acceptance includes inline queueing
+    /// and nonterminal path MTU feedback (`EMSGSIZE`). It is not a delivery
+    /// receipt.
+    pub fn send_batch_tracked(&self, data: &[&[u8]], accepted: &mut [bool]) -> io::Result<usize> {
+        accepted.fill(false);
+        if accepted.len() != data.len() {
+            return Err(invalid("expected one status per datagram"));
+        }
+        self.send_batch(data, Some(accepted))
+    }
+
+    fn send_batch(&self, data: &[&[u8]], status: Option<&mut [bool]>) -> io::Result<usize> {
         let mut accepted = 0;
+        let mut flags = status.map(|s| s.chunks_mut(crate::session::STREAM_BURST));
         // Release the peer lock between scheduling turns, even if an
         // application hands us a much larger backlog.
         for batch in data.chunks(crate::session::STREAM_BURST) {
-            accepted += self.send_ready(batch)?;
+            accepted += self.send_ready(batch, flags.as_mut().and_then(Iterator::next))?;
         }
         Ok(accepted)
     }
 
-    fn send_ready(&self, data: &[&[u8]]) -> io::Result<usize> {
+    fn send_ready(&self, data: &[&[u8]], status: Option<&mut [bool]>) -> io::Result<usize> {
         if let [one] = data {
-            return self.send_if_fits(one).map(usize::from);
+            let sent = self.send_if_fits(one)?;
+            if let Some(flags) = status {
+                flags[0] = sent;
+            }
+            return Ok(usize::from(sent));
         }
         let Handle { peer, id } = &self.0;
         let mut state = peer.lock();
@@ -214,9 +238,16 @@ impl Datagram {
         }
         if !state.link.session().separate_datagrams() {
             drop(state);
-            return data
-                .iter()
-                .try_fold(0, |n, p| Ok(n + usize::from(self.send_if_fits(p)?)));
+            let mut status = status;
+            let mut accepted = 0;
+            for (i, packet) in data.iter().enumerate() {
+                let sent = self.send_if_fits(packet)?;
+                if let Some(flags) = &mut status {
+                    flags[i] = sent;
+                }
+                accepted += usize::from(sent);
+            }
+            return Ok(accepted);
         }
         let socket = peer.socket.upgrade().ok_or_else(closed)?;
         let State {
@@ -225,7 +256,7 @@ impl Datagram {
         let token = link.connection().token();
         let result =
             link.session_mut()
-                .send_stream_batch(&socket, *remote, seq, (token, *id), data);
+                .send_stream_batch(&socket, *remote, seq, (token, *id), data, status);
         peer.schedule();
         result.map_err(protocol)
     }
@@ -269,13 +300,42 @@ impl Datagram {
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
+
+    /// Append up to `limit` whole messages, waiting for the first only.
+    /// A zero limit returns immediately. Cancelling while pending takes no
+    /// messages. End of stream is reported as in [Self::recv].
+    pub async fn recv_many(&mut self, out: &mut Vec<Vec<u8>>, limit: usize) -> io::Result<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        std::future::poll_fn(|cx| {
+            self.poll_incoming(cx, |queue| {
+                let count = limit.min(queue.len());
+                if count == 0 {
+                    return None;
+                }
+                out.extend(queue.drain(..count));
+                Some(count)
+            })
+        })
+        .await
+    }
+
     /// Receive one datagram from a custom Stream implementation. A pending
     /// call records the current task's waker without consuming a message.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Vec<u8>>> {
+        self.poll_incoming(cx, VecDeque::pop_front)
+    }
+
+    fn poll_incoming<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        take: impl FnOnce(&mut VecDeque<Vec<u8>>) -> Option<T>,
+    ) -> Poll<io::Result<T>> {
         let mut state = self.0.peer.lock();
         let channel = state.channel(self.0.id)?;
-        if let Some(packet) = channel.incoming.pop_front() {
-            return Poll::Ready(Ok(packet));
+        if let Some(data) = take(&mut channel.incoming) {
+            return Poll::Ready(Ok(data));
         }
         if channel.eof {
             return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
