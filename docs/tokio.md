@@ -78,6 +78,14 @@ Record its length first, then call
 The original contents and capacity are restored on return, error or
 cancellation. Framing still writes into a separate packet buffer.
 
+On Linux, a sending thread can retain up to 15 spare packet buffers of
+at most 2,048 bytes each, in addition to one per session. Only completed
+writes contribute to this pool. The spares have zero length and are
+reinitialized before use. The thread can also reuse the storage of one
+empty reply queue and one empty packet batch. These retain no messages,
+callbacks or references to a peer. None of this storage is shared between
+threads during dispatch.
+
 On a single path, equal-sized reply data frames of 128 to 999 bytes
 on the wire can share one Linux UDP segmentation request, up to eight
 frames at a time. The receiver still gets individual datagrams. A failed

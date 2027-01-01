@@ -16,6 +16,19 @@ use super::*;
 use crate::{auth::PATHS, path::Path};
 use std::time::{Duration, Instant};
 
+const MAX_REUSABLE_WIRE: usize = 2048;
+
+// A Linux burst can hold several prepared packets at once. Keep the
+// overflow on the worker, independent of the number of idle peers.
+// Fifteen spare allocations plus the session buffer cover 16 replies.
+#[cfg(target_os = "linux")]
+const SPARES: usize = 15;
+#[cfg(target_os = "linux")]
+thread_local! {
+    static SENT_BUFFERS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[derive(Default)]
 pub(super) struct Route {
     pub(super) open: bool,
@@ -430,8 +443,20 @@ impl Session {
     }
 
     pub(super) fn start_packet(&mut self, size: usize) -> R<Vec<u8>> {
+        let buffer = std::mem::take(&mut self.routes.wire_buffer);
+        #[cfg(target_os = "linux")]
+        let buffer =
+            if buffer.capacity() == 0 && size <= MAX_REUSABLE_WIRE - self.tx.header_len() - 16 {
+                SENT_BUFFERS
+                    .try_with(|pool| pool.borrow_mut().pop())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                buffer
+            };
         self.tx
-            .start_packet(std::mem::take(&mut self.routes.wire_buffer), size)
+            .start_packet(buffer, size)
             .map_err(|_| "packet bounds".into())
     }
 
@@ -521,8 +546,20 @@ impl Session {
         r.path.record_at(ctr, &wire, carries, now);
         // Retain one ordinary MTU-sized buffer. Large probes and bursts
         // must not multiply the idle memory cost per peer.
-        if wire.capacity() <= 2048 && wire.capacity() > self.routes.wire_buffer.capacity() {
-            self.routes.wire_buffer = wire;
+        if wire.capacity() <= MAX_REUSABLE_WIRE {
+            if wire.capacity() > self.routes.wire_buffer.capacity() {
+                self.routes.wire_buffer = wire;
+            } else {
+                #[cfg(target_os = "linux")]
+                let _ = SENT_BUFFERS.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < SPARES {
+                        let mut spare = wire;
+                        spare.clear();
+                        pool.push(spare);
+                    }
+                });
+            }
         }
         if frame.flags & 0x40 != 0 {
             self.routes.asked(id, now);
@@ -562,6 +599,35 @@ mod tests {
         let large = session.seal_for_send(0, vec![0; 4096], false).unwrap();
         session.record_write(0, large, now);
         assert_eq!(session.routes.wire_buffer.capacity(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spare_storage_is_bounded_and_reinitialised_between_peers() {
+        SENT_BUFFERS.with(|pool| pool.borrow_mut().clear());
+        let (mut a, mut b) = migration::streams_pair();
+        let now = Instant::now();
+        let frames: Vec<_> = (0..SPARES + 3)
+            .map(|_| a.seal_for_send(0, vec![0; 1200], false).unwrap())
+            .collect();
+        for frame in frames {
+            a.record_write(0, frame, now);
+        }
+        let old = SENT_BUFFERS.with(|pool| {
+            let pool = pool.borrow();
+            assert_eq!(pool.len(), SPARES);
+            assert!(
+                pool.iter()
+                    .all(|buf| buf.is_empty() && buf.capacity() <= MAX_REUSABLE_WIRE)
+            );
+            pool.last().unwrap().as_ptr()
+        });
+        let large = b.start_packet(4096).unwrap();
+        assert_ne!(large.as_ptr(), old);
+        let next = b.start_packet(128).unwrap();
+        assert_eq!(next.as_ptr(), old);
+        assert_eq!(next, vec![0; b.tx.header_len()]);
+        SENT_BUFFERS.with(|pool| assert_eq!(pool.borrow().len(), SPARES - 1));
     }
 
     #[test]

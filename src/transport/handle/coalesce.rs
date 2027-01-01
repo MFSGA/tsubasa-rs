@@ -48,6 +48,13 @@ pub(in crate::transport) struct Replies {
     jobs: Mutex<Vec<Arc<Job>>>,
 }
 
+// Multiple senders can refill the peer queue while a batch is dispatched.
+// Exchange it with an empty allocation from this thread. No jobs,
+// callbacks or buffers survive the drain.
+thread_local! {
+    static JOBS: std::cell::Cell<Vec<Arc<Job>>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 impl Replies {
     pub(in crate::transport) fn observe(&self, state: &State) {
         // A stale hint can cost a scheduling turn. It does not authorize
@@ -93,7 +100,8 @@ impl Replies {
     }
 
     fn flush(&self, peer: &Shared, state: &mut State) {
-        let mut jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
+        let spare = JOBS.try_with(std::cell::Cell::take).unwrap_or_default();
+        let mut jobs = std::mem::replace(&mut *self.jobs.lock().unwrap(), spare);
         // A reset affects only that flow. Keep all other jobs in order.
         for i in (0..jobs.len()).rev() {
             if let Err(error) = state.check_datagram(jobs[i].id) {
@@ -124,9 +132,11 @@ impl Replies {
             &mut receipts[..jobs.len()],
         );
         peer.after_packet(state);
-        for (job, (sent, result)) in jobs.into_iter().zip(receipts) {
+        for (job, (sent, result)) in jobs.drain(..).zip(receipts) {
             job.complete(sent, result.map_err(protocol));
         }
+        debug_assert!(jobs.is_empty());
+        let _ = JOBS.try_with(|slot| slot.set(jobs));
     }
 }
 

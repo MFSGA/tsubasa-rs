@@ -281,3 +281,42 @@ async fn cancellation_on_another_thread_matches_what_reached_the_socket() {
     .await
     .unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn only_empty_allocations_survive_a_reply_turn() {
+    timeout(Duration::from_secs(8), async {
+        let (_listener, _client, mut a) = flows(Datagrams::Packet).await;
+        let (_other_listener, _other_client, mut b) = flows(Datagrams::Packet).await;
+        let (remote, local) = &mut a[0];
+        let mut first = vec![17; 1200];
+        local
+            .send_coalesced_buffer_if_fits(&mut first, || {})
+            .await
+            .unwrap();
+        assert_eq!(remote.recv().await.unwrap(), first);
+        let allocation = JOBS.with(|slot| {
+            let jobs = slot.take();
+            assert!(jobs.is_empty() && jobs.capacity() > 0);
+            let ptr = jobs.as_ptr() as usize;
+            slot.set(jobs);
+            ptr
+        });
+        let (other_remote, other_local) = &mut b[0];
+        other_local
+            .send_coalesced_if_fits(b"short", || {})
+            .await
+            .unwrap();
+        assert_eq!(other_remote.recv().await.unwrap(), b"short");
+        {
+            let jobs = other_local.0.peer.replies.jobs.lock().unwrap();
+            assert!(jobs.is_empty());
+            assert_eq!(jobs.as_ptr() as usize, allocation);
+        }
+        JOBS.with(|slot| assert!(slot.take().is_empty()));
+        local.send_coalesced_if_fits(&[], || {}).await.unwrap();
+        assert!(remote.recv().await.unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}

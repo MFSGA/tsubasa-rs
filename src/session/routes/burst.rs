@@ -24,6 +24,14 @@ pub(in crate::session) struct Burst<'a> {
     #[cfg(feature = "transport")]
     replies: Option<Replies<'a>>,
 }
+
+// Reuse only empty storage between synchronous reply bursts on this
+// thread. A peer never inherits another peer's packets or send results.
+#[cfg(feature = "transport")]
+thread_local! {
+    static FRAMES: std::cell::Cell<Vec<Sealed>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 impl<'a> Burst<'a> {
     pub(in crate::session) fn new(sock: &'a UdpSocket, peer: SocketAddr) -> Self {
         Self {
@@ -212,6 +220,7 @@ impl Session {
         assert!(results.len() <= STREAM_BURST);
         let mut owners = [0; STREAM_BURST];
         let mut burst = Burst::new(sock, peer);
+        burst.queue = FRAMES.try_with(std::cell::Cell::take).unwrap_or_default();
         burst.replies = Some(Replies {
             current: 0,
             owners: &mut owners,
@@ -233,7 +242,11 @@ impl Session {
         }
         // A control message after the data can fail without undoing any
         // successful writes. Preserve the local acceptance bit.
-        if let Err(error) = burst.flush(self)
+        let status = burst.flush(self);
+        if burst.queue.is_empty() {
+            let _ = FRAMES.try_with(|slot| slot.set(burst.queue));
+        }
+        if let Err(error) = status
             && let Some((_, result)) = results.last_mut()
             && result.is_ok()
         {
@@ -272,6 +285,12 @@ mod tests {
             data.into_iter(),
             &mut results,
         );
+        // Neither a rejected input nor a successful write may leave
+        // an owned frame in the worker's scratch space.
+        FRAMES.with(|slot| {
+            let frames = slot.take();
+            assert!(frames.is_empty() && frames.capacity() >= 2);
+        });
         assert_eq!(seq, 3);
         assert_eq!(
             results.map(|(sent, r)| (sent, r.is_ok())),
