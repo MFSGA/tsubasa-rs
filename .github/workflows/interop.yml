@@ -12,6 +12,7 @@ on:
       - 'interop/*.go'
       - 'interop/*.sh'
       - 'interop/*.rev'
+      - 'interop/udp-forward/**'
       - '.github/workflows/interop.yml'
       - 'rust-toolchain.toml'
       - 'Cargo.toml'
@@ -56,6 +57,7 @@ jobs:
         run: |
           rustup show active-toolchain
           python3 -m pip install jsonschema==4.26.0
+          python3 -B interop/udp-forward/test_compare.py
           ./interop/batch.sh ci core
           TSUBASA_TEST_LAST=1 python3 -B interop/streams.py target/align/ci/priority.csv
           {

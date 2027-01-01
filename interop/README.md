@@ -667,6 +667,14 @@ done
 Read the [sample results](results/main/chimera-linux/README.md) for the
 measured revisions and coverage.
 
+### Measure UDP forwarding under load
+
+The [Linux loopback benchmark](udp-forward/README.md) runs the four Go/Rust
+pairings alongside each client connected to two Chimera Server builds.
+It checks payloads and per-flow source ports, separates warmup from traffic,
+and reports latency percentiles, throughput, server CPU per echo and RSS.
+Use the same client and CPU limits for both versions of a server.
+
 ### Compare a staged upgrade
 
 Save the old and new Chimera executables separately. Set the four paths

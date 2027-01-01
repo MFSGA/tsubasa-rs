@@ -123,6 +123,12 @@ def endpoint(kind, role, root, port, target, app, password, options):
     elif kind == "Chimera":
         cmd = [options.chimera_server.resolve(), "-c", path]
         settings = chimera_config(settings, target)
+        if getattr(options, "chimera_stats", False):
+            settings["policy"] = {
+                "levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True, "statsUserOnline": True}},
+                "system": {"statsInboundUplink": True, "statsInboundDownlink": True,
+                           "statsOutboundUplink": True, "statsOutboundDownlink": True},
+            }
     else:
         raise ValueError(kind)
     cpus = options.client_cpus if client else options.server_cpus
