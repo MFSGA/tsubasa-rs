@@ -20,7 +20,7 @@
 
 ハイブリッドハンドシェイク、短縮ヘッダーと短縮レポート、適応型 FEC、
 経路に応じたパケットサイズの調整、マルチパス送信のスケジューリングに対応しています。
-比較対象は [Go 版 314.72 の f0c1994](https://github.com/AFK-in-RL/tsubasa/commit/f0c19946f2ce6b158b6e3947b3864690c0090113) です。
+比較対象は [Go 版の main ブランチ（c3939fd）](https://github.com/AFK-in-RL/tsubasa/commit/c3939fd228dc0a5829086b379cc5e8ffddf6b4f8) です。
 本プロジェクトは実験段階です。使用前に[検証範囲と制限](PRODUCTION-READINESS.md)を
 確認してください。TUN モードは対象外です。
 
@@ -132,7 +132,7 @@ Go 1.27.5 が加わります。Nix を使わない環境では、rustup が `rus
 
 ## 謝辞とライセンス
 
-[プロトコル仕様](https://github.com/AFK-in-RL/tsubasa/blob/f0c19946f2ce6b158b6e3947b3864690c0090113/PROTOCOL.md)
+[プロトコル仕様](https://github.com/AFK-in-RL/tsubasa/blob/c3939fd228dc0a5829086b379cc5e8ffddf6b4f8/PROTOCOL.md)
 と Go の参照実装を公開した [AFK-in-RL と Tsubasa のコントリビューター](https://github.com/AFK-in-RL/tsubasa)
 に感謝します。本プロジェクトは独立して保守されています。
 

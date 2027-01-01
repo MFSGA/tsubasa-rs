@@ -20,7 +20,7 @@ routing and dialing.
 
 The implementation supports hybrid handshakes, short headers and reports,
 adaptive FEC, link sizing and multipath scheduling. The reference is
-[Go 314.72 at f0c1994](https://github.com/AFK-in-RL/tsubasa/commit/f0c19946f2ce6b158b6e3947b3864690c0090113).
+[Go main at c3939fd](https://github.com/AFK-in-RL/tsubasa/commit/c3939fd228dc0a5829086b379cc5e8ffddf6b4f8).
 This is experimental software. See [coverage and limits](PRODUCTION-READINESS.md)
 before using it. TUN is outside the project's scope.
 
@@ -133,7 +133,7 @@ channel in that file to the version reported by `nix develop -c rustc -V`.
 ## Acknowledgements and license
 
 Thanks to [AFK-in-RL and the Tsubasa contributors](https://github.com/AFK-in-RL/tsubasa)
-for publishing the [protocol](https://github.com/AFK-in-RL/tsubasa/blob/f0c19946f2ce6b158b6e3947b3864690c0090113/PROTOCOL.md)
+for publishing the [protocol](https://github.com/AFK-in-RL/tsubasa/blob/c3939fd228dc0a5829086b379cc5e8ffddf6b4f8/PROTOCOL.md)
 and Go reference implementation. This repository is maintained independently.
 
 The project uses the same [PolyForm Noncommercial License 1.0.0](LICENSE)

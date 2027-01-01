@@ -140,3 +140,50 @@ fn return_releases_only_the_reported_prefix_of_a_send_phase() {
         assert_eq!(p.phases.len(), usize::from(n < 6));
     }
 }
+
+#[test]
+fn resumed_rate_ignores_overtaken_reports_but_reacts_to_a_real_queue() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    let trip = ms(60);
+    let mut p = Pacer::default();
+    p.start_at(start);
+    p.seed_resume(trip);
+    p.resume(Estimate {
+        rate: 10e6,
+        rtt: trip,
+        ..Default::default()
+    });
+    p.offer(1 << 20, start);
+    let sent = [0, 100, 140, 160].map(|t| start + ms(t));
+    let tags = sent.map(|at| p.tag(1200, trip, at));
+    let report = |p: &mut Pacer, i: usize, seen: u64, returned: u64| {
+        let tag = tags[i];
+        let mut wire = [0; 37];
+        let n = tag.number;
+        let (fields, _) = wire[1..33].as_chunks_mut::<8>();
+        for (field, value) in fields.iter_mut().zip([n, n, n * 1200, seen * 1000]) {
+            *field = value.to_be_bytes();
+        }
+        let now = start + ms(returned);
+        p.report(tag, &wire, sent[i], now, now - sent[i], None);
+    };
+
+    // The second report establishes a 30 ms forward delay. The first
+    // has already been overtaken and must not raise the trial's worst RTT.
+    report(&mut p, 1, 130, 160);
+    report(&mut p, 0, 100, 170);
+    assert_eq!(p.baseline.number, 2);
+    assert_eq!(p.forward_queue, Duration::ZERO);
+    report(&mut p, 1, 130, 190);
+    assert_eq!(p.flight(), (2400, 2400));
+    report(&mut p, 2, 170, 200);
+    assert_eq!(p.status(), ResumeStatus::Trial);
+    assert!(!p.model.filled());
+
+    // A fresh report now measures 100 ms forward at a low delivery rate.
+    report(&mut p, 3, 260, 290);
+    assert_eq!(p.forward_queue, ms(70));
+    assert_eq!(p.status(), ResumeStatus::Retreated);
+    assert!(p.model.filled());
+}
