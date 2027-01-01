@@ -27,11 +27,14 @@ def usage(process):
     return cpu, peak
 
 
-def wait_for_port(process, port, protocol):
+def wait_for_port(process, port, protocol, ready=None):
     end = time.monotonic() + 20
     while time.monotonic() < end:
         if process.poll() is not None:
             raise RuntimeError(f"peer exited with {process.returncode}")
+        if ready is not None and not ready.is_file():
+            time.sleep(0.02)
+            continue
         for path in (f"/proc/net/{protocol}", f"/proc/net/{protocol}6"):
             if not Path(path).exists():
                 continue
@@ -40,7 +43,7 @@ def wait_for_port(process, port, protocol):
                 if int(fields[1].split(":")[-1], 16) == port and fields[3] == ("0A" if protocol == "tcp" else "07"):
                     return
         time.sleep(0.02)
-    raise TimeoutError(f"peer failed to bind {protocol}")
+    raise TimeoutError(f"peer did not finish starting its {protocol} listener")
 
 
 def config(role, port, password):
@@ -119,14 +122,16 @@ def endpoint(kind, role, root, port, target, app, password, options):
 
 @contextmanager
 def running(kind, role, work, cmd, port, password, env=None, protocol=None):
+    ready = None
+    if kind == "Mihomo":
+        # The listener binds before tunnel.OnRunning. The post-up hook
+        # runs after hub.Parse and writes only in this endpoint's fresh cwd.
+        ready = work / "mihomo.ready"
+        cmd = [*cmd, "-post-up", ": > mihomo.ready"]
     with (work / "run.log").open("w+") as log:
         process = subprocess.Popen(cmd, cwd=work, env=env, stdout=log, stderr=log)
         try:
-            wait_for_port(process, port, protocol or ("tcp" if role == "client" else "udp"))
-            if kind == "Mihomo":
-                # hub/executor binds before loading providers, runtime.GC and
-                # tunnel.OnRunning. A bound listener can still drop requests.
-                time.sleep(0.15)
+            wait_for_port(process, port, protocol or ("tcp" if role == "client" else "udp"), ready)
             yield process
             if process.poll() is not None:
                 raise RuntimeError(f"{kind} {role} exited unexpectedly")

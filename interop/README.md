@@ -556,9 +556,10 @@ The regular core suite runs one round of each Go and Rust combination.
   outbound dials to the local test address. The upstream UDP relay
   commands are tested separately by the UDP matrix.
 * Mihomo runs as an unmodified executable. The client uses SOCKS5 and
-  the server permits only the destination IP and port. The runner allows
-  150 ms after binding for Mihomo to finish loading providers and start
-  forwarding. It uses fresh credentials in a temporary directory.
+  the server permits only the destination IP and port. Mihomo can bind
+  before it starts forwarding. The runner waits for both the listener
+  and a file written by Mihomo's `-post-up` hook in its fresh temporary
+  directory. The first exchange uses fresh credentials and is never retried.
 * Each connection returns bytes inverted by the destination. The runner
   checks all payloads and UDP sequence numbers. No application retries
   are made. `first_ms` includes a five-byte request after the listener
