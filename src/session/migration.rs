@@ -320,13 +320,22 @@ impl<K: Eq> StreamPeer<K> {
 
 #[cfg(test)]
 pub(super) fn streams_pair() -> (Session, Session) {
+    handshake_pair(false)
+}
+
+#[cfg(test)]
+pub(crate) fn handshake_pair(packets: bool) -> (Session, Session) {
     let a = UdpSocket::bind("127.0.0.1:0").unwrap();
     let b = UdpSocket::bind("127.0.0.1:0").unwrap();
     a.connect(b.local_addr().unwrap()).unwrap();
     b.connect(a.local_addr().unwrap()).unwrap();
     b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let worker = std::thread::spawn(move || {
-        let mut hs = HybridResponder::with_streams();
+        let mut hs = if packets {
+            HybridResponder::with_stream_datagrams(true)
+        } else {
+            HybridResponder::with_streams()
+        };
         let mut buf = [0; 601];
         loop {
             let n = b.recv(&mut buf).unwrap();
@@ -343,7 +352,13 @@ pub(super) fn streams_pair() -> (Session, Session) {
             }
         }
     });
-    let client = HybridCache::default().dial_streams(&a, &[9; 32]).unwrap();
+    let mut cache = HybridCache::default();
+    let client = if packets {
+        cache.dial_datagrams(&a, &[9; 32], true)
+    } else {
+        cache.dial_streams(&a, &[9; 32])
+    }
+    .unwrap();
     let (server, _socket) = worker.join().unwrap();
     (client, server)
 }

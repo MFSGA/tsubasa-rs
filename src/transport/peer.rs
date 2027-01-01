@@ -1,6 +1,8 @@
 use super::*;
 use handle::Handle;
 
+mod input;
+
 #[derive(Default)]
 pub(super) struct Channel {
     pub incoming: VecDeque<Vec<u8>>,
@@ -133,6 +135,7 @@ pub(super) struct Driver {
     next: Option<Instant>,
     reap: Instant,
     wakes: Vec<Waker>,
+    pending: input::Pending,
 }
 
 impl Driver {
@@ -167,6 +170,7 @@ impl Driver {
             next: Some(now),
             reap: now + Duration::from_secs(5),
             wakes: Vec::new(),
+            pending: input::Pending::default(),
         }
     }
     pub fn deadline(&self) -> Instant {
@@ -199,19 +203,26 @@ impl Driver {
         &mut self,
         now: Instant,
         accept: Option<(&mpsc::Sender<Incoming>, &Arc<str>)>,
-    ) -> R<()> {
-        if !self.shared.dirty.load(Ordering::Acquire) && now < self.deadline() {
-            return Ok(());
+    ) -> R<usize> {
+        let due = now >= self.deadline();
+        if !due && self.pending.is_empty() && !self.shared.dirty.load(Ordering::Acquire) {
+            return Ok(0);
         }
-        self.shared.dirty.swap(false, Ordering::AcqRel);
+        let notified = self.shared.dirty.swap(false, Ordering::AcqRel);
         let mut state = self.shared.lock();
+        if let Some(at) = self.pending.apply(&mut state.link) {
+            self.heard = at;
+        } else if !due && !notified {
+            // The pending inputs were all rejected. Leave the old timer armed.
+            return Ok(0);
+        }
         if self.shared.closed.load(Ordering::Acquire) || state.link.session().closed() {
             return Err("closed stream session".into());
         }
         if let Some(beat) = &mut self.beat {
             beat.tick(state.link.session_mut(), &self.socket)?;
         }
-        events(&self.shared, &mut state, accept, &mut self.wakes)?;
+        let ready = events(&self.shared, &mut state, accept, &mut self.wakes)?;
         if now >= self.reap {
             self.reap = now + Duration::from_secs(5);
             let State { flows, link, .. } = &mut *state;
@@ -244,7 +255,7 @@ impl Driver {
         for w in self.wakes.drain(..) {
             w.wake();
         }
-        Ok(())
+        Ok(ready)
     }
 }
 impl Drop for Driver {
@@ -292,7 +303,8 @@ fn events(
     state: &mut State,
     accept: Option<(&mpsc::Sender<Incoming>, &Arc<str>)>,
     wakes: &mut Vec<Waker>,
-) -> R<()> {
+) -> R<usize> {
+    let mut ready = 0;
     let State {
         link,
         flows,
@@ -369,8 +381,11 @@ fn events(
                 wakes.extend(ch.reader.take());
             }
             Event::Datagram { id, bytes } => {
-                if let Some(inbox) = flows.get(&id).and_then(|ch| ch.udp.as_ref()) {
-                    wakes.extend(inbox.push(bytes));
+                if let Some(inbox) = flows.get(&id).and_then(|ch| ch.udp.as_ref())
+                    && let Some(reader) = inbox.push(bytes)
+                {
+                    ready += 1;
+                    wakes.push(reader);
                 }
             }
             Event::Finished { id } | Event::Reset { id, .. } => {
@@ -388,5 +403,5 @@ fn events(
             Event::Closed => return Err("remote closed Streams".into()),
         }
     }
-    Ok(())
+    Ok(ready)
 }

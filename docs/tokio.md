@@ -55,6 +55,12 @@ listener requests cancellation. For immediate port reuse, call
 task that owns the service. Dropping this driver releases the sockets
 without waiting for another task to run. Closing the queue also stops it.
 
+If a writer holds the session lock, the listener can defer up to 32 wire
+packets for that peer during the current receive turn. It processes them
+in arrival order before replacing the session or checking it for expiry.
+Only accepted packets refresh the idle timeout. This buffer does not
+change the per-flow receive queue limit.
+
 On a UDP flow, `send_if_fits` returns `Ok(false)` for a single oversized
 message. Drop that message and keep the flow. Account for delivered
 bytes only on successful queueing. Other errors still propagate.

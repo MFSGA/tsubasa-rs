@@ -197,7 +197,7 @@ impl Endpoint {
             return self.handshake(b, from, now);
         }
         if let Some(peer) = self.peers.get_mut(&sid) {
-            peer.receive(b, from, now);
+            peer.receive_listener(b, from, now);
             return Ok(());
         }
         let Some(wait) = self.pending.get_mut(&sid) else {
@@ -207,7 +207,7 @@ impl Endpoint {
                 && now < until
                 && let Some(owner) = self.peers.get_mut(&active)
             {
-                owner.receive(b, from, now);
+                owner.receive_listener(b, from, now);
             }
             return Ok(());
         };
@@ -229,6 +229,8 @@ impl Endpoint {
             else {
                 return Ok(());
             };
+            // Complete earlier arrivals on the old link before replacing it.
+            previous.finish_input();
             let dispatch = {
                 let mut state = previous.shared.lock();
                 state
@@ -287,18 +289,27 @@ impl Endpoint {
                 reclaim = now + Duration::from_secs(1);
             }
             let mut due = reclaim;
+            let mut ready = 0;
             self.peers.retain(|_, peer| {
-                let expires = peer.heard + self.config.idle;
-                if now >= expires {
-                    return false;
+                if now >= peer.heard + self.config.idle {
+                    peer.finish_input();
+                    if now >= peer.heard + self.config.idle {
+                        return false;
+                    }
                 }
                 let user = &self.users[peer.user].name;
-                if peer.drive(now, Some((&self.tx, user))).is_err() {
+                let Ok(woken) = peer.drive(now, Some((&self.tx, user))) else {
                     return false;
-                }
-                due = due.min(peer.deadline()).min(expires);
+                };
+                ready += woken;
+                due = due.min(peer.deadline()).min(peer.heard + self.config.idle);
                 true
             });
+            // A socket can remain readable for many consecutive turns.
+            // Give a group of ready UDP readers a chance to make progress.
+            if ready >= 8 {
+                tokio::task::yield_now().await;
+            }
             tokio::select! {
                 ready = rx.readable() => {
                     ready?;

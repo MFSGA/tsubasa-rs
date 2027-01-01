@@ -10,6 +10,8 @@ use datagrams::{Datagrams, Message};
 mod migration;
 mod stream;
 pub use migration::StreamPeer;
+#[cfg(all(test, feature = "transport"))]
+pub(crate) use migration::handshake_pair;
 pub use stream::StreamQueueStats;
 pub(crate) const STREAM_BURST: usize = 64;
 const LAST: u64 = 1 << 32;
