@@ -18,7 +18,7 @@ Wire v2 协议，仅供非商业使用。两个命令行程序用于 UDP 转发�
 | [互操作测试](interop/README.md) | 对比 Go、Rust、Mihomo 和 Chimera 客户端与服务端 |
 
 目前支持混合握手、短包头、短反馈报文、自适应 FEC、链路包长探测和多路径调度。
-对照版本为 [Go main 的 e06cc89](https://github.com/AFK-in-RL/tsubasa/commit/e06cc89237427763668f77b8517386c28983a465)。
+对照版本为 [Go 314.72 的 f0c1994](https://github.com/AFK-in-RL/tsubasa/commit/f0c19946f2ce6b158b6e3947b3864690c0090113)。
 项目仍处于实验阶段，使用前请阅读[测试范围和已知限制](PRODUCTION-READINESS.md)。
 本项目不实现 TUN 模式。
 
@@ -120,7 +120,7 @@ Go 1.27.5。不使用 Nix 时，rustup 会通过 `rust-toolchain.toml` 选择相
 ## 致谢与许可证
 
 感谢 [AFK-in-RL 和 Tsubasa 贡献者](https://github.com/AFK-in-RL/tsubasa)
-公开[协议文档](https://github.com/AFK-in-RL/tsubasa/blob/e06cc89237427763668f77b8517386c28983a465/PROTOCOL.md)
+公开[协议文档](https://github.com/AFK-in-RL/tsubasa/blob/f0c19946f2ce6b158b6e3947b3864690c0090113/PROTOCOL.md)
 和 Go 参考实现。本项目独立维护。
 
 本项目与上游使用相同的 [PolyForm Noncommercial License 1.0.0](LICENSE)。

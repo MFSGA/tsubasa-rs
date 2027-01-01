@@ -1,8 +1,15 @@
 # Ordinary authenticated UDP research
 
-The [current reference](interop/upstream.rev) is AFK-in-RL/tsubasa main.
-See [current comparisons](interop/results/main/README.md). The older
-Wire and incremental reports below used v314.03 (9d26211).
+The [current reference](interop/upstream.rev) is Go 314.72. Each
+[comparison](interop/results/main/README.md) keeps the revision used
+for that run. The older Wire and incremental reports below used v314.03
+(9d26211).
+
+The reference upgrade changes how Go batches Linux writes. Use matching
+Go client and server builds when comparing throughput and latency. The
+loopback checks do not establish parity with the new path replacement
+policy, shared uplink limit or congestion controller under competing
+traffic.
 
 ## Verified on loopback
 
