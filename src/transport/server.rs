@@ -272,7 +272,7 @@ impl Endpoint {
     }
 
     async fn run(mut self, rx: Reader) -> io::Result<()> {
-        let mut buf = vec![0; 65536];
+        let mut rx = receive::ListenerReader::new(rx);
         let mut reclaim = Instant::now();
         loop {
             let now = Instant::now();
@@ -300,9 +300,9 @@ impl Endpoint {
                 true
             });
             tokio::select! {
-                ready = rx.io.readable() => {
+                ready = rx.readable() => {
                     ready?;
-                    rx.drain(&mut buf, None, |bytes, from, at| {
+                    rx.drain(|bytes, from, at| {
                         // Invalid packets cannot tear down the listening socket.
                         let _ = self.packet(bytes, from, at);
                     })?;

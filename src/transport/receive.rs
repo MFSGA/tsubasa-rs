@@ -2,6 +2,9 @@
 //! control message supplies the split points. Authenticate each separately.
 use super::*;
 
+mod listener;
+pub(super) use listener::ListenerReader;
+
 pub(super) struct Reader {
     pub io: AsyncSocket,
     #[cfg(target_os = "linux")]
@@ -45,9 +48,9 @@ impl Reader {
         &self,
         buf: &mut [u8],
         peer: Option<SocketAddr>,
+        mut left: usize,
         mut packet: impl FnMut(&mut [u8], SocketAddr, Instant),
     ) -> io::Result<()> {
-        let mut left = BATCH;
         while left > 0 {
             let (n, from, stride) = match self.receive(buf, peer) {
                 Ok(group) => group,
@@ -71,11 +74,16 @@ impl Reader {
     }
 }
 
+// A caller-provided socket can report timestamps, destination, TTL and
+// GRO metadata together. Use the same control space for both read paths.
+#[cfg(target_os = "linux")]
+const CONTROL_BYTES: usize = 128;
+
 #[cfg(target_os = "linux")]
 fn receive_group(rx: &AsyncSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, usize)> {
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
+    use nix::sys::socket::{MsgFlags, SockaddrStorage, recvmsg};
     use std::{io::IoSliceMut, os::fd::AsRawFd};
-    let mut control = [0u8; 128];
+    let mut control = [0u8; CONTROL_BYTES];
     let mut iov = [IoSliceMut::new(buf)];
     let msg = recvmsg::<SockaddrStorage>(
         rx.as_raw_fd(),
@@ -83,6 +91,17 @@ fn receive_group(rx: &AsyncSocket, buf: &mut [u8]) -> io::Result<(usize, SocketA
         Some(&mut control),
         MsgFlags::empty(),
     )?;
+    describe(msg)
+}
+
+#[cfg(target_os = "linux")]
+type Group = (usize, SocketAddr, usize);
+
+#[cfg(target_os = "linux")]
+fn describe(
+    msg: nix::sys::socket::RecvMsg<'_, '_, nix::sys::socket::SockaddrStorage>,
+) -> io::Result<Group> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags};
     let addr = msg
         .address
         .and_then(|a| {
@@ -153,7 +172,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), async {
                 while found.len() < want.len() {
                     rx.io.readable().await.unwrap();
-                    rx.drain(&mut buf, None, |part, from, _| {
+                    rx.drain(&mut buf, None, BATCH, |part, from, _| {
                         assert_eq!(from, src);
                         found.push(part.to_vec());
                     })

@@ -143,7 +143,7 @@ async fn run(mut driver: Driver, sockets: Vec<Reader>, remote: SocketAddr, signa
             result = readable(&sockets, start) => {
                 let Ok(i) = result else { return };
                 start = (i + 1) % sockets.len();
-                let read = sockets[i].drain(&mut buf, Some(remote), |bytes, _, now| {
+                let read = sockets[i].drain(&mut buf, Some(remote), BATCH, |bytes, _, now| {
                     driver.receive(bytes, remote, now);
                 });
                 if read.is_err() {
