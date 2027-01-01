@@ -144,6 +144,18 @@ Keep the listener alive while servicing flows. Set application deadlines
 on reads, writes and outbound dials. A listener defaults to 128 session
 slots and a 120-second idle timeout. Each stream can receive 8 MiB
 before the application returns credit, up to 32 MiB across a connection.
+The listener hands off up to 32 new flows per turn across all sessions.
+It gives the application a chance to drain the 256-slot accept queue
+before resuming pending events. A full queue still rejects extra flows.
+When polling the driver from `Listener::prepare` in the same task as the
+receiver, service queued flows first and dispatch their work separately.
+
+During setup, separate UDP packets can arrive before the first Streams
+packet. The listener preserves up to 32 of these early packets regardless
+of size. It can keep up to 256 when the total fits in 256 KiB. This queue
+belongs to one pending session. The connection still checks the token
+and stream ID before delivery.
+
 The adapter bounds incoming UDP queues at 64 messages per flow. The
 oldest message is discarded on overflow. UDP delivery and ordering
 remain best effort. Use a single reader for each flow.

@@ -30,7 +30,7 @@ pub(crate) use wire::{carries, idle};
 const BUFFER: usize = 8 << 20;
 const WINDOW: u64 = 8 << 20;
 pub(crate) const CONNECTION: u64 = 32 << 20;
-const MAX_STREAMS: usize = 256;
+pub(crate) const MAX_STREAMS: usize = 256;
 const MAX_PACKETS: usize = 4096;
 // Allow a 508-byte ceiling with a 393..=536 exclusion. Even the
 // longest OPEN, frequency request and membership marker fit together.

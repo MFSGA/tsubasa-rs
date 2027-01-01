@@ -1,5 +1,13 @@
 use super::*;
 
+mod early;
+
+const PENDING_BYTES: usize = 256 << 10;
+
+// Several OPENs can arrive in a single frame. Bound handoffs across all
+// peers, independently of the socket read budget and the queue capacity.
+const ACCEPT_BURST: usize = 32;
+
 /// A listener owns its UDP receive task. Dropping it aborts the task.
 /// For synchronous socket release on owner shutdown use [Self::prepare].
 pub struct Listener {
@@ -25,6 +33,8 @@ impl Listener {
 
     /// Prepare a listener without spawning. Poll the returned driver for
     /// the entire lifetime of the service alongside the incoming queue.
+    /// If both share a task, drain queued flows before polling the driver
+    /// again. A full queue rejects additional flows without waiting.
     /// Dropping the driver releases both socket handles and wakes flows.
     /// The driver stops when the receiver closes.
     pub fn prepare(
@@ -109,7 +119,7 @@ struct Pending {
     user: usize,
     session: Session,
     began: Instant,
-    early: Vec<Vec<u8>>,
+    early: early::Datagrams,
 }
 struct Endpoint {
     socket: Arc<UdpSocket>,
@@ -169,14 +179,14 @@ impl Endpoint {
                 }
                 let link = self.config.link;
                 session.configure_profile(link.sizes, link.calibrate)?;
-                session.set_stream_queue_limit(256 << 10)?;
+                session.set_stream_queue_limit(PENDING_BYTES)?;
                 self.pending.insert(
                     sid,
                     Pending {
                         session,
                         user: i,
                         began: now,
-                        early: Vec::new(),
+                        early: early::Datagrams::default(),
                     },
                 );
             }
@@ -215,7 +225,7 @@ impl Endpoint {
             .session
             .receive_packet(crate::auth::Input::Socket(b), Some(from))?
         {
-            if wait.session.separate_datagrams() && wait.early.len() < 32 {
+            if wait.session.separate_datagrams() {
                 wait.early.push(data);
             }
         }
@@ -238,9 +248,7 @@ impl Endpoint {
                     .replace(&candidate.user, candidate.session, now)?;
                 state.remote = from;
                 state.seq = 0;
-                for packet in candidate.early {
-                    let _ = state.link.connection().receive_datagram_packet(&packet);
-                }
+                candidate.early.dispatch(state.link.connection());
                 state.link.dispatch(now)
             };
             let mut previous = self.peers.remove(&old).unwrap();
@@ -257,9 +265,7 @@ impl Endpoint {
         } else if let Some(token) = wait.session.pending_stream_token() {
             let candidate = self.pending.remove(&sid).unwrap();
             let mut link = StreamPeer::new(candidate.user, candidate.session, token)?;
-            for packet in candidate.early {
-                let _ = link.connection().receive_datagram_packet(&packet);
-            }
+            candidate.early.dispatch(link.connection());
             link.dispatch(now)?;
             let peer = Driver::new(
                 self.socket.clone(),
@@ -276,6 +282,8 @@ impl Endpoint {
     async fn run(mut self, rx: Reader) -> io::Result<()> {
         let mut rx = receive::ListenerReader::new(rx);
         let mut reclaim = Instant::now();
+        // Small groups of OPENs can span many consecutive socket reads.
+        let mut remaining = ACCEPT_BURST;
         loop {
             let now = Instant::now();
             if now >= reclaim {
@@ -291,20 +299,37 @@ impl Endpoint {
             let mut due = reclaim;
             let mut ready = 0;
             self.peers.retain(|_, peer| {
+                if remaining == 0 {
+                    return true;
+                }
                 if now >= peer.heard + self.config.idle {
                     peer.finish_input();
                     if now >= peer.heard + self.config.idle {
                         return false;
                     }
                 }
-                let user = &self.users[peer.user].name;
-                let Ok(woken) = peer.drive(now, Some((&self.tx, user))) else {
+                let batch = peer::Admission {
+                    tx: &self.tx,
+                    user: &self.users[peer.user].name,
+                    remaining: &mut remaining,
+                };
+                let Ok(woken) = peer.drive(now, Some(batch)) else {
                     return false;
                 };
                 ready += woken;
                 due = due.min(peer.deadline()).min(peer.heard + self.config.idle);
                 true
             });
+            if remaining == 0 {
+                // Give the consumer a turn, then service deferred events
+                // before reading more packets. Never await queue space.
+                remaining = ACCEPT_BURST;
+                tokio::task::yield_now().await;
+                if self.tx.is_closed() {
+                    return Ok(());
+                }
+                continue;
+            }
             // A socket can remain readable for many consecutive turns.
             // Give a group of ready UDP readers a chance to make progress.
             if ready >= 8 {

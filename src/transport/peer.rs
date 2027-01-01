@@ -3,6 +3,14 @@ use handle::Handle;
 
 mod input;
 
+// All peers on a listener share the same budget for this turn. A client
+// driver has no accept queue and must reject unsolicited OPENs as before.
+pub(super) struct Admission<'a> {
+    pub tx: &'a mpsc::Sender<Incoming>,
+    pub user: &'a Arc<str>,
+    pub remaining: &'a mut usize,
+}
+
 #[derive(Default)]
 pub(super) struct Channel {
     pub incoming: VecDeque<Vec<u8>>,
@@ -201,11 +209,7 @@ impl Driver {
     }
     /// Service timers and app notifications without scanning idle streams
     /// when an unrelated peer is active on the same socket.
-    pub fn drive(
-        &mut self,
-        now: Instant,
-        accept: Option<(&mpsc::Sender<Incoming>, &Arc<str>)>,
-    ) -> R<usize> {
+    pub fn drive(&mut self, now: Instant, mut accept: Option<Admission<'_>>) -> R<usize> {
         let due = now >= self.deadline();
         if !due && self.pending.is_empty() && !self.shared.dirty.load(Ordering::Acquire) {
             return Ok(0);
@@ -224,7 +228,7 @@ impl Driver {
         if let Some(beat) = &mut self.beat {
             beat.tick(state.link.session_mut(), &self.socket)?;
         }
-        let ready = events(&self.shared, &mut state, accept, &mut self.wakes)?;
+        let ready = events(&self.shared, &mut state, accept.as_mut(), &mut self.wakes)?;
         if accept.is_some() {
             self.shared.replies.observe(&state);
         }
@@ -245,11 +249,14 @@ impl Driver {
         }
         let remote = state.remote;
         let count = state.link.flush(&self.socket, remote)?;
-        self.next = if count >= crate::session::STREAM_BURST {
-            Some(now)
-        } else {
-            state.link.next_send()
-        };
+        // An OPEN can be followed by data already in the event queue.
+        // Resume even if the socket goes quiet and nobody wakes the peer.
+        self.next =
+            if count >= crate::session::STREAM_BURST || accept.is_some_and(|a| *a.remaining == 0) {
+                Some(now)
+            } else {
+                state.link.next_send()
+            };
         state.armed = self.next;
         if std::mem::take(&mut state.writers_waiting) {
             for ch in state.flows.values_mut() {
@@ -306,7 +313,7 @@ fn valid_target(target: &str) -> bool {
 fn events(
     shared: &Arc<Shared>,
     state: &mut State,
-    accept: Option<(&mpsc::Sender<Incoming>, &Arc<str>)>,
+    mut accept: Option<&mut Admission<'_>>,
     wakes: &mut Vec<Waker>,
 ) -> R<usize> {
     let mut ready = 0;
@@ -323,9 +330,10 @@ fn events(
             Event::Opened { id, target } => {
                 let udp = target.starts_with("udp:");
                 let target = target.strip_prefix("udp:").unwrap_or(&target);
-                let Some((permit, user)) = accept
+                let Some((permit, batch)) = accept
+                    .as_deref_mut()
                     .filter(|_| valid_target(target) && (!udp || udp_ok))
-                    .and_then(|(tx, user)| tx.try_reserve().ok().map(|p| (p, user)))
+                    .and_then(|batch| Some((batch.tx.try_reserve().ok()?, batch)))
                 else {
                     conn.reset(id, 1)?;
                     if conn.release(id).is_err() {
@@ -358,15 +366,22 @@ fn events(
                     Flow::Tcp(Stream(h))
                 };
                 permit.send(Incoming {
-                    user: user.clone(),
+                    user: batch.user.clone(),
                     source: *remote,
                     target: target.to_owned(),
                     flow,
                 });
+                *batch.remaining -= 1;
+                if *batch.remaining == 0 {
+                    break;
+                }
             }
             Event::Data { id, bytes } => {
                 let Some(ch) = flows.get_mut(&id) else {
+                    // The application can reject a handoff between turns.
+                    // Drop could not release the slot with events pending.
                     conn.consumed_by_app(id, bytes.len());
+                    let _ = conn.release(id);
                     continue;
                 };
                 if ch.abandoned.is_some() || ch.error || ch.udp.is_some() {
@@ -386,7 +401,12 @@ fn events(
                 wakes.extend(ch.reader.take());
             }
             Event::Datagram { id, bytes } => {
-                if let Some(inbox) = flows.get(&id).and_then(|ch| ch.udp.as_ref())
+                let Some(ch) = flows.get(&id) else {
+                    // As for Data, retry after removing the queued event.
+                    let _ = conn.release(id);
+                    continue;
+                };
+                if let Some(inbox) = &ch.udp
                     && let Some(reader) = inbox.push(bytes)
                 {
                     ready += 1;

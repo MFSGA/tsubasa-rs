@@ -1,5 +1,7 @@
 use super::*;
 
+mod admission;
+
 fn pair() -> (Driver, StreamPeer<usize>, UdpSocket) {
     let (a, b) = crate::session::handshake_pair(true);
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
