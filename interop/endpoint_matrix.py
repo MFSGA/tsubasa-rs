@@ -24,7 +24,20 @@ def usage(process):
     cpu = (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK")
     status = Path(f"/proc/{process.pid}/status").read_text()
     peak = int(status.split("VmHWM:")[1].split()[0]) / 1024
-    return cpu, peak
+    rss = int(status.split("VmRSS:")[1].split()[0]) / 1024
+    return cpu, peak, rss
+
+
+@contextmanager
+def resources(row, client, server):
+    """Measure process CPU for this interval and memory before teardown."""
+    before = [usage(p)[0] for p in (client, server)]
+    yield
+    for key, old, proc in zip(("client", "server"), before, (client, server)):
+        cpu, peak, rss = usage(proc)
+        row[key + "_cpu_ms"] = round((cpu - old) * 1000)
+        row[key + "_peak_mib"] = round(peak, 1)
+        row[key + "_rss_mib"] = round(rss, 1)
 
 
 def wait_for_port(process, port, protocol, ready=None):
@@ -199,13 +212,10 @@ def run(client, server, options, target):
             # All processes complete a checked request before CPU and
             # steady-state samples. Some clients derive keys lazily.
             first = flow.prime()
-            before = [usage(p)[0] for p in (peer, listener)]
-            row = {"client": client, "server": server, "round": i + 1, "first_ms": first,
-                   **flow.tcp(options.kib * 1024), **flow.udp(options.udp_count)}
-            for key, old, proc in zip(("client", "server"), before, (peer, listener)):
-                cpu, peak = usage(proc)
-                row[key + "_cpu_ms"] = round((cpu - old) * 1000)
-                row[key + "_peak_mib"] = round(peak, 1)
+            row = {"client": client, "server": server, "round": i + 1, "first_ms": first}
+            with resources(row, peer, listener):
+                row.update(flow.tcp(options.kib * 1024))
+                row.update(flow.udp(options.udp_count))
             yield row
 
 

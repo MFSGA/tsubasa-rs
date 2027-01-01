@@ -263,6 +263,14 @@ authentication enabled and disable client calibration. Use `--latency-samples 20
 for a longer p99 measurement. This changes the number of serial requests
 only. The bulk timer still covers the same number of application bytes.
 
+`first_ms` times the first 128-byte warm-up echo after both ports open.
+Rebuild the native driver to record this field. The serial percentiles
+exclude all 16 warm-up echoes. Per-process CPU time covers the entire
+relay trial, including warm-up, at the kernel clock-tick resolution.
+`*_peak_mib` includes startup and `*_rss_mib` samples resident memory
+after the last reply, before terminating the endpoints. These Linux
+measurements exclude the load generator and echo service.
+
 ### Cross-check the UDP load generator
 
 The optional [native driver](native_udp.rs) uses the Rust standard library
@@ -572,7 +580,8 @@ The regular core suite runs one round of each Go and Rust combination.
   complete echo duration in decimal Mbit/s. Percentiles are nearest rank.
 * The CSV records process CPU time over the workload after the first
   exchange, with kernel clock-tick resolution. Peak resident memory
-  includes startup. Summary columns are medians across rounds. The
+  includes startup. The `*_rss_mib` columns record resident memory at
+  the end of the trial. Summary columns are medians across rounds. The
   Python driver, local TCP forwarding, runtime thread counts and SOCKS
   overhead affect these measurements. These are loopback results.
 

@@ -221,10 +221,15 @@ class Traffic:
                 header = b"\0\0\0" + socks_address(self.target)
             sock.connect((HOST, port))
             sock.settimeout(3)
+            extra = {}
             for i in range(warmup):
                 payload = struct.pack("!I", i) + b"w" * 124
+                start = perf_counter()
                 sock.send(header + payload)
-                if sock.recv(65536) != header + payload.translate(FLIP):
+                response = sock.recv(65536)
+                if i == 0:
+                    extra["first_ms"] = round((perf_counter() - start) * 1000, 4)
+                if response != header + payload.translate(FLIP):
                     raise ValueError(f"warm-up UDP response {i}")
             samples = []
             for i, payload in enumerate(serial_payloads(self.latency_samples)):
@@ -250,7 +255,7 @@ class Traffic:
                 pending.remove(idx)
             elapsed = perf_counter() - start
         return {**percentiles("udp", samples), "udp_echoes": count + len(samples),
-                "udp_mbps": mbps(count * 1200, elapsed)}
+                "udp_mbps": mbps(count * 1200, elapsed), **extra}
 
 
 def summary(rows):

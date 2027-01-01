@@ -34,10 +34,12 @@ def main():
         for probes, bulk in [(1, 1), (127, 15), (256, 16), (257, 17), (2048, 1024)]:
             count = 16 + probes + bulk
             capture = pool.submit(record, sock, count)
-            Traffic(port, target, False, probes).udp(bulk, warmup=16)
+            python = Traffic(port, target, False, probes).udp(bulk, warmup=16)
             expected = capture.result()
             capture = pool.submit(record, sock, count)
-            native_trial(proc, port, probes, bulk)
+            native = native_trial(proc, port, probes, bulk)
+            if native.keys() != python.keys() or not all(row["first_ms"] >= 0 for row in (native, python)):
+                raise ValueError("timing fields differ between UDP drivers")
             if capture.result() != expected:
                 raise ValueError(f"UDP payloads differ for {probes} probes and {bulk} packets")
             # Also check the native echo thread with the Python load generator.

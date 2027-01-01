@@ -72,11 +72,16 @@ fn measure(port: u16, probes: usize, count: usize) -> io::Result<()> {
     sock.set_read_timeout(Some(Duration::from_secs(3)))?;
     let mut buf = [0; 65536];
     let mut samples = Vec::with_capacity(probes);
+    let mut first = Duration::ZERO;
     for i in 0u32..16 {
         let mut request = [b'w'; 128];
         request[..4].copy_from_slice(&i.to_be_bytes());
+        let start = Instant::now();
         sock.send(&request)?;
         let n = sock.recv(&mut buf)?;
+        if i == 0 {
+            first = start.elapsed();
+        }
         check(&mut buf[..n], &request)?;
     }
     for i in 0..probes {
@@ -105,12 +110,13 @@ fn measure(port: u16, probes: usize, count: usize) -> io::Result<()> {
     samples.sort_unstable();
     let ms = |p: usize| samples[(p * probes).div_ceil(100) - 1].as_secs_f64() * 1000.;
     println!(
-        "{:.4} {:.4} {:.4} {} {:.3}",
+        "{:.4} {:.4} {:.4} {} {:.3} {:.4}",
         ms(50),
         ms(95),
         ms(99),
         probes + count,
-        rate
+        rate,
+        first.as_secs_f64() * 1000.
     );
     Ok(())
 }

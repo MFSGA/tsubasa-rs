@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 from itertools import product
 from pathlib import Path
 
-from endpoint_matrix import ROOT, running, traffic_options, write
+from endpoint_matrix import ROOT, resources, running, traffic_options, write
 from endpoint_traffic import HOST, Traffic, destination, summary
 from matrix import address, udp
 
@@ -43,14 +43,21 @@ def native_trial(proc, port, probes, packets):
     proc.stdin.write(f"{port} {probes} {packets}\n")
     proc.stdin.flush()
     values = proc.stdout.readline().split()
-    if len(values) != 5:
+    if len(values) not in (5, 6):
         raise RuntimeError("native UDP driver returned an incomplete result")
     p50, p95, p99 = map(float, values[:3])
     count, rate = int(values[3]), float(values[4])
     if not (0 <= p50 <= p95 <= p99 < math.inf and 0 < rate < math.inf and count == probes + packets):
         raise RuntimeError("invalid native UDP timing or reply count")
-    return {"udp_p50_ms": p50, "udp_p95_ms": p95, "udp_p99_ms": p99,
-            "udp_echoes": count, "udp_mbps": rate}
+    row = {"udp_p50_ms": p50, "udp_p95_ms": p95, "udp_p99_ms": p99,
+           "udp_echoes": count, "udp_mbps": rate}
+    # Older standalone drivers did not time the first warm-up exchange.
+    if len(values) == 6:
+        first = float(values[5])
+        if not 0 <= first < math.inf:
+            raise RuntimeError("invalid native UDP first response time")
+        row["first_ms"] = first
+    return row
 
 
 def measure(client, server, directory, target, options, native=None):
@@ -60,6 +67,7 @@ def measure(client, server, directory, target, options, native=None):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         front, back = [stack.enter_context(udp()) for _ in range(2)]
         app, wire = front.getsockname()[1], address(back)
+        peers = {}
         for kind, role, sock, cpus, link in [
             (server, "server", back, options.server_cpus, ["-upstream", f"{HOST}:{target}"]),
             (client, "client", front, options.client_cpus, ["-server", wire, "-calibrate=false"]),
@@ -82,11 +90,15 @@ def measure(client, server, directory, target, options, native=None):
             work.mkdir()
             port = sock.getsockname()[1]
             sock.close()
-            stack.enter_context(running(kind, role, work, cmd, port, password, env, protocol="udp"))
-        if native:
-            return native_trial(native, app, options.latency_samples, options.udp_count)
-        flow = Traffic(app, target, False, options.latency_samples)
-        return flow.udp(options.udp_count, warmup=16)
+            peers[role] = stack.enter_context(running(kind, role, work, cmd, port, password, env, protocol="udp"))
+        row = {}
+        with resources(row, peers["client"], peers["server"]):
+            if native:
+                row.update(native_trial(native, app, options.latency_samples, options.udp_count))
+            else:
+                flow = Traffic(app, target, False, options.latency_samples)
+                row.update(flow.udp(options.udp_count, warmup=16))
+        return row
 
 
 def main():
