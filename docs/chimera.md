@@ -1,10 +1,10 @@
 # Tsubasa in Chimera
 
-[Chimera Client](https://github.com/MFSGA/Chimera_Client/tree/a2346700a9b37d4ac3b83145cadc2d7a787813dc)
+[Chimera Client](https://github.com/MFSGA/Chimera_Client/tree/9e2e3c7b6e28d48e997b0008cc454e8b453f14cb)
 enables the native Streams outbound by default in the `clash-rs` CLI.
-For [Chimera Server](https://github.com/MFSGA/Chimera_Server/tree/46d0d812fb378ea5256e8cc95370fd055914036e),
+For [Chimera Server](https://github.com/MFSGA/Chimera_Server/tree/907400fc0925283cf53c0cacce8f996e445cda6e),
 use the linked integration revision and enable the `tsubasa` feature for
-the inbound. Both revisions pin [transport 6037231](https://github.com/MFSGA/tsubasa-rs/tree/6037231bf60d500acd0edd702965bd8e25e5a9fc)
+the inbound. Both integration branches pin [transport 720ea7e](https://github.com/MFSGA/tsubasa-rs/tree/720ea7e055bdac9accbdda7e7e3bf5fcde8d1162)
 under the [PolyForm Noncommercial license](../LICENSE). Installing a newer
 stand-alone UDP relay does not update this dependency.
 
@@ -27,7 +27,7 @@ The examples bind only to loopback. The server permits a single destination,
 `127.0.0.1:9000`, on TCP and UDP.
 
 Start the server with a private copy of the
-[server example](https://github.com/MFSGA/Chimera_Server/blob/46d0d812fb378ea5256e8cc95370fd055914036e/examples/tsubasa.json).
+[server example](https://github.com/MFSGA/Chimera_Server/blob/907400fc0925283cf53c0cacce8f996e445cda6e/examples/tsubasa.json).
 
 ```sh
 cargo build --release --locked -p chimera_server_app --no-default-features --features tsubasa,freedom-protection,traffic
@@ -36,7 +36,7 @@ target/release/chimera_server_app -c /path/to/server.json
 ```
 
 Then start the client with a private copy of the
-[client example](https://github.com/MFSGA/Chimera_Client/blob/a2346700a9b37d4ac3b83145cadc2d7a787813dc/examples/tsubasa.yaml).
+[client example](https://github.com/MFSGA/Chimera_Client/blob/9e2e3c7b6e28d48e997b0008cc454e8b453f14cb/examples/tsubasa.yaml).
 This headless build selects `tsubasa` explicitly because it disables the
 CLI defaults.
 
@@ -59,7 +59,7 @@ curl --noproxy "" --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:9000/
 | Component | Matching settings and limits |
 | --- | --- |
 | Client | A [Mihomo-style proxy](../schemas/tsubasa-client.schema.json) in `proxies`. The client owns DNS, interface selection and socket protection. A network reset closes the session. A later request dials again. |
-| Server | A [Chimera inbound](https://github.com/MFSGA/Chimera_Server/blob/46d0d812fb378ea5256e8cc95370fd055914036e/schemas/tsubasa-inbound.schema.json) with native [settings](../schemas/tsubasa-settings.schema.json). Use the tag for routing and a named user for per-user accounting. Credential changes require restarting the inbound. |
+| Server | A [Chimera inbound](https://github.com/MFSGA/Chimera_Server/blob/907400fc0925283cf53c0cacce8f996e445cda6e/schemas/tsubasa-inbound.schema.json) with native [settings](../schemas/tsubasa-settings.schema.json). Use the tag for routing and a named user for per-user accounting. Credential changes require restarting the inbound. |
 | Wire | One authenticated session carries TCP streams and per-target UDP flows. A single oversized UDP message can be lost without losing the flow. |
 | Authorization | A successful handshake authenticates the account. The server decides which targets the account may reach. The example blocks all destinations except the test service. |
 
@@ -69,5 +69,5 @@ endpoint. They do not implement TUN. The separate stand-alone UDP relay
 commands operate in fixed-target mode. Use the
 [application matrix](../interop/README.md#chimera-endpoints) to compare
 the client and server with Go, the Rust gateway and Mihomo. See the
-[measurements and their limits](../interop/results/main/chimera-cli/README.md)
+[measurements and their limits](../interop/results/main/streams-udp/README.md)
 for the tested revisions.

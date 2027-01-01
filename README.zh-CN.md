@@ -81,7 +81,7 @@ p99 延迟升高的记录。
 
 [当前报告](interop/results/main/README.md)提供 Go → Go、Rust → Go、Go → Rust、
 Rust → Rust 四组原始数据，涵盖有效吞吐量、往返时间分位数、丢包恢复和传输中的会话切换。
-[Streams 报告](interop/results/main/chimera-linux/README.md)还包含 Mihomo 和 Chimera，
+[Streams 报告](interop/results/main/streams-udp/README.md)还包含 Mihomo 和 Chimera，
 共计 16 种客户端与服务端组合。测试使用本地回环，部分负载加入了可控的链路干扰。
 真实网络的瓶颈、丢包模式和延迟可能不同。
 

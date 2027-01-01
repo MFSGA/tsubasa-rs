@@ -1,0 +1,5 @@
+client,server,oversize_bytes,oversize_received,same_socket,short_replies
+Go,Go,4096,0,True,2
+Go,Rust,4096,0,True,2
+Go,Mihomo,4096,0,True,2
+Go,Chimera,4096,0,True,2

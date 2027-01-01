@@ -4,19 +4,20 @@ The [current reference](interop/upstream.rev) is AFK-in-RL/tsubasa main.
 See [current comparisons](interop/results/main/README.md). The older
 Wire and incremental reports below used v314.03 (9d26211).
 
-## Verified locally
+## Verified on loopback
 
 - Rust unit and integration tests plus the separate Go core loopback test.
 - DATA, FRAG, reassembly, password derivation and authenticated packet
   fixtures. Tests cover wrong keys, modified handshake responses and replay.
 - Both Rust commands interoperate with their upstream counterparts under
   the [recorded loopback conditions](interop/README.md).
-- The [UDP preview](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.1.0-alpha.1)
-  passed native relay checks on Linux x86-64 and ARM64, Windows x86-64
-  and macOS ARM64. Each runner checked seven packet sizes.
+- The [v0.2.0 UDP release](https://github.com/MFSGA/tsubasa-rs/releases/tag/v0.2.0)
+  passed [native relay checks](https://github.com/MFSGA/tsubasa-rs/actions/runs/53050486787)
+  on Linux x86-64 and ARM64, Windows x86-64 and macOS ARM64. Each hosted
+  runner checked seven packet sizes.
 - The [Chimera integration](docs/chimera.md) is enabled by default in the
   linked client CLI and opt-in on the server integration branch.
-  The [application tests](interop/results/main/chimera-cli/README.md)
+  The [application tests](interop/results/main/streams-udp/README.md)
   exercised TCP and UDP with Go, Rust, Mihomo and both Chimera binaries
   on Linux. The examples also passed on isolated IPv4 and IPv6 loopback.
 - The [incremental report](interop/results/wire.md) records delivery,

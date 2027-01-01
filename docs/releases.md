@@ -17,10 +17,10 @@ workflow do not publish. This repository does not publish to crates.io.
 4. To publish, run with **Preview only** unchecked (the default).
    The workflow calculates the version again from the selected head.
 
-| Choice | What changes | Example from `v0.1.0` |
+| Choice | What changes | Example from `v0.2.0` |
 | --- | --- | --- |
-| `patch` (default) | Increment the patch number | `v0.1.1` |
-| `minor` | Increment the minor number and reset patch | `v0.2.0` |
+| `patch` (default) | Increment the patch number | `v0.2.1` |
+| `minor` | Increment the minor number and reset patch | `v0.3.0` |
 | `major` | Increment the major number and reset minor and patch | `v1.0.0` |
 | `exact` | Use the supplied version with or without the leading `v` | `v0.3.7` |
 

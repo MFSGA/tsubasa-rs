@@ -1,5 +1,10 @@
 # Tracking Tsubasa main
 
+The [Streams UDP and Chimera comparison](streams-udp/README.md) tests
+transport `720ea7e` against Go and the previous Chimera dependency.
+It measures upgrading either end separately and both ends together.
+The application matrix covers all 16 pairings with Mihomo and Chimera.
+
 The [Chimera CLI matrix](chimera-cli/README.md) tests Client `a2346700`
 with the Server integration branch. Both use their checked-in transport
 dependency. All 16 pairings with Go, Rust and Mihomo passed three rounds.

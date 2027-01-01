@@ -88,7 +88,7 @@ pairing, raw data and the p99 latency increase during concurrent builds.
 The [current report](interop/results/main/README.md) includes raw results
 for Go → Go, Rust → Go, Go → Rust and Rust → Rust. It measures payload
 throughput, RTT percentiles, loss recovery and active transfers across
-session changes. The [Streams report](interop/results/main/chimera-linux/README.md)
+session changes. The [Streams report](interop/results/main/streams-udp/README.md)
 also covers all 16 client and server pairings with Mihomo and Chimera.
 The tests use loopback, with controlled impairments in selected workloads.
 Real networks can have different bottlenecks, loss patterns and latency.

@@ -89,7 +89,7 @@ Streams ゲートウェイは対応するタグからビルドしました。各
 [現在のレポート](interop/results/main/README.md)には Go → Go、Rust → Go、
 Go → Rust、Rust → Rust の実測データがあります。ペイロードのスループット、
 往復時間のパーセンタイル値、パケット損失からの復旧、通信中のセッション移行を測定します。
-[Streams のレポート](interop/results/main/chimera-linux/README.md)では Mihomo と
+[Streams のレポート](interop/results/main/streams-udp/README.md)では Mihomo と
 Chimera を含む全 16 通りの組み合わせを検証しています。テストはループバックで実施し、
 一部の条件では意図的に回線障害を加えています。実際のネットワークではボトルネック、
 損失パターン、遅延が異なる場合があります。
