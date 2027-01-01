@@ -119,7 +119,7 @@ fn loss_trace() {
         let extra = if num == 0 { 1 } else { 0 };
         for i in 0..num {
             pn += 1;
-            let tag = crate::pacing::Tag::tested((pn * 9 + n) % 7 < 2);
+            let tag = crate::pacing::history::Stamp::tested((pn * 9 + n) % 7 < 2);
             p.sent
                 .push_back((pn, now - Duration::from_micros(100 + i), tag, 1200));
         }

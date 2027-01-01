@@ -311,6 +311,13 @@ successor, it schedules replacement symbols for outstanding work on
 the failed paths. Normal handovers allow the old packets time to arrive.
 Within a session the scheduler handles departed paths automatically.
 
+Each path keeps up to 2,048 recent sends for delivery and RTT reports.
+Every packet retains its own number, send time, size and cumulative
+counters. Consecutive or alternating traffic classes can share identical
+delivery clocks. A late report still uses the original clock, even after
+a newer packet has been acknowledged. An idle keepalive after more than
+five seconds releases both the send history and its clock storage.
+
 When a previously measured path returns from an outage, the first
 fresh report starts a new interval. Delivery counters release the
 acknowledged flight and leave later sends outstanding. The controller

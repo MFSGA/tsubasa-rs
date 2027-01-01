@@ -1,4 +1,5 @@
 //! Optional per-session byte pacing. Deadlines are polled by the socket loop.
+pub(crate) mod history;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -16,10 +17,17 @@ struct Report {
     trial_bytes: u64,
     number: u64,
 }
-#[derive(Clone, Copy, Default)]
+// A send only needs these two fields from the last delivery report.
+// Packet and byte counters for the flight remain specific to each send.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Reference {
+    sent: Option<Instant>,
+    bytes: u64,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Tag {
     pub pushed: bool,
-    prior: Report,
+    prior: Reference,
     sum: u64,
     limited: bool,
     origin: Origin,
@@ -27,18 +35,6 @@ pub(crate) struct Tag {
     number: u64,
     clocked: bool,
     receive_origin: i128,
-}
-impl Tag {
-    #[cfg(test)]
-    pub fn tested(pushed: bool) -> Self {
-        Self {
-            pushed,
-            ..Self::default()
-        }
-    }
-    pub fn sent_total(&self) -> u64 {
-        self.sum
-    }
 }
 #[derive(Default)]
 pub(crate) struct Pacer {
@@ -277,7 +273,10 @@ impl Pacer {
         {
             (last.prior, last.clocked, last.receive_origin)
         } else {
-            let mut prior = self.baseline;
+            let mut prior = Reference {
+                sent: self.baseline.sent,
+                bytes: self.baseline.bytes,
+            };
             if idle {
                 prior.sent = Some(now);
                 (
@@ -289,7 +288,7 @@ impl Pacer {
             } else {
                 let measured = prior.sent.is_some();
                 prior.sent.get_or_insert(epoch);
-                (prior, measured, i128::from(prior.received) * 1000)
+                (prior, measured, i128::from(self.baseline.received) * 1000)
             }
         };
         let tag = Tag {

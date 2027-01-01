@@ -2,6 +2,7 @@
 mod direction;
 mod lengths;
 mod loss;
+use crate::pacing::history::{History, Stamp};
 pub(crate) use lengths::Signal;
 use lengths::{Interval, Lengths};
 use std::{
@@ -18,7 +19,10 @@ struct Report {
 }
 #[derive(Default)]
 pub(crate) struct Path {
-    sent: VecDeque<(u64, Instant, crate::pacing::Tag, usize)>,
+    // One stamp per send. Removal, eviction and idle reset also
+    // release its delivery clock, regardless of feedback order.
+    sent: VecDeque<(u64, Instant, Stamp, usize)>,
+    history: History,
     confirmed_prefix: usize,
     asked: Option<Instant>,
     long: VecDeque<u64>,
@@ -94,6 +98,7 @@ impl Path {
             .is_some_and(|p| now.duration_since(p.1) > Duration::from_secs(5))
         {
             self.sent = VecDeque::new();
+            self.history = History::default();
             self.confirmed_prefix = 0;
         }
     }
@@ -111,14 +116,18 @@ impl Path {
             }
             self.long.push_back(counter);
         }
-        if self.sent.len() == 2048 {
-            self.sent.pop_front();
+        if self.sent.len() == crate::pacing::history::WINDOW {
+            self.history.release(self.sent.pop_front().unwrap().2);
             self.confirmed_prefix = self.confirmed_prefix.saturating_sub(1);
         }
         let tag = self
             .pacer
             .as_mut()
-            .map(|p| p.tag(if carries { wire.len() } else { 0 }, self.srtt, now))
+            .map(|p| {
+                let tag = p.tag(if carries { wire.len() } else { 0 }, self.srtt, now);
+                self.history
+                    .store(tag, self.sent.iter().rev().map(|r| &r.2))
+            })
             .unwrap_or_default();
         self.sent.push_back((counter, now, tag, wire.len()));
     }
@@ -138,7 +147,7 @@ impl Path {
         // not allocate or synthesize a run of missing lengths.
         let start = self.sent.partition_point(|p| p.0 <= last.counter);
         let early = last.told + self.variance;
-        for &(_, at, tag, size) in self.sent.range(start..=index) {
+        for &(_, at, ref tag, size) in self.sent.range(start..=index) {
             span.add(size, at <= early);
             if self.ceiling.is_some_and(|limit| size > limit) {
                 above += 1;
@@ -214,7 +223,8 @@ impl Path {
         let Ok(index) = self.sent.binary_search_by_key(&counter, |entry| entry.0) else {
             return Signal::default();
         };
-        let (_, at, tag, size) = self.sent[index];
+        let (_, at, ref stamp, size) = self.sent[index];
+        let tag = self.history.get(stamp);
         let receive = u64::from_be_bytes(v[25..33].try_into().unwrap());
         let difference = i128::from(receive) * 1000 - at.duration_since(epoch).as_nanos() as i128;
         let sample = now
@@ -274,7 +284,7 @@ impl Path {
         } else if self.previous.is_none() {
             self.previous = Some(mark);
         }
-        self.sent.remove(index);
+        self.history.release(self.sent.remove(index).unwrap().2);
         if index < self.confirmed_prefix {
             self.confirmed_prefix -= 1;
         }
@@ -335,7 +345,9 @@ fn flight_cursor_tracks_reports_eviction_and_rest() {
         assert_eq!(p.unconfirmed_since(floor), expected);
     }
     assert_eq!(p.sent.len(), 2048);
+    assert!(p.history.reserved() <= 2048);
     p.rest(start + Duration::from_secs(6));
+    assert_eq!(p.history.reserved(), 0);
     assert_eq!(p.unconfirmed_since(0), None);
     let next = start + Duration::from_secs(7);
     p.record_at(4098, &[0; 100], true, next);
@@ -358,7 +370,8 @@ fn stream_flight_trace() {
             .as_mut()
             .unwrap()
             .tag(if i % 5 < 2 { 0 } else { n as usize }, p.srtt, at);
-        p.sent.push_back((i, at, tag, n as usize));
+        let stamp = p.history.store(tag, p.sent.iter().rev().map(|r| &r.2));
+        p.sent.push_back((i, at, stamp, n as usize));
         sizes.push(sizes.last().unwrap() + n);
         if i >= 16 && i % 4 == 0 {
             let mut ack = [0_u8; 37];
