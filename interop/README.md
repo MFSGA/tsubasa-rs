@@ -653,3 +653,24 @@ done
 
 Read the [sample results](results/main/chimera-linux/README.md) for the
 measured revisions and coverage.
+
+### Compare a staged upgrade
+
+Save the old and new Chimera executables separately. Set the four paths
+below to the corresponding files. The [comparison](results/main/streams-udp/compare.py)
+uses all four upgrade combinations, the four Go and Rust pairings, and
+Mihomo at both ends. It rotates the order and reverses it every other
+round. Use a new CSV path. The [summary](results/main/streams-udp/summarize.py)
+checks for missing or duplicate trials before calculating medians.
+
+```sh
+python3 -B interop/results/main/streams-udp/compare.py target/paired.csv \
+  --pinned-client "$OLD_CLIENT" --pinned-server "$OLD_SERVER" \
+  --candidate-client "$NEW_CLIENT" --candidate-server "$NEW_SERVER" \
+  --latency-samples 2048 --udp-count 16384 --separate-target
+python3 -B interop/results/main/streams-udp/summarize.py target/paired.csv
+```
+
+The default is eight rounds. If you change `--rounds`, pass the same value
+to both commands. The raw file also records total CPU time per process
+and the host's CPU pressure while each pair runs, where available.
