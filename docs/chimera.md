@@ -1,11 +1,12 @@
 # Tsubasa in Chimera
 
-The optional `tsubasa` Cargo feature adds a native Streams outbound to
-[Chimera Client](https://github.com/MFSGA/Chimera_Client/tree/6596f73a1058ab0252fd16621bdfee6b52c42f9f)
-and an inbound to [Chimera Server](https://github.com/MFSGA/Chimera_Server/tree/46d0d812fb378ea5256e8cc95370fd055914036e).
-These integration revisions use the [same transport](https://github.com/MFSGA/tsubasa-rs/tree/6037231bf60d500acd0edd702965bd8e25e5a9fc).
-The default builds omit the feature. Enabling it includes the
-[PolyForm Noncommercial dependency](../LICENSE).
+[Chimera Client](https://github.com/MFSGA/Chimera_Client/tree/a2346700a9b37d4ac3b83145cadc2d7a787813dc)
+enables the native Streams outbound by default in the `clash-rs` CLI.
+For [Chimera Server](https://github.com/MFSGA/Chimera_Server/tree/46d0d812fb378ea5256e8cc95370fd055914036e),
+use the linked integration revision and enable the `tsubasa` feature for
+the inbound. Both revisions pin [transport 6037231](https://github.com/MFSGA/tsubasa-rs/tree/6037231bf60d500acd0edd702965bd8e25e5a9fc)
+under the [PolyForm Noncommercial license](../LICENSE). Installing a newer
+stand-alone UDP relay does not update this dependency.
 
 ```mermaid
 flowchart LR
@@ -35,7 +36,9 @@ target/release/chimera_server_app -c /path/to/server.json
 ```
 
 Then start the client with a private copy of the
-[client example](https://github.com/MFSGA/Chimera_Client/blob/6596f73a1058ab0252fd16621bdfee6b52c42f9f/examples/tsubasa.yaml).
+[client example](https://github.com/MFSGA/Chimera_Client/blob/a2346700a9b37d4ac3b83145cadc2d7a787813dc/examples/tsubasa.yaml).
+This headless build selects `tsubasa` explicitly because it disables the
+CLI defaults.
 
 ```sh
 cargo build --release --locked -p clash-rs --no-default-features --features mixed_port,aws-lc-rs-crypto,tsubasa
@@ -66,5 +69,5 @@ endpoint. They do not implement TUN. The separate stand-alone UDP relay
 commands operate in fixed-target mode. Use the
 [application matrix](../interop/README.md#chimera-endpoints) to compare
 the client and server with Go, the Rust gateway and Mihomo. See the
-[measurements and their limits](../interop/results/main/chimera-linux/README.md)
+[measurements and their limits](../interop/results/main/chimera-cli/README.md)
 for the tested revisions.

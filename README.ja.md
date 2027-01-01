@@ -13,7 +13,7 @@
 | `tsubasa-client` と `tsubasa-server` | 固定の UDP 宛先にデータグラムを転送する |
 | [Tokio アダプター](docs/tokio.md) | `AsyncRead` / `AsyncWrite` 対応のストリームや UDP フローを開く、またはユーザーの識別情報とともに受け付ける |
 | [設定プロファイル](docs/profiles.md) | Mihomo 互換のプロキシとリスナーの設定を JSON Schema で検証する |
-| [Chimera との連携](docs/chimera.md) | オプションの `tsubasa` 機能を有効にして Chimera Client と Server をビルドし、Streams で TCP と UDP を扱う |
+| [Chimera との連携](docs/chimera.md) | TCP と UDP の Streams は Chimera Client の CLI で既定で有効です。Chimera Server では `tsubasa` 機能を有効にします |
 | `session::StreamPeer` | ピア、ストリームトークン、経路の変更、セッションの切り替えを管理する |
 | `streams::Connection` | ソケットのイベントループでキュー、送信ペース、フロー制御を管理する |
 | [相互運用テスト](interop/README.md) | Go、Rust、Mihomo、Chimera のクライアントとサーバーを比較する |

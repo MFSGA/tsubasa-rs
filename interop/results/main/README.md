@@ -1,5 +1,9 @@
 # Tracking Tsubasa main
 
+The [Chimera CLI matrix](chimera-cli/README.md) tests Client `a2346700`
+with the Server integration branch. Both use their checked-in transport
+dependency. All 16 pairings with Go, Rust and Mihomo passed three rounds.
+
 The [Streams packet assembly comparison](streams-packets/README.md)
 covers the hosted binaries and gateways at `0aab635` alongside v0.2.0
 and Go. It includes all four pairings, a separate comparison with

@@ -12,7 +12,7 @@ Wire v2 协议，仅供非商业使用。两个命令行程序用于 UDP 转发�
 | `tsubasa-client` 和 `tsubasa-server` | 在本地应用和固定 UDP 目标之间转发数据报 |
 | [Tokio 适配器](docs/tokio.md) | 打开实现 `AsyncRead` / `AsyncWrite` 的字节流和 UDP 数据流，或在接收时取得用户身份 |
 | [配置对象](docs/profiles.md) | 用 JSON Schema 校验兼容 Mihomo 的代理和监听器配置 |
-| [Chimera 集成](docs/chimera.md) | 构建 Chimera Client 和 Server 时启用可选的 `tsubasa` 功能，通过 Streams 承载 TCP 和 UDP |
+| [Chimera 集成](docs/chimera.md) | Chimera Client 命令行程序默认支持 TCP 和 UDP Streams，Chimera Server 需启用 `tsubasa` 功能 |
 | `session::StreamPeer` | 管理对端、流令牌、路径变化和会话替换 |
 | `streams::Connection` | 在应用的套接字事件循环中控制队列、发送节奏和流量 |
 | [互操作测试](interop/README.md) | 对比 Go、Rust、Mihomo 和 Chimera 客户端与服务端 |

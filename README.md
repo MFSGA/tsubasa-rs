@@ -13,7 +13,7 @@ routing and dialing.
 | `tsubasa-client` and `tsubasa-server` | Forward datagrams to a fixed UDP endpoint |
 | [Tokio adapter](docs/tokio.md) | Open `AsyncRead` / `AsyncWrite` streams and UDP flows, or accept them with a user identity |
 | [Configuration profiles](docs/profiles.md) | Validate Mihomo-compatible proxy and listener objects with JSON Schema |
-| [Chimera integration](docs/chimera.md) | Build Chimera Client and Server with the optional `tsubasa` feature for TCP and UDP Streams |
+| [Chimera integration](docs/chimera.md) | Use TCP and UDP Streams with Chimera Client (enabled by default in the CLI) and the `tsubasa` feature on Chimera Server |
 | `session::StreamPeer` | Manage a peer, stream token, path changes and session replacement |
 | `streams::Connection` | Drive a socket loop with explicit queue, pacing and flow control |
 | [Interoperability suite](interop/README.md) | Compare Go, Rust, Mihomo and Chimera clients and servers |
