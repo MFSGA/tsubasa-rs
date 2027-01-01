@@ -60,20 +60,26 @@ impl Client {
         Ok(Self { shared })
     }
     pub fn is_closed(&self) -> bool {
-        self.shared.lock().closed
+        self.shared.closed.load(Ordering::Acquire)
     }
     pub fn open_tcp(&self, target: &str) -> io::Result<Stream> {
-        self.shared.open(target, false, false).map(Stream)
+        self.shared.open(target, None, false).map(Stream)
     }
     pub fn open_background(&self, target: &str) -> io::Result<Stream> {
-        self.shared.open(target, false, true).map(Stream)
+        self.shared.open(target, None, true).map(Stream)
     }
     pub fn open_udp(&self, target: &str) -> io::Result<Datagram> {
-        self.shared.open(target, true, false).map(Datagram)
+        let inbox = Inbox::default();
+        let handle = self.shared.open(target, Some(inbox.clone()), false)?;
+        Ok(Datagram(handle, inbox))
     }
     pub fn close(&self) {
-        self.shared.lock().closed = true;
+        let mut wakes = Vec::new();
+        self.shared.close(&mut self.shared.lock(), &mut wakes);
         self.shared.schedule();
+        for waker in wakes {
+            waker.wake();
+        }
     }
 }
 impl Drop for Client {

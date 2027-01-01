@@ -5,7 +5,7 @@ use peer::{Channel, State};
 pub struct Stream(pub(super) Handle);
 /// A best-effort UDP flow with one remote target. The caller owns message
 /// boundaries. Empty messages are distinct from an end of stream.
-pub struct Datagram(pub(super) Handle);
+pub struct Datagram(pub(super) Handle, pub(super) Inbox);
 
 pub(super) struct Handle {
     pub peer: Arc<Shared>,
@@ -28,7 +28,7 @@ impl Handle {
         let wakes = state
             .flows
             .get_mut(&self.id)
-            .map(|ch| (ch.reader.take(), ch.writer.take()));
+            .map(|ch| (ch.finish_reader(), ch.writer.take()));
         drop(state);
         if let Some((reader, writer)) = wakes {
             if let Some(w) = reader {
@@ -47,20 +47,21 @@ impl Drop for Handle {
         let Some(mut channel) = state.flows.remove(&self.id) else {
             return;
         };
-        if state.closed {
+        if self.peer.closed.load(Ordering::Acquire) {
             return;
         }
         let conn = state.link.connection();
-        if !channel.udp {
+        if channel.udp.is_none() {
             conn.consumed_by_app(self.id, channel.unread());
         }
         if channel.eof || channel.error {
             let _ = conn.finish(self.id);
             let _ = conn.release(self.id);
-        } else if channel.fin || channel.udp {
+        } else if channel.fin || channel.udp.is_some() {
             // Allow a half-close to reach the other end. The driver
             // discards late data and reaps an unresponsive peer.
             let _ = conn.finish(self.id);
+            channel.udp = None;
             channel.incoming.clear();
             channel.start = 0;
             channel.abandoned = Some(Instant::now());
@@ -74,16 +75,14 @@ impl Drop for Handle {
 }
 impl State {
     fn channel(&mut self, id: u64) -> io::Result<&mut Channel> {
-        if self.closed {
-            return Err(closed());
-        }
+        // Shared::close marks every channel failed under this same lock.
         self.flows
             .get_mut(&id)
             .filter(|c| !c.error)
             .ok_or_else(closed)
     }
 }
-fn register(slot: &mut Option<Waker>, cx: &Context<'_>) {
+pub(super) fn register(slot: &mut Option<Waker>, cx: &Context<'_>) {
     if slot.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
         *slot = Some(cx.waker().clone());
     }
@@ -151,6 +150,7 @@ impl AsyncWrite for Stream {
         let n = state.link.connection().write(*id, data).map_err(protocol)?;
         if n == 0 {
             register(&mut state.channel(*id)?.writer, cx);
+            state.writers_waiting = true;
             return Poll::Pending;
         }
         peer.schedule();
@@ -163,6 +163,7 @@ impl AsyncWrite for Stream {
         let channel = state.channel(*id)?;
         if pending {
             register(&mut channel.writer, cx);
+            state.writers_waiting = true;
             Poll::Pending
         } else {
             Poll::Ready(Ok(()))
@@ -257,7 +258,7 @@ impl Datagram {
         let result =
             link.session_mut()
                 .send_stream_batch(&socket, *remote, seq, (token, *id), data, status);
-        peer.schedule();
+        peer.after_packet(&state);
         result.map_err(protocol)
     }
 
@@ -286,13 +287,14 @@ impl Datagram {
                 state.seq = seq.wrapping_add(1);
             }
             result.map_err(protocol)?;
-        } else {
-            state
-                .link
-                .connection()
-                .send_datagram(*id, data)
-                .map_err(protocol)?;
+            peer.after_packet(&state);
+            return Ok(());
         }
+        state
+            .link
+            .connection()
+            .send_datagram(*id, data)
+            .map_err(protocol)?;
         peer.schedule();
         Ok(())
     }
@@ -309,7 +311,7 @@ impl Datagram {
             return Ok(0);
         }
         std::future::poll_fn(|cx| {
-            self.poll_incoming(cx, |queue| {
+            self.1.poll(cx, &self.0.peer.closed, |queue| {
                 let count = limit.min(queue.len());
                 if count == 0 {
                     return None;
@@ -324,24 +326,7 @@ impl Datagram {
     /// Receive one datagram from a custom Stream implementation. A pending
     /// call records the current task's waker without consuming a message.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Vec<u8>>> {
-        self.poll_incoming(cx, VecDeque::pop_front)
-    }
-
-    fn poll_incoming<T>(
-        &mut self,
-        cx: &mut Context<'_>,
-        take: impl FnOnce(&mut VecDeque<Vec<u8>>) -> Option<T>,
-    ) -> Poll<io::Result<T>> {
-        let mut state = self.0.peer.lock();
-        let channel = state.channel(self.0.id)?;
-        if let Some(data) = take(&mut channel.incoming) {
-            return Poll::Ready(Ok(data));
-        }
-        if channel.eof {
-            return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
-        }
-        register(&mut channel.reader, cx);
-        Poll::Pending
+        self.1.poll(cx, &self.0.peer.closed, VecDeque::pop_front)
     }
     pub fn reset(&self) {
         self.0.reset();

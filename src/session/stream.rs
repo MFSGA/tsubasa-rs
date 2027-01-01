@@ -263,6 +263,19 @@ impl Session {
     pub fn separate_datagrams(&self) -> bool {
         self.caps & (STREAM | DATAGRAM | PACKET) == STREAM | DATAGRAM | PACKET
     }
+    #[cfg(feature = "transport")]
+    pub(crate) fn packet_needs_drive(&self, armed: Option<Instant>) -> bool {
+        // Keep the usual flush for coding, queued control and shutdown.
+        // A plain synchronous send can still start a delivery or path timer.
+        self.fec.is_some()
+            || self.along.is_some()
+            || !self.replies.is_empty()
+            || self.closed()
+            || self
+                .next_send()
+                .is_some_and(|next| armed.is_none_or(|at| next < at))
+    }
+
     /// Send §5.13 application data. The caller assigns the ordinary session sequence number.
     pub fn send_stream_datagram(
         &mut self,
@@ -874,4 +887,19 @@ fn mask_trace() {
         let mask = s.report_mask(i % 16, i % 3 != 0);
         println!("mask {i} {mask} {}", s.streams.retold);
     }
+}
+
+#[cfg(feature = "transport")]
+#[test]
+fn synchronous_packets_only_advance_an_armed_deadline() {
+    let (_, mut session) = migration::streams_pair();
+    session.routes.entries[0].stats.wait = Some(Instant::now());
+    let due = session.next_send().unwrap();
+    assert!(session.packet_needs_drive(None));
+    assert!(session.packet_needs_drive(Some(due + std::time::Duration::from_secs(1))));
+    assert!(!session.packet_needs_drive(Some(due)));
+    let early = due - std::time::Duration::from_millis(1);
+    assert!(!session.packet_needs_drive(Some(early)));
+    session.enable_fec();
+    assert!(session.packet_needs_drive(Some(early)));
 }

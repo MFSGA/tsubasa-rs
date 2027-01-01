@@ -32,12 +32,14 @@ use zeroize::Zeroizing;
 
 mod client;
 mod handle;
+mod inbox;
 mod peer;
 mod receive;
 use receive::Reader;
 mod server;
 pub use client::Client;
 pub use handle::{Datagram, Stream};
+use inbox::Inbox;
 use peer::{Driver, Shared};
 pub use server::Listener;
 

@@ -410,3 +410,91 @@ async fn a_managed_driver_releases_the_port_when_dropped() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn udp_reads_wake_on_reset_and_abort_immediately_on_client_close() {
+    timeout(Duration::from_secs(6), async {
+        let mut listener = server();
+        let client = Client::connect(listener.local_addr(), user("", 1).key, Default::default())
+            .await
+            .unwrap();
+        let mut a = client.open_udp("echo.test:53").unwrap();
+        a.send(b"start").unwrap();
+        let Flow::Udp(mut b) = listener.accept().await.unwrap().flow else {
+            panic!()
+        };
+        assert_eq!(b.recv().await.unwrap(), b"start");
+        let (result, ()) = tokio::join!(biased; a.recv(), async { b.reset(); });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionReset);
+        assert_eq!(
+            b.recv().await.unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+
+        let mut pending = client.open_udp("echo.test:54").unwrap();
+        let mut other = client.open_udp("echo.test:55").unwrap();
+        let (result, ()) = tokio::join!(biased; pending.recv(), async { client.close(); });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionReset);
+        assert_eq!(
+            other.recv().await.unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            pending.send(b"closed").unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_bursts_do_not_starve_a_blocked_stream_writer() {
+    timeout(Duration::from_secs(20), async {
+        let mut listener = server();
+        let client = Client::connect(listener.local_addr(), user("", 1).key, Default::default())
+            .await
+            .unwrap();
+        let mut udp = client.open_udp("echo.test:53").unwrap();
+        udp.send(b"start").unwrap();
+        let Flow::Udp(mut receiver) = listener.accept().await.unwrap().flow else {
+            panic!()
+        };
+        assert_eq!(receiver.recv().await.unwrap(), b"start");
+        let mut writer = client.open_tcp("echo.test:443").unwrap();
+        let Flow::Tcp(mut reader) = listener.accept().await.unwrap().flow else {
+            panic!()
+        };
+        let payload = vec![0x37; 2 * 1024 * 1024];
+        tokio::join!(
+            async {
+                writer.write_all(&payload).await.unwrap();
+                writer.flush().await.unwrap();
+                writer.shutdown().await.unwrap();
+            },
+            async {
+                let mut output = Vec::new();
+                reader.read_to_end(&mut output).await.unwrap();
+                assert_eq!(output, payload);
+            },
+            async {
+                for i in 0u8..32 {
+                    let message = [i; 256];
+                    let mut accepted = [false; 2];
+                    assert_eq!(
+                        udp.send_batch_tracked(&[&message, b""], &mut accepted)
+                            .unwrap(),
+                        2
+                    );
+                    assert_eq!(accepted, [true; 2]);
+                    assert_eq!(receiver.recv().await.unwrap(), message);
+                    assert_eq!(receiver.recv().await.unwrap(), b"");
+                    receiver.send(&[i]).unwrap();
+                    assert_eq!(udp.recv().await.unwrap(), [i]);
+                }
+            }
+        );
+    })
+    .await
+    .unwrap();
+}

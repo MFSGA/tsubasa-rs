@@ -7,7 +7,7 @@ pub(super) struct Channel {
     pub start: usize,
     pub reader: Option<Waker>,
     pub writer: Option<Waker>,
-    pub udp: bool,
+    pub udp: Option<Inbox>,
     pub eof: bool,
     pub fin: bool,
     pub error: bool,
@@ -17,8 +17,14 @@ impl Channel {
     pub fn unread(&self) -> usize {
         self.incoming.iter().map(Vec::len).sum::<usize>() - self.start
     }
+    pub fn finish_reader(&mut self) -> Option<Waker> {
+        match &self.udp {
+            Some(inbox) => inbox.finish(self.error),
+            None => self.reader.take(),
+        }
+    }
     fn wake(&mut self, wakes: &mut Vec<Waker>) {
-        wakes.extend(self.reader.take());
+        wakes.extend(self.finish_reader());
         wakes.extend(self.writer.take());
     }
 }
@@ -28,7 +34,10 @@ pub(super) struct State {
     pub flows: HashMap<u64, Channel>,
     pub remote: SocketAddr,
     pub seq: u32,
-    pub closed: bool,
+    pub writers_waiting: bool,
+    // Updated under the same lock as the send. The driver also wakes on
+    // input and explicit application work independently of this deadline.
+    armed: Option<Instant>,
 }
 impl State {
     pub fn reset(&mut self, id: u64) {
@@ -41,6 +50,7 @@ impl State {
 pub(super) struct Shared {
     state: Mutex<State>,
     pub socket: std::sync::Weak<UdpSocket>,
+    pub closed: AtomicBool,
     dirty: AtomicBool,
     notify: Arc<Notify>,
 }
@@ -48,27 +58,50 @@ impl Shared {
     pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
+    pub fn close(&self, state: &mut State, wakes: &mut Vec<Waker>) {
+        // Close every inbox at one point before walking the flows. Readers
+        // share this flag even when a different inbox lock delays cleanup.
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for channel in state.flows.values_mut() {
+            channel.error = true;
+            channel.wake(wakes);
+        }
+    }
     pub fn schedule(&self) {
         if !self.dirty.swap(true, Ordering::AcqRel) {
             self.notify.notify_one();
         }
     }
-    pub fn open(self: &Arc<Self>, target: &str, udp: bool, last: bool) -> io::Result<Handle> {
+    // Packet-mode writes have already reached the socket. A turn of the
+    // stream scheduler is needed only for new work or an earlier timer.
+    pub fn after_packet(&self, state: &State) {
+        if state.writers_waiting || state.link.session().packet_needs_drive(state.armed) {
+            self.schedule();
+        }
+    }
+    pub fn open(
+        self: &Arc<Self>,
+        target: &str,
+        udp: Option<Inbox>,
+        last: bool,
+    ) -> io::Result<Handle> {
         if !valid_target(target) {
             return Err(invalid("expected a host and port"));
         }
         let mut state = self.lock();
-        if state.closed {
+        if self.closed.load(Ordering::Acquire) {
             return Err(closed());
         }
-        if udp && !state.link.session().stream_datagrams() {
+        if udp.is_some() && !state.link.session().stream_datagrams() {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
                 "peer did not negotiate Tsubasa UDP",
             ));
         }
         let c = state.link.connection();
-        let id = if udp {
+        let id = if udp.is_some() {
             c.open_udp(target)
         } else if last {
             c.open_last(target)
@@ -114,13 +147,15 @@ impl Driver {
         let shared = Arc::new(Shared {
             socket: Arc::downgrade(&socket),
             notify,
+            closed: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
             state: Mutex::new(State {
                 link,
                 flows: HashMap::new(),
                 remote,
                 seq: 0,
-                closed: false,
+                writers_waiting: false,
+                armed: None,
             }),
         });
         Self {
@@ -165,12 +200,12 @@ impl Driver {
         now: Instant,
         accept: Option<(&mpsc::Sender<Incoming>, &Arc<str>)>,
     ) -> R<()> {
-        let dirty = self.shared.dirty.swap(false, Ordering::AcqRel);
-        if !dirty && now < self.deadline() {
+        if !self.shared.dirty.load(Ordering::Acquire) && now < self.deadline() {
             return Ok(());
         }
+        self.shared.dirty.swap(false, Ordering::AcqRel);
         let mut state = self.shared.lock();
-        if state.closed || state.link.session().closed() {
+        if self.shared.closed.load(Ordering::Acquire) || state.link.session().closed() {
             return Err("closed stream session".into());
         }
         if let Some(beat) = &mut self.beat {
@@ -199,8 +234,11 @@ impl Driver {
         } else {
             state.link.next_send()
         };
-        for ch in state.flows.values_mut() {
-            self.wakes.extend(ch.writer.take());
+        state.armed = self.next;
+        if std::mem::take(&mut state.writers_waiting) {
+            for ch in state.flows.values_mut() {
+                self.wakes.extend(ch.writer.take());
+            }
         }
         drop(state);
         for w in self.wakes.drain(..) {
@@ -212,7 +250,7 @@ impl Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
-        state.closed = true;
+        self.shared.close(&mut state, &mut self.wakes);
         // Best effort on shutdown. A lost GONE is covered by the
         // server's idle deadline or the client's keepalive checks.
         let token = state.link.connection().token();
@@ -222,9 +260,6 @@ impl Drop for Driver {
             .link
             .session_mut()
             .send_stream_packet(&self.socket, remote, token, &gone);
-        for c in state.flows.values_mut() {
-            c.wake(&mut self.wakes);
-        }
         drop(state);
         for w in self.wakes.drain(..) {
             w.wake();
@@ -280,7 +315,6 @@ fn events(
                         flows.insert(
                             id,
                             Channel {
-                                udp,
                                 error: true,
                                 abandoned: Some(Instant::now()),
                                 ..Default::default()
@@ -289,10 +323,11 @@ fn events(
                     }
                     continue;
                 };
+                let inbox = udp.then(Inbox::default);
                 flows.insert(
                     id,
                     Channel {
-                        udp,
+                        udp: inbox.clone(),
                         ..Default::default()
                     },
                 );
@@ -300,8 +335,8 @@ fn events(
                     peer: shared.clone(),
                     id,
                 };
-                let flow = if udp {
-                    Flow::Udp(Datagram(h))
+                let flow = if let Some(inbox) = inbox {
+                    Flow::Udp(Datagram(h, inbox))
                 } else {
                     Flow::Tcp(Stream(h))
                 };
@@ -317,7 +352,7 @@ fn events(
                     conn.consumed_by_app(id, bytes.len());
                     continue;
                 };
-                if ch.abandoned.is_some() || ch.error || ch.udp {
+                if ch.abandoned.is_some() || ch.error || ch.udp.is_some() {
                     conn.consumed_by_app(id, bytes.len());
                     continue;
                 }
@@ -334,16 +369,8 @@ fn events(
                 wakes.extend(ch.reader.take());
             }
             Event::Datagram { id, bytes } => {
-                if let Some(ch) = flows.get_mut(&id)
-                    && ch.udp
-                    && ch.abandoned.is_none()
-                    && !ch.error
-                {
-                    if ch.incoming.len() == 64 {
-                        ch.incoming.pop_front();
-                    }
-                    ch.incoming.push_back(bytes);
-                    wakes.extend(ch.reader.take());
+                if let Some(inbox) = flows.get(&id).and_then(|ch| ch.udp.as_ref()) {
+                    wakes.extend(inbox.push(bytes));
                 }
             }
             Event::Finished { id } | Event::Reset { id, .. } => {
