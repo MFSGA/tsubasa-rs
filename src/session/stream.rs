@@ -66,7 +66,7 @@ impl Packets {
             )
         };
         if data.is_empty() || data.len() > 2048 {
-            return Err("stream packet bounds".into());
+            return Err("packet bounds".into());
         }
         remember(&mut self.heard, token);
         self.enqueue(token, id as u8, data);
@@ -333,18 +333,7 @@ impl Session {
             && let Some(header) = shape.header(len, self.tx.short.then_some(4))
         {
             let size = shape.padded(header + len);
-            let mut frame = self.start_stream_packet(size)?;
-            let offset = frame.len();
-            if header == 4 {
-                frame.push(20);
-                frame.extend_from_slice(&seq.to_be_bytes()[1..]);
-            } else {
-                frame.push(1);
-                frame.extend((len as u16).to_be_bytes());
-                frame.extend(seq.to_be_bytes());
-            }
-            packet.append(&mut frame);
-            frame.resize(offset + size, 0);
+            let frame = self.prepare_data(seq, header, len, size, |p| packet.append(p))?;
             return burst.write_prepared(self, route, frame, true);
         }
         self.emit(burst, seq, &packet.to_vec(), route)
@@ -511,7 +500,7 @@ impl Session {
         let trailer = if fields == 0 { 0 } else { fields + 2 };
         let prefix = if header == Some(2) { 2 } else { 7 };
         let size = shape.padded(prefix + data.len() + trailer);
-        let mut frame = self.start_stream_packet(size)?;
+        let mut frame = self.start_packet(size)?;
         let offset = frame.len();
         if prefix == 2 {
             frame.extend([19, token as u8]);

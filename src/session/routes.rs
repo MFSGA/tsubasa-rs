@@ -429,10 +429,10 @@ impl Session {
         self.send_one(id, sock, peer, pkt)
     }
 
-    pub(super) fn start_stream_packet(&mut self, size: usize) -> R<Vec<u8>> {
+    pub(super) fn start_packet(&mut self, size: usize) -> R<Vec<u8>> {
         self.tx
             .start_packet(std::mem::take(&mut self.routes.wire_buffer), size)
-            .map_err(|_| "stream packet bounds".into())
+            .map_err(|_| "packet bounds".into())
     }
 
     fn mark_for_send(&mut self, id: usize, frame: &mut [u8]) -> calibration::SentFrame {

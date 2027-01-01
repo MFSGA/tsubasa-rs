@@ -126,6 +126,13 @@ impl Outgoing {
             .map(|(wait, _)| wait.until)
             .or_else(|| self.queue.front().map(|m| m.at))
     }
+    fn pop<'a>(&mut self, fresh: &mut Option<Message<'a>>) -> Message<'a> {
+        if let Some(msg) = self.queue.pop_front() {
+            (msg.seq, Cow::Owned(msg.body))
+        } else {
+            fresh.take().unwrap()
+        }
+    }
     pub fn push(&mut self, seq: u32, data: &[u8], now: Instant) {
         if self.queue.len() >= QUEUE {
             self.stats.dropped += 1;
@@ -168,9 +175,20 @@ impl Session {
             }
         }
     }
-    pub(super) fn flush_datagrams(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
-        while let Some(next) = self.outgoing.queue.front() {
-            let n = next.body.len();
+    pub(super) fn flush_datagrams(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        fresh: &mut Option<Message<'_>>,
+    ) -> R<()> {
+        debug_assert!(fresh.is_none() || self.outgoing.queue.is_empty());
+        while let Some(n) = self
+            .outgoing
+            .queue
+            .front()
+            .map(|m| m.body.len())
+            .or_else(|| fresh.as_ref().map(|(_, data)| data.len()))
+        {
             let now = Instant::now();
             let id = if let Some((wait, id)) = self.outgoing.parked {
                 if now < wait.until {
@@ -200,7 +218,7 @@ impl Session {
                     }
                     Plan::Drop => {
                         self.held_udp(id, now);
-                        self.outgoing.queue.pop_front();
+                        self.outgoing.pop(fresh);
                         self.outgoing.stats.dropped += 1;
                         self.outgoing.stats.held += 1;
                         continue;
@@ -208,9 +226,9 @@ impl Session {
                     Plan::Send => id,
                 }
             };
-            let m = self.outgoing.queue.pop_front().unwrap();
+            let (seq, body) = self.outgoing.pop(fresh);
             let before = self.outgoing.wire;
-            let res = self.emit(&mut routes::Burst::single(sock, peer), m.seq, &m.body, id);
+            let res = self.emit(&mut routes::Burst::single(sock, peer), seq, &body, id);
             let wire = self.outgoing.wire - before;
             self.outgoing.credit.spend(n, wire as usize);
             self.outgoing.stats.wire_bytes += wire;
@@ -225,6 +243,67 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_earlier_control_error_preserves_paced_payload_and_order() {
+        let (mut client, _) = migration::streams_pair();
+        client.enable_cc();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = sock.local_addr().unwrap();
+        for seq in 1..=2 {
+            client.replies.push(vec![0; 65536]);
+            let mut payload = [seq as u8; 32];
+            assert!(client.send_to(&sock, peer, seq, &payload).is_err());
+            payload.fill(0);
+        }
+        assert_eq!(client.datagram_stats().pending, 2);
+        for seq in 1..=2 {
+            let (number, bytes) = client.outgoing.pop(&mut None);
+            assert_eq!(number, seq);
+            assert_eq!(bytes.as_ref(), &[seq as u8; 32]);
+        }
+    }
+
+    #[test]
+    fn prepared_data_matches_the_wire_encoder_across_sequence_wrap_and_padding() {
+        let (mut client, mut server) = migration::streams_pair();
+        for seq in [0, 1, 0xff_ffff, 0x100_0000, u32::MAX] {
+            for n in [0, 1, 127, 512, 1200] {
+                let payload = vec![seq as u8; n];
+                for (header, pad) in [(4, 0), (7, 0), (7, 37)] {
+                    let size = header + n + pad;
+                    let packet = client
+                        .prepare_data(seq, header, n, size, |p| p.extend_from_slice(&payload))
+                        .unwrap();
+                    let mut expected = if header == 4 {
+                        let mut body = vec![20];
+                        body.extend_from_slice(&seq.to_be_bytes()[1..]);
+                        body.extend_from_slice(&payload);
+                        body
+                    } else {
+                        encode(&Packet {
+                            frame: Frame::Data {
+                                seq,
+                                payload: &payload,
+                            },
+                            report_requested: false,
+                            fields: vec![],
+                        })
+                        .unwrap()
+                    };
+                    expected.resize(size, 0);
+                    assert_eq!(&packet[client.tx.header_len()..], expected);
+                    let (wire, _) = client.tx.seal_prepared(0, packet).unwrap();
+                    let decoded = server.receive(&wire).unwrap();
+                    assert_eq!(decoded.len(), 1);
+                    assert_eq!(decoded[0].1, payload);
+                    if header == 7 {
+                        assert_eq!(decoded[0].0, seq);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn socket_views_borrow_only_direct_data_and_preserve_delivery_order() {
         let (mut client, mut server) = migration::streams_pair();

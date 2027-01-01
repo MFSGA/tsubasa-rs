@@ -463,6 +463,14 @@ impl Session {
         }
     }
     pub fn flush(&mut self, sock: &UdpSocket, peer: SocketAddr) -> R<()> {
+        self.flush_with(sock, peer, &mut None)
+    }
+    fn flush_with(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        fresh: &mut Option<Message<'_>>,
+    ) -> R<()> {
         if self.retry_keys.as_ref().is_some_and(|keys| keys.expired()) {
             self.retry_keys = None;
         }
@@ -483,7 +491,7 @@ impl Session {
         self.flush_link(sock, peer)?;
         self.send_request(sock, peer)?;
         self.probe_paths(sock, peer)?;
-        self.flush_datagrams(sock, peer)?;
+        self.flush_datagrams(sock, peer, fresh)?;
         if let Some(along) = &mut self.along {
             along.active(self.routes.active_mask());
             for frame in along.due(Instant::now())? {
@@ -552,14 +560,76 @@ impl Session {
     pub fn send_to(&mut self, sock: &UdpSocket, peer: SocketAddr, seq: u32, data: &[u8]) -> R<()> {
         if self.routes.entries[0].path.pacer.is_some() {
             u16::try_from(data.len())?;
-            self.outgoing.push(seq, data, Instant::now());
-            return self.flush(sock, peer);
+            let at = Instant::now();
+            if self.outgoing.deadline().is_some() {
+                self.outgoing.push(seq, data, at);
+                return self.flush(sock, peer);
+            }
+            // Consume the caller's slice directly when credit is available.
+            // A pacing hold, an upgrade or an earlier control write failure
+            // must leave the datagram queued at its original timestamp.
+            let mut fresh = Some((seq, Cow::Borrowed(data)));
+            let result = self.flush_with(sock, peer, &mut fresh);
+            if fresh.is_some() {
+                self.outgoing.push(seq, data, at);
+            }
+            return result;
         }
-        let id = self.routes.pick(Instant::now());
-        self.refresh_mss();
+        let id = if self.routes.entries.len() == 1 {
+            0
+        } else {
+            self.routes.pick(Instant::now())
+        };
         self.emit(&mut routes::Burst::single(sock, peer), seq, data, id)
     }
+    // Write an unfragmented DATA directly in the buffer that will be
+    // authenticated. The length covers the complete application payload,
+    // including the flow prefix for a separate Streams datagram.
+    fn prepare_data(
+        &mut self,
+        seq: u32,
+        header: usize,
+        len: usize,
+        size: usize,
+        append: impl FnOnce(&mut Vec<u8>),
+    ) -> R<Vec<u8>> {
+        let mut frame = self.start_packet(size)?;
+        let offset = frame.len();
+        if header == 4 {
+            frame.push(20);
+            frame.extend_from_slice(&seq.to_be_bytes()[1..]);
+        } else {
+            debug_assert_eq!(header, 7);
+            frame.push(1);
+            frame.extend(u16::try_from(len)?.to_be_bytes());
+            frame.extend(seq.to_be_bytes());
+        }
+        append(&mut frame);
+        debug_assert_eq!(frame.len(), offset + header + len);
+        frame.resize(offset + size, 0);
+        Ok(frame)
+    }
+
     fn emit(&mut self, burst: &mut routes::Burst<'_>, seq: u32, data: &[u8], id: usize) -> R<()> {
+        if self.fec.is_none() && self.along.is_none() {
+            let shape = self.shape();
+            if let Some(header) = shape.header(data.len(), self.tx.short.then_some(4)) {
+                let size = shape.padded(header + data.len());
+                let frame = self
+                    .prepare_data(seq, header, data.len(), size, |p| p.extend_from_slice(data))?;
+                return burst.write_prepared(self, id, frame, true);
+            }
+        }
+        self.emit_parts(burst, seq, data, id)
+    }
+
+    fn emit_parts(
+        &mut self,
+        burst: &mut routes::Burst<'_>,
+        seq: u32,
+        data: &[u8],
+        id: usize,
+    ) -> R<()> {
         let sock = burst.sock;
         let peer = burst.peer;
         let mut shape = self.sources();

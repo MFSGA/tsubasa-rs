@@ -158,7 +158,7 @@ mod tests {
             if i == 2 {
                 burst.write(&mut session, 0, data.to_vec(), true).unwrap();
             } else {
-                let mut packet = session.start_stream_packet(data.len()).unwrap();
+                let mut packet = session.start_packet(data.len()).unwrap();
                 packet.extend_from_slice(&data);
                 let allocation = packet.as_ptr();
                 burst.write_prepared(&mut session, 0, packet, true).unwrap();

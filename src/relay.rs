@@ -210,8 +210,9 @@ pub(crate) mod heartbeat;
 
 // Share each turn between application traffic and returning wire packets.
 // A single pending credit wait ends the application drain immediately.
-// Start another turn without polling only when a socket used its entire
-// allowance. Otherwise we have already observed WouldBlock or a credit wait.
+// After a burst, check for replies once more before sleeping. The next
+// turn starts with a fresh flag so an idle socket cannot cause a spin.
+// Each turn still services timers and respects every socket's allowance.
 const DRAIN: usize = 16;
 fn share(active: usize) -> usize {
     (DRAIN / active.max(1)).max(1)
@@ -249,7 +250,7 @@ fn exchange(
     let mut seq = 0u32;
     let mut buf = [0; 65536];
     while !stop.load(Ordering::Relaxed) {
-        let mut hit_limit = false;
+        let mut drain_again = false;
         beat.tick(session, wire)?;
         session.flush(wire, addr)?;
         for slot in 1..=per_path {
@@ -272,7 +273,7 @@ fn exchange(
                 Ok(n) => {
                     session.send_to(wire, addr, seq, &buf[..n])?;
                     seq = seq.wrapping_add(1);
-                    hit_limit |= slot == per_path;
+                    drain_again |= slot == per_path.min(2);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
@@ -296,14 +297,14 @@ fn exchange(
                                 }
                             }
                         }
-                        hit_limit |= slot == per_path;
+                        drain_again |= slot == per_path.min(2);
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
                 }
             }
         }
-        if !hit_limit {
+        if !drain_again {
             let ready = (session.datagram_stats().pending == 0).then_some(app);
             wait_for_io(ready.into_iter().chain(wires), session.next_send())?;
         }
@@ -361,12 +362,12 @@ impl Server {
         wire.set_nonblocking(true)?;
         let mut buf = [0; 65536];
         while !stop.load(Ordering::Relaxed) {
-            let mut hit_limit = false;
+            let mut drain_again = false;
             peers.retain(|_, p| p.last.elapsed() < timeout);
             for slot in 1..=DRAIN {
                 match wire.recv_from(&mut buf) {
                     Ok((n, addr)) => {
-                        hit_limit |= slot == DRAIN;
+                        drain_again |= slot == DRAIN.min(2);
                         if n < 4 {
                             continue;
                         }
@@ -473,10 +474,10 @@ impl Server {
                     peer.session.send_to(&wire, addr, peer.seq, &buf[..n])?;
                     peer.last = Instant::now();
                     peer.seq = peer.seq.wrapping_add(1);
-                    hit_limit |= slot == limit;
+                    drain_again |= slot == limit.min(2);
                 }
             }
-            if !hit_limit {
+            if !drain_again {
                 wait_for_io(
                     std::iter::once(&wire).chain(
                         peers
