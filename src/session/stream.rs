@@ -302,13 +302,34 @@ impl Session {
         {
             return Err(crate::streams::DatagramTooLarge.into());
         }
-        let packet = crate::streams::datagram_packet(token, id, data)?;
+        let packet = crate::streams::DatagramPacket::new(token, id, data)?;
         // Go relay/streams.go datagramOf uses Link.Encode directly. The
         // Streams pacer exists even when ordinary UDP pacing is disabled.
         // Rate-controlled flows use the inline negotiation instead.
         let route = self.routes.pick(Instant::now());
         self.refresh_mss();
-        self.emit(burst, seq, &packet, route)
+        let shape = self.shape();
+        let len = packet.len();
+        if self.along.is_none()
+            && self.fec.is_none()
+            && let Some(header) = shape.header(len, self.tx.short.then_some(4))
+        {
+            let size = shape.padded(header + len);
+            let mut frame = self.start_stream_packet(size)?;
+            let offset = frame.len();
+            if header == 4 {
+                frame.push(20);
+                frame.extend_from_slice(&seq.to_be_bytes()[1..]);
+            } else {
+                frame.push(1);
+                frame.extend((len as u16).to_be_bytes());
+                frame.extend(seq.to_be_bytes());
+            }
+            packet.append(&mut frame);
+            frame.resize(offset + size, 0);
+            return burst.write_prepared(self, route, frame, true);
+        }
+        self.emit(burst, seq, &packet.to_vec(), route)
     }
     pub fn streams_available(&self) -> bool {
         self.caps & STREAM != 0
@@ -500,7 +521,7 @@ impl Session {
             burst.flush(self)?;
             self.answer(burst.sock, burst.peer)?;
         }
-        burst.write_stream(
+        burst.write_prepared(
             self,
             id,
             frame,
@@ -530,7 +551,7 @@ fn separate_datagrams_use_the_packet_route_without_ordinary_udp_credit() {
         .unwrap();
     let mut buf = [0; 2048];
     let n = dst.recv(&mut buf).unwrap();
-    let app = crate::streams::datagram_packet(3, 129, b"hello").unwrap();
+    let app = b"\x01\0\0\0\x03\x81\x01hello".to_vec();
     assert_eq!(b.receive(&buf[..n]).unwrap(), [(0, app)]);
     assert_eq!(a.datagram_stats().pending, 0);
     assert_eq!(a.datagram_stats().emitted, 0);
@@ -563,6 +584,104 @@ fn owed_trace() {
         };
         let n = reserved(mask.count_ones() as usize, i % 2 == 1, i % 4 >= 2);
         println!("owed {i} {n}");
+    }
+}
+
+#[test]
+fn prepared_datagrams_preserve_payload_padding_and_feedback() {
+    for short in [false, true] {
+        let (mut a, mut b) = migration::streams_pair();
+        a.tx.short = short;
+        b.rx.short = short;
+        a.caps |= PACKET | DATAGRAM | BRIEF;
+        a.configure_profile(
+            Sizes {
+                low: 390,
+                high: 530,
+                largest: 1100,
+            },
+            false,
+        )
+        .unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let addr = rx.local_addr().unwrap();
+        let seq = 0x12345678u32;
+        let mut buf = [0; 1200];
+        let width = if short { 4 } else { 7 };
+        for size in [389usize, 390, 530, 531, 1100] {
+            // The version, token and nine-byte flow ID take 14 bytes.
+            let body = vec![0x33; size - a.overhead() - width - 14];
+            let mut expected = vec![1, 0, 0, 0, 3];
+            expected.extend([0xff; 8]);
+            expected.push(0x7f);
+            expected.extend(&body);
+            let stats = &mut a.routes.entries[0].stats;
+            stats.packets = 1;
+            stats.request(Instant::now(), false);
+            a.send_stream_datagram(&tx, addr, seq, 3, i64::MAX as u64, &body)
+                .unwrap();
+            let n = rx.recv(&mut buf).unwrap();
+            assert!(n <= 1100 && !(390..=530).contains(&n));
+            let plain = b.rx.open(&buf[..n]).unwrap();
+            let packet = decode(&plain).unwrap();
+            if short && !(390..=530).contains(&size) {
+                let Frame::Other { kind: 20, body } = packet.frame else {
+                    panic!("expected short DATA")
+                };
+                assert_eq!(body[..3], seq.to_be_bytes()[1..]);
+                assert_eq!(body[3..], expected);
+            } else {
+                assert_eq!(
+                    packet.frame,
+                    Frame::Data {
+                        seq,
+                        payload: &expected
+                    }
+                );
+            }
+            let room = !matches!(size, 389 | 1100);
+            assert_eq!(packet.fields.iter().any(|f| f.tag == 5), room);
+            assert_eq!(a.routes.entries[0].stats.requested, !room);
+        }
+    }
+}
+
+#[test]
+fn separate_datagrams_keep_the_same_prefix_through_fragmentation_and_fec() {
+    for fec in [false, true] {
+        let (mut a, mut b) = migration::streams_pair();
+        a.caps |= PACKET | DATAGRAM;
+        a.configure_link(948, false).unwrap();
+        if fec {
+            a.enable_fec();
+            b.enable_fec();
+        }
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let addr = rx.local_addr().unwrap();
+        for id in [0, 1 << 63] {
+            assert!(a.send_stream_datagram(&tx, addr, 8, 7, id, b"").is_err());
+        }
+        let data = vec![0x32; 2400];
+        a.send_stream_datagram(&tx, addr, 9, 7, 128, &data).unwrap();
+        let mut buf = [0; 2048];
+        let mut expected = b"\x01\0\0\0\x07\x80\x01".to_vec();
+        expected.extend_from_slice(&data);
+        let mut received = vec![];
+        for _ in 0..16 {
+            let n = rx.recv(&mut buf).unwrap();
+            assert!(n <= 948);
+            received = b.receive(&buf[..n]).unwrap();
+            if !received.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(received, [(9, expected)]);
     }
 }
 

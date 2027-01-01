@@ -36,12 +36,15 @@ fn keep_feedback_yields_to_data_and_never_moves_later() {
 
 impl Session {
     pub(super) fn ride_reports(&mut self, path: usize, frame: &mut Vec<u8>) {
+        self.ride_reports_at(path, frame, 0)
+    }
+    pub(super) fn ride_reports_at(&mut self, path: usize, frame: &mut Vec<u8>, offset: usize) {
         if !self.routes.entries.iter().any(|r| r.stats.requested) {
             return;
         }
-        let has_fields = frame[0] & 128 != 0;
+        let has_fields = frame[offset] & 128 != 0;
         let short = self.caps & BRIEF != 0;
-        let mut room = self.shape().behind(frame.len());
+        let mut room = self.shape().behind(frame.len() - offset);
         if !has_fields {
             room = room.saturating_sub(2);
         }
@@ -67,7 +70,7 @@ impl Session {
             frame.extend(value);
         }
         if length != 0 {
-            frame[0] |= 128;
+            frame[offset] |= 128;
             frame.extend(length.to_be_bytes());
         }
     }

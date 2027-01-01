@@ -39,10 +39,10 @@ impl<'a> Burst<'a> {
         self.push(session, id, pkt)
     }
 
-    // Streams select reports before padding in send_stream_on. Flush the
-    // previous burst before numbering this packet, since a GSO delivery
-    // probe may also consume a number.
-    pub(in crate::session) fn write_stream(
+    // STREAM selects reports before padding. DATA takes them here after
+    // declarations, as in seal_for_send. Flush before numbering this
+    // packet because a GSO delivery probe can also consume a number.
+    pub(in crate::session) fn write_prepared(
         &mut self,
         session: &mut Session,
         id: usize,
@@ -56,8 +56,12 @@ impl<'a> Burst<'a> {
             return Err("upgrade pending".into());
         }
         let offset = session.tx.header_len();
-        debug_assert!(matches!(packet[offset] & 63, 15 | 19));
+        let kind = packet[offset] & 63;
+        debug_assert!(matches!(kind, 1 | 15 | 19 | 20));
         session.ask_at(&mut packet, offset, Instant::now());
+        if matches!(kind, 1 | 20) {
+            session.ride_reports_at(id, &mut packet, offset);
+        }
         let frame = session.mark_for_send(id, &mut packet[offset..]);
         let (wire, ctr) = session.tx.seal_prepared(id, packet).map_err(|_| "seal")?;
         self.push(
@@ -157,7 +161,7 @@ mod tests {
                 let mut packet = session.start_stream_packet(data.len()).unwrap();
                 packet.extend_from_slice(&data);
                 let allocation = packet.as_ptr();
-                burst.write_stream(&mut session, 0, packet, true).unwrap();
+                burst.write_prepared(&mut session, 0, packet, true).unwrap();
                 assert_eq!(burst.queue.last().unwrap().wire.as_ptr(), allocation);
             }
         }

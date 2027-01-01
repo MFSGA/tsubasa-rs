@@ -1372,19 +1372,37 @@ impl Connection {
     }
 }
 
-pub(crate) fn datagram_packet(token: u32, id: u64, data: &[u8]) -> R<Vec<u8>> {
-    if id == 0 || id > i64::MAX as u64 {
-        return Err("invalid UDP flow".into());
+/// A §5.13 DATA payload. Validate before selecting a path or consuming a
+/// sequence number. Fragmentation and FEC still need a contiguous payload.
+pub(crate) struct DatagramPacket<'a> {
+    token: u32,
+    id: u64,
+    data: &'a [u8],
+}
+impl<'a> DatagramPacket<'a> {
+    pub(crate) fn new(token: u32, id: u64, data: &'a [u8]) -> R<Self> {
+        if id == 0 || id > i64::MAX as u64 {
+            return Err("invalid UDP flow".into());
+        }
+        if data.len() > 65507 {
+            return Err(DatagramTooLarge.into());
+        }
+        Ok(Self { token, id, data })
     }
-    if data.len() > 65507 {
-        return Err(DatagramTooLarge.into());
+    pub(crate) fn len(&self) -> usize {
+        5 + wire::uv_len(self.id) + self.data.len()
     }
-    let mut p = Vec::with_capacity(5 + wire::uv_len(id) + data.len());
-    p.push(1);
-    p.extend(token.to_be_bytes());
-    put(&mut p, id);
-    p.extend_from_slice(data);
-    Ok(p)
+    pub(crate) fn append(&self, out: &mut Vec<u8>) {
+        out.push(1);
+        out.extend(self.token.to_be_bytes());
+        put(out, self.id);
+        out.extend_from_slice(self.data);
+    }
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len());
+        self.append(&mut out);
+        out
+    }
 }
 /// Route a §5.13 DATA payload to its owner's connection before decoding.
 pub fn datagram_token(packet: &[u8]) -> R<u32> {
