@@ -19,6 +19,7 @@ struct Report {
 #[derive(Default)]
 pub(crate) struct Path {
     sent: VecDeque<(u64, Instant, crate::pacing::Tag, usize)>,
+    confirmed_prefix: usize,
     asked: Option<Instant>,
     long: VecDeque<u64>,
     pub srtt: Duration,
@@ -67,11 +68,22 @@ impl Path {
             self.asked = Some(Instant::now());
         }
     }
-    pub fn unconfirmed_since(&self, confirmed: u64) -> Option<Instant> {
-        let i = self
-            .sent
-            .partition_point(|(_, _, tag, _)| tag.sent_total() <= confirmed);
-        self.sent.get(i).map(|s| s.1)
+    pub fn unconfirmed_since(&mut self, confirmed: u64) -> Option<Instant> {
+        // The cumulative byte count normally moves only forward. Keep the
+        // older entries for late RTT reports without searching them on
+        // every wakeup. Control packets may share the same byte count.
+        if self.confirmed_prefix != 0
+            && self.sent[self.confirmed_prefix - 1].2.sent_total() > confirmed
+        {
+            self.confirmed_prefix = 0;
+        }
+        while let Some((_, at, tag, _)) = self.sent.get(self.confirmed_prefix) {
+            if tag.sent_total() > confirmed {
+                return Some(*at);
+            }
+            self.confirmed_prefix += 1;
+        }
+        None
     }
     // An idle keepalive starts a new history of packet timing. Preserve
     // the delivery totals, RTT, and bandwidth for the next burst.
@@ -82,6 +94,7 @@ impl Path {
             .is_some_and(|p| now.duration_since(p.1) > Duration::from_secs(5))
         {
             self.sent = VecDeque::new();
+            self.confirmed_prefix = 0;
         }
     }
     pub fn was_long(&self, ctr: u64) -> bool {
@@ -100,6 +113,7 @@ impl Path {
         }
         if self.sent.len() == 2048 {
             self.sent.pop_front();
+            self.confirmed_prefix = self.confirmed_prefix.saturating_sub(1);
         }
         let tag = self
             .pacer
@@ -261,6 +275,9 @@ impl Path {
             self.previous = Some(mark);
         }
         self.sent.remove(index);
+        if index < self.confirmed_prefix {
+            self.confirmed_prefix -= 1;
+        }
         signal.delivered = size;
         if let Some(pacer) = &mut self.pacer {
             pacer.report(tag, v, at, now, sample, share);
@@ -285,6 +302,44 @@ fn held_time_and_duplicate_reports() {
     assert_eq!(p.srtt, Duration::from_millis(22));
     assert_eq!(p.variance, Duration::from_micros(11500));
     assert_eq!(p.minimum, Duration::from_millis(20));
+}
+
+#[test]
+fn flight_cursor_tracks_reports_eviction_and_rest() {
+    let start = Instant::now();
+    let mut p = Path {
+        pacer: Some(Default::default()),
+        ..Default::default()
+    };
+    for i in 1_u64..=4097 {
+        let at = start + Duration::from_micros(i * 100);
+        p.record_at(i, &[0; 100], !i.is_multiple_of(3), at);
+        if i > 24 && i.is_multiple_of(4) {
+            // Remove entries on both sides of the confirmed frontier.
+            let id = i - if i.is_multiple_of(8) { 2 } else { 22 };
+            let mut ack = [0; 37];
+            for (k, value) in [id, i, i * 100, i * 100 + 50].iter().enumerate() {
+                ack[1 + k * 8..9 + k * 8].copy_from_slice(&value.to_be_bytes());
+            }
+            p.report(&ack, at, start);
+        }
+        let floor = (i - i / 3).saturating_sub(8) * 100;
+        if i.is_multiple_of(79) {
+            assert_eq!(p.unconfirmed_since(u64::MAX), None);
+        }
+        let expected = p
+            .sent
+            .iter()
+            .find(|s| s.2.sent_total() > floor)
+            .map(|s| s.1);
+        assert_eq!(p.unconfirmed_since(floor), expected);
+    }
+    assert_eq!(p.sent.len(), 2048);
+    p.rest(start + Duration::from_secs(6));
+    assert_eq!(p.unconfirmed_since(0), None);
+    let next = start + Duration::from_secs(7);
+    p.record_at(4098, &[0; 100], true, next);
+    assert_eq!(p.unconfirmed_since(0), Some(next));
 }
 
 #[test]

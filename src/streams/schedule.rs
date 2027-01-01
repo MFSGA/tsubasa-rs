@@ -391,6 +391,9 @@ impl Connection {
     }
 
     pub(super) fn choose(&self) -> Option<usize> {
+        if self.scheduled.len() == 1 {
+            return Some(0);
+        }
         let mut first = None;
         let mut background = None;
         for (i, id) in self.scheduled.iter().enumerate() {
@@ -568,18 +571,7 @@ impl Connection {
                     if last && kind == Some(Class::Interactive) {
                         packet[at] |= 2;
                     }
-                    let (a, b) = data.as_slices();
-                    packet.extend_from_slice(&a[..a.len().min(n)]);
-                    if n > a.len() {
-                        packet.extend_from_slice(&b[..n - a.len()]);
-                    }
-                    data.drain(..n);
-                    if !data.is_empty()
-                        && data.capacity() > 65536
-                        && data.capacity() > data.len() * 4
-                    {
-                        data.shrink_to_fit();
-                    }
+                    data.take(packet, n);
                     *offset += n as u64;
                     if let Some(s) = self.streams.get_mut(&id) {
                         if n > 0 {

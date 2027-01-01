@@ -10,6 +10,7 @@ pub use burst::BurstEstimate;
 pub(crate) mod lane;
 mod lull;
 pub(crate) mod policy;
+mod queue;
 mod schedule;
 pub use schedule::SendBudget;
 mod stripe;
@@ -162,7 +163,7 @@ enum Pending {
     Datagram(Vec<u8>, Instant),
     Bytes {
         offset: u64,
-        data: VecDeque<u8>,
+        data: queue::Bytes,
         fin: bool,
     },
 }
@@ -498,15 +499,17 @@ impl Connection {
             ..
         }) = self.pending.get_mut(&id).and_then(|q| q.back_mut())
         {
-            tail.extend(&data[..n]);
+            tail.append(&data[..n]);
             s.waiting_bytes += n;
             self.queued += n;
         } else {
+            let mut bytes = queue::Bytes::default();
+            bytes.append(&data[..n]);
             self.queue(
                 id,
                 Pending::Bytes {
                     offset,
-                    data: data[..n].iter().copied().collect(),
+                    data: bytes,
                     fin: false,
                 },
             );
@@ -593,7 +596,7 @@ impl Connection {
                     id,
                     Pending::Bytes {
                         offset,
-                        data: VecDeque::new(),
+                        data: queue::Bytes::default(),
                         fin: true,
                     },
                 );
@@ -682,15 +685,16 @@ impl Connection {
         if id == 0 {
             return Err("reserved stream id".into());
         }
-        if !self.streams.contains_key(&id)
-            && (id % 2 == self.next_id % 2 || self.streams.len() >= MAX_STREAMS)
-        {
-            return Err("unexpected stream id".into());
+        let full = self.streams.len() >= MAX_STREAMS;
+        match self.streams.entry(id) {
+            std::collections::btree_map::Entry::Occupied(s) => Ok(s.into_mut()),
+            std::collections::btree_map::Entry::Vacant(s) => {
+                if id % 2 == self.next_id % 2 || full {
+                    return Err("unexpected stream id".into());
+                }
+                Ok(s.insert(Stream::new(false, self.initial)))
+            }
         }
-        Ok(self
-            .streams
-            .entry(id)
-            .or_insert_with(|| Stream::new(false, self.initial)))
     }
     fn data(&mut self, id: u64, off: u64, data: &[u8], fin: bool) -> R<()> {
         let end = off.checked_add(data.len() as u64).ok_or("stream offset")?;
@@ -714,7 +718,16 @@ impl Connection {
             if off < s.offset {
                 return Err("overlapping stream data".into());
             }
-            if let Some(old) = s.pieces.get(&off) {
+            // Most packets extend an open stream without a gap. Deliver
+            // them without inserting and immediately removing a tree node.
+            if s.opened && s.offset == off && s.pieces.is_empty() && s.early.is_empty() {
+                s.offset = end;
+                self.events.push_back(Event::Data {
+                    id,
+                    bytes: data.to_vec(),
+                });
+                self.buffered += data.len();
+            } else if let Some(old) = s.pieces.get(&off) {
                 if old != data {
                     return Err("inconsistent stream data".into());
                 }
@@ -848,8 +861,13 @@ impl Connection {
             self.clock.budget.is_some(),
         );
         self.high = self.high.max(pn);
-        self.seen.insert(pn);
-        while self.seen.remove(&self.next) {
+        if pn == self.next {
+            self.next += 1;
+        } else {
+            self.seen.insert(pn);
+        }
+        while self.seen.first() == Some(&self.next) {
+            self.seen.pop_first();
             self.next += 1;
         }
         let mut touched = BTreeSet::new();
@@ -862,8 +880,12 @@ impl Connection {
                 set.members
                     .entry(index)
                     .or_insert_with(|| packet.own.to_vec());
+                // No reconstruction is possible until a repair defines the
+                // stripe. A repair below also marks its own stripe.
+                if !set.repairs.is_empty() {
+                    touched.insert(first);
+                }
             }
-            touched.insert(first);
         }
         let mut tail = None;
         for f in packet.items {
@@ -1404,6 +1426,52 @@ impl<'a> DatagramPacket<'a> {
         out
     }
 }
+#[test]
+fn ordered_delivery_preserves_gap_fin_and_read_credit() {
+    let mut c = Connection::new(1, true);
+    let id = c.open("example.org:443").unwrap();
+    c.data(id, 0, b"first", false).unwrap();
+    c.data(id, 0, b"first", false).unwrap();
+    assert!(c.data(id, 4, b"overlap", false).is_err());
+    c.data(id, 9, b"last", true).unwrap();
+    assert_eq!(c.buffered, 9);
+    assert_eq!(c.consumed, 0);
+    assert_eq!(
+        c.take_event(),
+        Some(Event::Data {
+            id,
+            bytes: b"first".to_vec()
+        })
+    );
+    assert_eq!(c.take_event(), None);
+    assert_eq!(c.buffered, 9);
+    c.consumed_by_app(id, 5);
+    c.data(id, 5, b"next", false).unwrap();
+    for part in [b"next", b"last"] {
+        assert_eq!(
+            c.poll_event(),
+            Some(Event::Data {
+                id,
+                bytes: part.to_vec()
+            })
+        );
+    }
+    assert_eq!(c.poll_event(), Some(Event::Finished { id }));
+    assert_eq!(c.poll_event(), None);
+    assert_eq!((c.buffered, c.consumed), (0, 13));
+    let id = c.open("example.org:80").unwrap();
+    c.data(id, 0, b"x", true).unwrap();
+    assert_eq!(
+        c.poll_event(),
+        Some(Event::Data {
+            id,
+            bytes: vec![b'x']
+        })
+    );
+    assert_eq!(c.poll_event(), Some(Event::Finished { id }));
+    assert_eq!(c.buffered, 0);
+}
+
 /// Route a §5.13 DATA payload to its owner's connection before decoding.
 pub fn datagram_token(packet: &[u8]) -> R<u32> {
     Ok(wire::parse_datagram(packet)?.0)

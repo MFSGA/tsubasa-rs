@@ -435,15 +435,18 @@ impl Connection {
         // the entire backlog on an idle backup biases its rate samples.
         let long = self.steady_demand(&m);
         self.clock.long = long;
+        let mut offers = [None; crate::auth::PATHS];
+        if let [only] = views {
+            self.remember_single(only.id, false);
+            offers[only.id] = Some(if long { 1 << 30 } else { queued });
+            return offers;
+        }
         let d = self.demand();
         let (first, _) = self.picker.first(views, &self.clock, d, now, false);
-        let mut offers = [None; crate::auth::PATHS];
         for v in views {
             let l = lane(&self.clock, v);
             offers[v.id] = if first.id == v.id {
-                Some(if long && views.len() == 1 {
-                    1 << 30
-                } else if v.id == m.id {
+                Some(if v.id == m.id {
                     queued
                 } else if d.short {
                     queued - self.queued
@@ -501,19 +504,22 @@ impl Connection {
             windows,
         }
     }
-    /// Choose before making a packet so pacing, stripe membership and
-    /// tunnel delivery samples all use the same path.
-    pub(crate) fn poll_on(
-        &mut self,
-        views: &[View],
-        now: Instant,
-        remaining: usize,
-        reports: usize,
-        declaration: usize,
-    ) -> R<Option<Transmission>> {
-        let mut demand = self.demand();
+    // Only short work changes the preferred path when there is no
+    // alternative. Once remembered, skip ranking the queues until a
+    // second route joins or this one is dropped.
+    fn remember_single(&mut self, id: usize, probing: bool) {
+        if self.picker.quick != Some(id) && (probing || self.demand().short) {
+            self.picker.quick = Some(id);
+        }
+    }
+    fn select_path(&mut self, views: &[View], now: Instant) -> (View, bool) {
         let probing = self.clock.forced != 0
             || self.needs_probe() && self.clock.deadline().is_some_and(|at| at <= now);
+        if let [only] = views {
+            self.remember_single(only.id, probing);
+            return (self.picker.search.adjust(*only, *only), false);
+        }
+        let mut demand = self.demand();
         demand.short |= probing;
         let alternate = !self.moved
             && !self.announce
@@ -538,6 +544,19 @@ impl Connection {
         } else {
             view
         };
+        (view, helper)
+    }
+    /// Choose before making a packet so pacing, stripe membership and
+    /// tunnel delivery samples all use the same path.
+    pub(crate) fn poll_on(
+        &mut self,
+        views: &[View],
+        now: Instant,
+        remaining: usize,
+        reports: usize,
+        declaration: usize,
+    ) -> R<Option<Transmission>> {
+        let (view, helper) = self.select_path(views, now);
         let avoid = helper.then_some(self.picker.present & !(1 << view.id));
         self.clock.lane = view.id;
         self.clock.slow = views

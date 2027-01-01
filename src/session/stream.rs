@@ -173,23 +173,41 @@ impl Session {
         }
         let overhead = self.stream_overhead(conn.token());
         let now = Instant::now();
-        let (ids, limit, stale) = self.routes.stream_paths(now);
+        let (mut ids, limit, stale) = self.routes.stream_paths(now);
         self.refresh_mss();
         conn.follow_limit(self.wire_limit().saturating_sub(overhead))?;
-        let mut views = Vec::with_capacity(ids.len());
-        for id in ids {
+        // A single selected route needs no path list allocation. For
+        // multiple paths preserve the original ascending tie-break order.
+        let mut next_view = |id: usize| -> R<_> {
             let policy = self.policy(id, overhead);
-            let path = &self.routes.entries[id].path;
-            let pacer = path.pacer.as_ref().ok_or("unconfigured path")?;
-            let (confirmed, bytes) = pacer.flight();
+            let path = &mut self.routes.entries[id].path;
+            let (confirmed, bytes) = path.pacer.as_ref().ok_or("unconfigured path")?.flight();
             conn.tunnel_flight(id, confirmed, bytes, path.unconfirmed_since(confirmed));
-            let mut view = pacer.stream_view(id, path, policy, overhead);
+            let mut view = path
+                .pacer
+                .as_ref()
+                .unwrap()
+                .stream_view(id, path, policy, overhead);
             view.stale = stale & (1 << id) != 0;
-            views.push(view);
-        }
-        let offers = conn.prepare_paths(&views, limit, now);
+            Ok(view)
+        };
+        let mut first = next_view(ids.trailing_zeros() as usize)?;
+        ids &= ids - 1;
+        let mut multiple;
+        let views = if ids == 0 {
+            std::slice::from_mut(&mut first)
+        } else {
+            multiple = Vec::with_capacity(1 + ids.count_ones() as usize);
+            multiple.push(first);
+            while ids != 0 {
+                multiple.push(next_view(ids.trailing_zeros() as usize)?);
+                ids &= ids - 1;
+            }
+            multiple.as_mut_slice()
+        };
+        let offers = conn.prepare_paths(views, limit, now);
         self.publish_line(conn, now);
-        for v in &mut views {
+        for v in views.iter_mut() {
             let path = &mut self.routes.entries[v.id].path;
             if let Some(p) = &mut path.pacer {
                 p.path_action(conn.path_action(v.id), now);
@@ -203,7 +221,7 @@ impl Session {
             let again = conn.repeat_report();
             let report = if again { Report::Again } else { Report::New };
             let Some(tx) = conn.poll_on(
-                &views,
+                views,
                 Instant::now(),
                 STREAM_BURST - count,
                 self.feedback_room(again),
