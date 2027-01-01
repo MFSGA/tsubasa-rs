@@ -53,6 +53,29 @@ mod tests {
     use super::declaration::RIDE;
     use super::*;
     #[test]
+    fn sliding_repairs_request_frequent_reports_on_first_send_without_pacing() {
+        let (client, server) = migration::streams_pair();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = sock.local_addr().unwrap();
+        for mut sender in [client, server] {
+            sender.reports.arm(true, false, Instant::now());
+            assert!(sender.routes.entries[0].path.pacer.is_none());
+            sender.send_to(&sock, peer, 0, b"plain").unwrap();
+            assert_eq!(sender.reports.period(), Duration::from_millis(250));
+            sender.along = Some(Default::default());
+            sender.send_to(&sock, peer, 1, b"protected").unwrap();
+            assert_eq!(sender.reports.period(), Duration::from_millis(20));
+            sender.send_to(&sock, peer, 2, b"again").unwrap();
+            sender.reports.declaration.seen(
+                &[FIELD, 0, 2],
+                Instant::now(),
+                &mut Duration::default(),
+            );
+            assert!(sender.reports.confirmed());
+        }
+    }
+
+    #[test]
     fn versioned_frequency_only_accepts_the_corresponding_ack() {
         let mut req = Request::default();
         let t = Instant::now();

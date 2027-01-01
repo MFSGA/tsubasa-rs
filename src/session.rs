@@ -685,8 +685,13 @@ impl Session {
             };
             bytes.resize(shape.padded(bytes.len()), 0);
             let frames = if let Some(along) = &mut self.along {
+                // Sliding repairs estimate loss from the latest 128 arrivals.
+                // Request measurement cadence on the first source even when
+                // pacing is off. An existing fast request keeps its serial.
+                let now = Instant::now();
+                self.reports.arm(true, true, now);
                 along.active(self.routes.active_mask());
-                along.push(bytes, Instant::now())?
+                along.push(bytes, now)?
             } else if protect && let Some(codec) = &mut self.fec {
                 codec.push(bytes)?
             } else {

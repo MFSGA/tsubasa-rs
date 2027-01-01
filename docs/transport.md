@@ -9,7 +9,12 @@ FEC with adaptive repair requests, and `-cc` for optional pacing. Append
 `-pq` to each Rust command to require the ML-KEM-768 key upgrade. Go
 already advertises this capability. Use `-hybrid` instead of
 `-pq` to carry ML-KEM pieces in the handshake. Combine it with `-fec`
-for sliding repairs when negotiated. Add `-paths 2` on the client
+for sliding repairs when negotiated. Starting with its first protected
+packet, each sender requests delivery reports at 20 ms intervals even
+with pacing disabled. Each bitmap covers at most 128 recent packets.
+The peer can defer a report when traffic is sparse.
+
+Add `-paths 2` on the client
 to open two UDP paths in one session. Short headers, compact feedback and
 compact data frames are negotiated. The hybrid client remembers paths where
 thirds can be used for a later handshake. The client enables automatic
