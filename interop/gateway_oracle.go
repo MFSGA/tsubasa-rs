@@ -85,7 +85,9 @@ func main() {
 	if !server {
 		bind = &net.UDPAddr{IP: peer.IP}
 	}
-	sock, err := net.ListenUDP("udp4", bind)
+	// NewServer uses the socket supplied by its caller. Follow the same
+	// single-port buffer setup as the upstream command under burst load.
+	sock, err := relay.ListenUDP(bind.String(), false)
 	check(err)
 	defer sock.Close()
 	if server {

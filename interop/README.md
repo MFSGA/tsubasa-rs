@@ -560,6 +560,10 @@ for an alternate checkout or `MIHOMO_BIN` for an already built executable.
 The regular core suite runs one round of each Go and Rust combination.
 
 * Go embeds the pinned upstream `relay` API in [a fixed forwarder](gateway_oracle.go).
+  The server uses `relay.ListenUDP` to request the upstream wire buffer sizes.
+  The client library configures its own transport sockets.
+  Earlier runs used the host default on the Go server and could lose packets
+  during bursts. Compare builds with the same gateway revision.
   Rust uses the [Tokio example](../examples/gateway.rs). Both restrict
   outbound dials to the local test address. The upstream UDP relay
   commands are tested separately by the UDP matrix.
