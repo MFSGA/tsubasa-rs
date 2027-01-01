@@ -71,7 +71,7 @@ impl Client {
     pub fn open_udp(&self, target: &str) -> io::Result<Datagram> {
         let inbox = Inbox::default();
         let handle = self.shared.open(target, Some(inbox.clone()), false)?;
-        Ok(Datagram(handle, inbox))
+        Ok(Datagram::new(handle, inbox))
     }
     pub fn close(&self) {
         let mut wakes = Vec::new();

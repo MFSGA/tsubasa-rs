@@ -7,7 +7,7 @@ pub(super) mod coalesce;
 pub struct Stream(pub(super) Handle);
 /// A best-effort UDP flow with one remote target. The caller owns message
 /// boundaries. Empty messages are distinct from an end of stream.
-pub struct Datagram(pub(super) Handle, pub(super) Inbox);
+pub struct Datagram(pub(super) Handle, pub(super) Inbox, coalesce::Slot);
 
 pub(super) struct Handle {
     pub peer: Arc<Shared>,
@@ -185,6 +185,10 @@ impl AsyncWrite for Stream {
     }
 }
 impl Datagram {
+    pub(super) fn new(handle: Handle, inbox: Inbox) -> Self {
+        Self(handle, inbox, coalesce::Slot::default())
+    }
+
     /// Best-effort forwarding, as in the Go relay. Return false if a
     /// single oversized message was dropped. Keep terminal errors visible.
     pub fn send_if_fits(&self, data: &[u8]) -> io::Result<bool> {

@@ -361,7 +361,7 @@ fn events(
                     id,
                 };
                 let flow = if let Some(inbox) = inbox {
-                    Flow::Udp(Datagram(h, inbox))
+                    Flow::Udp(Datagram::new(h, inbox))
                 } else {
                     Flow::Tcp(Stream(h))
                 };

@@ -72,6 +72,12 @@ A burst holds up to sixteen messages of at most 1,200 bytes each. Larger
 messages and inline mode use the normal send path. The flow ID, packet
 sequence and acceptance status are still tracked per datagram.
 
+To avoid a payload copy when queueing, lend a reusable receive buffer.
+Record its length first, then call
+`flow.send_coalesced_buffer_if_fits(&mut reply, || bytes += n).await?`.
+The original contents and capacity are restored on return, error or
+cancellation. Framing still writes into a separate packet buffer.
+
 On a single path, equal-sized reply data frames of 128 to 999 bytes
 on the wire can share one Linux UDP segmentation request, up to eight
 frames at a time. The receiver still gets individual datagrams. A failed

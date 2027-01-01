@@ -118,6 +118,60 @@ async fn cancelling_before_the_flush_removes_only_that_reply() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn queued_buffers_move_and_return_on_completion_and_cancellation() {
+    timeout(Duration::from_secs(8), async {
+        let (_listener, _client, mut flows) = flows(Datagrams::Packet).await;
+        let [(rx, first), (other, second), ..] = &mut flows[..] else {
+            panic!()
+        };
+        let peer = first.0.peer.clone();
+        let mut buf = Vec::with_capacity(96 * 1024);
+        let original = (buf.as_ptr(), buf.capacity());
+        let mut job = None;
+        let calls = Cell::new(0);
+        for n in 0..3 {
+            buf.clear();
+            buf.resize(n * 600, n as u8);
+            let mut send = Box::pin(first.send_coalesced_buffer_if_fits(&mut buf, || {
+                drop(peer.lock());
+                assert!(peer.replies.jobs.try_lock().is_ok());
+                calls.set(calls.get() + 1);
+            }));
+            start(send.as_mut());
+            {
+                let jobs = peer.replies.jobs.lock().unwrap();
+                let queued = &jobs[0];
+                assert_eq!(queued.bytes.as_ptr(), original.0);
+                assert_eq!(Arc::as_ptr(queued), *job.get_or_insert(Arc::as_ptr(queued)));
+            }
+            match n {
+                0 => assert!(send.await.unwrap()),
+                1 => drop(send),
+                _ => {
+                    let other_send = second.send_coalesced_if_fits(b"other", || {});
+                    assert!(other_send.await.unwrap());
+                    drop(send);
+                    assert_eq!(other.recv().await.unwrap(), b"other");
+                }
+            }
+            assert!(peer.replies.jobs.lock().unwrap().is_empty());
+            assert_eq!((buf.as_ptr(), buf.capacity()), original);
+            assert_eq!(buf, vec![n as u8; n * 600]);
+            if n != 1 {
+                assert_eq!(rx.recv().await.unwrap(), buf);
+            }
+            // Reuse the same slot for a borrowed slice between buffer loans.
+            assert!(first.send_coalesced_if_fits(b"new", || {}).await.unwrap());
+            assert_eq!(rx.recv().await.unwrap(), b"new");
+        }
+        assert_eq!(calls.get(), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_reset_while_queued_does_not_fail_other_flows() {
     timeout(Duration::from_secs(8), async {
         let (_listener, _client, mut flows) = flows(Datagrams::Packet).await;
@@ -126,14 +180,19 @@ async fn a_reset_while_queued_does_not_fail_other_flows() {
         };
         let peer = first.0.peer.clone();
         let id = first.0.id;
-        let mut a =
-            Box::pin(first.send_coalesced_if_fits(b"reset", || panic!("reset reply charged")));
+        let mut buf = b"reset".to_vec();
+        let original = buf.as_ptr();
+        let mut a = Box::pin(
+            first.send_coalesced_buffer_if_fits(&mut buf, || panic!("reset reply charged")),
+        );
         start(a.as_mut());
         let accepted = Cell::new(false);
         let mut b = Box::pin(second.send_coalesced_if_fits(b"other", || accepted.set(true)));
         start(b.as_mut());
         peer.lock().reset(id);
         assert_eq!(a.await.unwrap_err().kind(), ErrorKind::ConnectionReset);
+        assert_eq!(buf.as_ptr(), original);
+        assert_eq!(buf, b"reset");
         assert!(b.await.unwrap());
         assert!(accepted.get());
         assert_eq!(other.recv().await.unwrap(), b"other");
@@ -149,12 +208,16 @@ async fn inline_and_large_replies_preserve_direct_send_semantics() {
             let (_listener, _client, mut flows) = flows(mode).await;
             let (client, server) = &mut flows[0];
             let calls = Cell::new(0);
+            let mut buf = vec![0x40; 4096];
+            let original = buf.as_ptr();
             assert!(
                 !server
-                    .send_coalesced_if_fits(&vec![0x40; 4096], || panic!("charged oversize"))
+                    .send_coalesced_buffer_if_fits(&mut buf, || panic!("charged oversize"))
                     .await
                     .unwrap()
             );
+            assert_eq!(buf.as_ptr(), original);
+            assert_eq!(buf, vec![0x40; 4096]);
             assert!(
                 server
                     .send_coalesced_if_fits(b"ok", || calls.set(calls.get() + 1))
@@ -182,8 +245,9 @@ async fn cancellation_on_another_thread_matches_what_reached_the_socket() {
         };
         for n in 0..16u8 {
             let charged = AtomicUsize::new(0);
-            let data = [n];
-            let mut a = Box::pin(first.send_coalesced_if_fits(&data, || {
+            let mut data = vec![n];
+            let original = data.as_ptr();
+            let mut a = Box::pin(first.send_coalesced_buffer_if_fits(&mut data, || {
                 charged.fetch_add(1, Ordering::Relaxed);
             }));
             let mut b = Box::pin(second.send_coalesced_if_fits(b"other", || {}));
@@ -200,6 +264,8 @@ async fn cancellation_on_another_thread_matches_what_reached_the_socket() {
                 let result = b.as_mut().poll(&mut Context::from_waker(Waker::noop()));
                 assert!(matches!(result, Poll::Ready(Ok(true))));
             });
+            assert_eq!(data.as_ptr(), original);
+            assert_eq!(data, [n]);
             assert_eq!(other.recv().await.unwrap(), b"other");
             first.send(b"end").unwrap();
             let arrived = rx.recv().await.unwrap();

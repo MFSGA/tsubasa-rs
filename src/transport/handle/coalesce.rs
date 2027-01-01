@@ -2,7 +2,7 @@
 //! The queue lock is never held while acquiring the session lock. Sending,
 //! completing receipts and cancelling pending entries use the session lock.
 use super::*;
-use tokio::sync::oneshot;
+use std::sync::OnceLock;
 
 const LIMIT: usize = 16;
 const MAX_PAYLOAD: usize = 1200;
@@ -14,13 +14,38 @@ type Receipt = (bool, io::Result<()>);
 struct Job {
     id: u64,
     bytes: Vec<u8>,
-    tx: oneshot::Sender<Receipt>,
+    receipt: OnceLock<Receipt>,
+}
+
+impl Job {
+    fn complete(&self, sent: bool, result: io::Result<()>) {
+        self.receipt.set((sent, result)).expect("duplicate receipt");
+    }
+}
+
+// A Datagram has at most one coalesced send in progress. Only an idle,
+// exclusively owned job can be in the slot. Allocate it on first use.
+#[derive(Default)]
+pub(super) struct Slot(Option<Arc<Job>>);
+
+enum Payload<'a> {
+    Borrowed(&'a [u8]),
+    Buffer(&'a mut Vec<u8>),
+}
+
+impl Payload<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Buffer(data) => data,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(in crate::transport) struct Replies {
     active: AtomicBool,
-    jobs: Mutex<Vec<Job>>,
+    jobs: Mutex<Vec<Arc<Job>>>,
 }
 
 impl Replies {
@@ -35,21 +60,36 @@ impl Replies {
         );
     }
 
-    fn enqueue(&self, id: u64, data: &[u8]) -> Option<(oneshot::Receiver<Receipt>, bool)> {
-        if data.len() > MAX_PAYLOAD || !self.active.load(Ordering::Relaxed) {
+    fn enqueue(
+        &self,
+        id: u64,
+        data: &mut Payload<'_>,
+        slot: &mut Slot,
+    ) -> Option<(Arc<Job>, bool)> {
+        if data.bytes().len() > MAX_PAYLOAD || !self.active.load(Ordering::Relaxed) {
             return None;
         }
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.len() == LIMIT {
             return None;
         }
-        let (tx, rx) = oneshot::channel();
-        jobs.push(Job {
-            id,
-            bytes: data.to_vec(),
-            tx,
+        let mut job = slot.0.take().unwrap_or_else(|| {
+            Arc::new(Job {
+                id,
+                bytes: Vec::new(),
+                receipt: OnceLock::new(),
+            })
         });
-        Some((rx, jobs.len() == LIMIT))
+        let entry = Arc::get_mut(&mut job).expect("idle reply is exclusive");
+        match data {
+            Payload::Borrowed(bytes) => {
+                entry.bytes.clear();
+                entry.bytes.extend_from_slice(bytes);
+            }
+            Payload::Buffer(buffer) => std::mem::swap(&mut entry.bytes, buffer),
+        }
+        jobs.push(Arc::clone(&job));
+        Some((job, jobs.len() == LIMIT))
     }
 
     fn flush(&self, peer: &Shared, state: &mut State) {
@@ -57,14 +97,17 @@ impl Replies {
         // A reset affects only that flow. Keep all other jobs in order.
         for i in (0..jobs.len()).rev() {
             if let Err(error) = state.check_datagram(jobs[i].id) {
-                let _ = jobs.remove(i).tx.send((false, Err(error)));
+                jobs.remove(i).complete(false, Err(error));
             }
         }
         if jobs.is_empty() {
             return;
         }
         let Some(socket) = peer.socket.upgrade() else {
-            return; // Dropping the senders reports a closed session.
+            for job in jobs {
+                job.complete(false, Err(closed()));
+            }
+            return;
         };
         let State {
             link, seq, remote, ..
@@ -82,66 +125,59 @@ impl Replies {
         );
         peer.after_packet(state);
         for (job, (sent, result)) in jobs.into_iter().zip(receipts) {
-            let _ = job.tx.send((sent, result.map_err(protocol)));
+            job.complete(sent, result.map_err(protocol));
         }
     }
 }
 
 struct Pending<'a, F: FnOnce()> {
     peer: &'a Shared,
-    rx: oneshot::Receiver<Receipt>,
+    job: Option<Arc<Job>>,
+    slot: &'a mut Slot,
+    data: Payload<'a>,
     on_accept: Option<F>,
 }
 
 impl<F: FnOnce()> Pending<'_, F> {
-    fn collect(&mut self) -> Receipt {
-        if let Ok(result) = self.rx.try_recv() {
-            return result;
-        }
-        let mut state = self.peer.lock();
-        if let Ok(result) = self.rx.try_recv() {
-            return result;
-        }
-        self.peer.replies.flush(self.peer, &mut state);
-        self.rx
-            .try_recv()
-            .unwrap_or_else(|_| (false, Err(closed())))
-    }
-
-    fn finish(&mut self, sent: bool) {
-        if let Some(callback) = self.on_accept.take()
-            && sent
-        {
-            callback();
-        }
-    }
-}
-
-impl<F: FnOnce()> Drop for Pending<'_, F> {
-    fn drop(&mut self) {
-        if self.on_accept.is_none() {
-            return;
-        }
-        // No waker is registered on a receipt. A task can be cancelled
-        // while another task flushes its packet. Serialize with dispatch,
-        // then account for the accepted result outside both locks.
-        let sent = {
-            let _state = self.peer.lock();
-            self.rx.close();
-            match self.rx.try_recv() {
-                Ok((sent, _)) => sent,
-                Err(_) => {
+    fn finish(&mut self, dispatch: bool) -> Option<Receipt> {
+        let mut job = self.job.take()?;
+        // Only the queue or its flusher can have the second reference.
+        // A completed job is usually already exclusive when we resume.
+        let entry = if let Some(entry) = Arc::get_mut(&mut job) {
+            entry
+        } else {
+            let mut state = self.peer.lock();
+            if job.receipt.get().is_none() {
+                if dispatch {
+                    self.peer.replies.flush(self.peer, &mut state);
+                } else {
                     self.peer
                         .replies
                         .jobs
                         .lock()
                         .unwrap()
-                        .retain(|job| !job.tx.is_closed());
-                    false
+                        .retain(|other| !Arc::ptr_eq(other, &job));
                 }
             }
+            Arc::get_mut(&mut job).expect("dispatch released the reply")
         };
-        self.finish(sent);
+        if let Payload::Buffer(buffer) = &mut self.data {
+            std::mem::swap(&mut entry.bytes, buffer);
+        }
+        let receipt = entry.receipt.take();
+        self.slot.0 = Some(job);
+        if let Some(callback) = self.on_accept.take()
+            && matches!(receipt, Some((true, _)))
+        {
+            callback();
+        }
+        receipt
+    }
+}
+
+impl<F: FnOnce()> Drop for Pending<'_, F> {
+    fn drop(&mut self) {
+        self.finish(false);
     }
 }
 
@@ -160,9 +196,28 @@ impl Datagram {
         data: &[u8],
         on_accept: impl FnOnce(),
     ) -> io::Result<bool> {
+        self.coalesce(Payload::Borrowed(data), on_accept).await
+    }
+
+    /// Like [Self::send_coalesced_if_fits], but lend the entire receive
+    /// buffer to the queue without copying its payload. The original
+    /// contents and allocation are restored on return, error or cancellation.
+    pub async fn send_coalesced_buffer_if_fits(
+        &mut self,
+        data: &mut Vec<u8>,
+        on_accept: impl FnOnce(),
+    ) -> io::Result<bool> {
+        self.coalesce(Payload::Buffer(data), on_accept).await
+    }
+
+    async fn coalesce(
+        &mut self,
+        mut data: Payload<'_>,
+        on_accept: impl FnOnce(),
+    ) -> io::Result<bool> {
         let Handle { peer, id } = &self.0;
-        let Some((rx, full)) = peer.replies.enqueue(*id, data) else {
-            let sent = self.send_if_fits(data)?;
+        let Some((job, full)) = peer.replies.enqueue(*id, &mut data, &mut self.2) else {
+            let sent = self.send_if_fits(data.bytes())?;
             if sent {
                 on_accept();
             }
@@ -170,14 +225,15 @@ impl Datagram {
         };
         let mut pending = Pending {
             peer,
-            rx,
+            job: Some(job),
+            slot: &mut self.2,
+            data,
             on_accept: Some(on_accept),
         };
         if !full {
             tokio::task::yield_now().await;
         }
-        let (sent, result) = pending.collect();
-        pending.finish(sent);
+        let (sent, result) = pending.finish(true).ok_or_else(closed)?;
         result.map(|()| sent)
     }
 }
