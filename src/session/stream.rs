@@ -329,7 +329,7 @@ impl Session {
         failure.map_or(Ok(accepted), Err)
     }
 
-    fn write_stream_datagram(
+    pub(super) fn write_stream_datagram(
         &mut self,
         burst: &mut routes::Burst<'_>,
         seq: u32,

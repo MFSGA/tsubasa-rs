@@ -1,6 +1,8 @@
 use super::*;
 use peer::{Channel, State};
 
+pub(super) mod coalesce;
+
 /// A reliable byte stream with independent read and write shutdown.
 pub struct Stream(pub(super) Handle);
 /// A best-effort UDP flow with one remote target. The caller owns message
@@ -74,6 +76,14 @@ impl Drop for Handle {
     }
 }
 impl State {
+    fn check_datagram(&mut self, id: u64) -> io::Result<()> {
+        let channel = self.channel(id)?;
+        if channel.eof || channel.fin {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+
     fn channel(&mut self, id: u64) -> io::Result<&mut Channel> {
         // Shared::close marks every channel failed under this same lock.
         self.flows
@@ -233,10 +243,7 @@ impl Datagram {
         }
         let Handle { peer, id } = &self.0;
         let mut state = peer.lock();
-        let channel = state.channel(*id)?;
-        if channel.eof || channel.fin {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
+        state.check_datagram(*id)?;
         if !state.link.session().separate_datagrams() {
             drop(state);
             let mut status = status;
@@ -266,10 +273,7 @@ impl Datagram {
     pub fn send(&self, data: &[u8]) -> io::Result<()> {
         let Handle { peer, id } = &self.0;
         let mut state = peer.lock();
-        let channel = state.channel(*id)?;
-        if channel.eof || channel.fin {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
+        state.check_datagram(*id)?;
         if state.link.session().separate_datagrams() {
             let token = state.link.connection().token();
             let seq = state.seq;

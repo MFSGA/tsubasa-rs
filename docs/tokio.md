@@ -65,6 +65,20 @@ On a UDP flow, `send_if_fits` returns `Ok(false)` for a single oversized
 message. Drop that message and keep the flow. Account for delivered
 bytes only on successful queueing. Other errors still propagate.
 
+For one ready reply per flow, `Datagram::send_coalesced_if_fits` can
+share a socket burst across flows of the same server session on Linux.
+It may yield once to other ready tasks. It never waits for a batch to fill.
+A burst holds up to sixteen messages of at most 1,200 bytes each. Larger
+messages and inline mode use the normal send path. The flow ID, packet
+sequence and acceptance status are still tracked per datagram.
+
+The acceptance callback runs once for a locally accepted reply, even if
+the future is dropped after another task sent it. Cancelling a queued
+write before dispatch removes it without calling the callback. Keep the
+callback short and synchronous. For example, use
+`flow.send_coalesced_if_fits(&data, || bytes += data.len()).await?`.
+A terminal error can follow acceptance. Do not retry the message.
+
 When several messages are ready, `Datagram::send_batch_if_fits(&[&[u8]])`
 accepts them in one call. The result counts messages accepted locally.
 An oversized message is skipped and subsequent messages still run.

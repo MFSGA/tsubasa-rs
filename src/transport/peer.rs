@@ -50,6 +50,7 @@ impl State {
     }
 }
 pub(super) struct Shared {
+    pub replies: handle::coalesce::Replies,
     state: Mutex<State>,
     pub socket: std::sync::Weak<UdpSocket>,
     pub closed: AtomicBool,
@@ -148,6 +149,7 @@ impl Driver {
     ) -> Self {
         let now = Instant::now();
         let shared = Arc::new(Shared {
+            replies: handle::coalesce::Replies::default(),
             socket: Arc::downgrade(&socket),
             notify,
             closed: AtomicBool::new(false),
@@ -223,6 +225,9 @@ impl Driver {
             beat.tick(state.link.session_mut(), &self.socket)?;
         }
         let ready = events(&self.shared, &mut state, accept, &mut self.wakes)?;
+        if accept.is_some() {
+            self.shared.replies.observe(&state);
+        }
         if now >= self.reap {
             self.reap = now + Duration::from_secs(5);
             let State { flows, link, .. } = &mut *state;

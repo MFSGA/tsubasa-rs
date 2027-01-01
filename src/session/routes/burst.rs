@@ -2,6 +2,16 @@
 //! The session still selects and authenticates each datagram separately.
 use super::*;
 
+// For independent UDP flows a socket failure must affect only the
+// contributor that owns the failed frame. The map is local to one
+// flush, including when one message emits more than one wire packet.
+#[cfg(feature = "transport")]
+struct Replies<'a> {
+    current: u8,
+    owners: &'a mut [u8; STREAM_BURST],
+    results: &'a mut [(bool, R<()>)],
+}
+
 pub(in crate::session) struct Burst<'a> {
     pub(in crate::session) sock: &'a UdpSocket,
     pub(in crate::session) peer: SocketAddr,
@@ -11,6 +21,8 @@ pub(in crate::session) struct Burst<'a> {
     // of a short write. This follows send_one's MTU handling, not the
     // physical byte counter in record_write.
     completed: usize,
+    #[cfg(feature = "transport")]
+    replies: Option<Replies<'a>>,
 }
 impl<'a> Burst<'a> {
     pub(in crate::session) fn new(sock: &'a UdpSocket, peer: SocketAddr) -> Self {
@@ -20,6 +32,8 @@ impl<'a> Burst<'a> {
             batch: true,
             queue: Vec::new(),
             completed: 0,
+            #[cfg(feature = "transport")]
+            replies: None,
         }
     }
 
@@ -90,6 +104,10 @@ impl<'a> Burst<'a> {
             && session.routes.entries.len() == 1
             && session.routes.entries[0].socket.is_none()
         {
+            #[cfg(feature = "transport")]
+            if let Some(replies) = &mut self.replies {
+                replies.owners[self.queue.len()] = replies.current;
+            }
             self.queue.push(pkt);
             Ok(())
         } else {
@@ -110,6 +128,8 @@ impl<'a> Burst<'a> {
     }
 
     pub(in crate::session) fn flush(&mut self, session: &mut Session) -> R<()> {
+        #[cfg(feature = "transport")]
+        let len = self.queue.len();
         #[cfg(target_os = "linux")]
         let mut trial = None;
         #[cfg(target_os = "linux")]
@@ -127,6 +147,17 @@ impl<'a> Burst<'a> {
         }
         // A partial send consumes a prefix. Retry only the unsent suffix
         // using the original per-datagram MTU and socket error handling.
+        #[cfg(feature = "transport")]
+        if let Some(replies) = &mut self.replies {
+            let owners = &replies.owners[len - self.queue.len()..len];
+            for (pkt, &owner) in self.queue.drain(..).zip(owners) {
+                if let Err(error) = session.send_one(0, self.sock, self.peer, pkt) {
+                    replies.results[usize::from(owner)] = (false, Err(error));
+                }
+            }
+        }
+        // A conventional burst belongs to one caller and stops at the
+        // first error. Independent replies above consumed the entire tail.
         for pkt in self.queue.drain(..) {
             session.send_one(0, self.sock, self.peer, pkt)?;
             self.completed += 1;
@@ -159,9 +190,97 @@ pub(super) fn send_many(sock: &UdpSocket, peer: SocketAddr, packets: &[Sealed]) 
     sendmmsg(sock, &mut headers, SendFlags::empty()).unwrap_or(0)
 }
 
+#[cfg(feature = "transport")]
+impl Session {
+    /// All jobs share a peer and token but carry independent stream IDs.
+    /// Attempts stay ordered and each job gets its own acceptance and error.
+    pub(crate) fn send_stream_replies<'a>(
+        &mut self,
+        sock: &UdpSocket,
+        peer: SocketAddr,
+        seq: &mut u32,
+        token: u32,
+        packets: impl ExactSizeIterator<Item = (u64, &'a [u8])>,
+        results: &mut [(bool, R<()>)],
+    ) {
+        assert_eq!(packets.len(), results.len());
+        assert!(results.len() <= STREAM_BURST);
+        let mut owners = [0; STREAM_BURST];
+        let mut burst = Burst::new(sock, peer);
+        burst.replies = Some(Replies {
+            current: 0,
+            owners: &mut owners,
+            results,
+        });
+        for (i, (id, data)) in packets.enumerate() {
+            let replies = burst.replies.as_mut().unwrap();
+            replies.current = i as u8;
+            replies.results[i] = (true, Ok(()));
+            let result = self.write_stream_datagram(&mut burst, *seq, token, id, data);
+            if matches!(&result, Err(e) if e.is::<crate::streams::DatagramTooLarge>()) {
+                burst.replies.as_mut().unwrap().results[i] = (false, Ok(()));
+                continue;
+            }
+            *seq = seq.wrapping_add(1);
+            if let Err(error) = result {
+                burst.replies.as_mut().unwrap().results[i] = (false, Err(error));
+            }
+        }
+        // A control message after the data can fail without undoing any
+        // successful writes. Preserve the local acceptance bit.
+        if let Err(error) = burst.flush(self)
+            && let Some((_, result)) = results.last_mut()
+            && result.is_ok()
+        {
+            *result = Err(error);
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn independent_replies_skip_invalid_inputs_and_keep_their_stream_ids() {
+        let (mut client, mut server) = migration::handshake_pair(true);
+        server.routes.entries[0].peer = None;
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let oversize = vec![0; 65_508];
+        let data = [
+            (1, b"a".as_slice()),
+            (2, oversize.as_slice()),
+            (0, b"invalid"),
+            (3, b"b"),
+        ];
+        let mut results = [const { (false, Ok(())) }; 4];
+        let mut seq = 0;
+        server.send_stream_replies(
+            &tx,
+            rx.local_addr().unwrap(),
+            &mut seq,
+            7,
+            data.into_iter(),
+            &mut results,
+        );
+        assert_eq!(seq, 3);
+        assert_eq!(
+            results.map(|(sent, r)| (sent, r.is_ok())),
+            [(true, true), (false, true), (false, false), (true, true)]
+        );
+        for (number, id, b) in [(0, 1, b'a'), (2, 3, b'b')] {
+            let mut buf = [0; 2048];
+            let n = rx.recv(&mut buf).unwrap();
+            assert_eq!(
+                client.receive(&buf[..n]).unwrap(),
+                [(number, vec![1, 0, 0, 0, 7, id, b])]
+            );
+        }
+    }
 
     #[cfg(feature = "transport")]
     #[test]

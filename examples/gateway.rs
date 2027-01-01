@@ -44,7 +44,11 @@ async fn udp(socket: UdpSocket, mut flow: Datagram) -> io::Result<()> {
                     count += 1;
                     tail = next;
                 }
-                flow.send_batch_if_fits(&ready[..count])?;
+                if count == 1 {
+                    flow.send_coalesced_if_fits(first, || {}).await?;
+                } else {
+                    flow.send_batch_if_fits(&ready[..count])?;
+                }
             }
             bytes = flow.recv() => { socket.send(&bytes?).await?; }
             _ = tokio::time::sleep(Duration::from_secs(60)) => return Ok(()),
